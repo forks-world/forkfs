@@ -40,6 +40,9 @@ struct GcStatus {
     size_t collected_objects = 0;
     size_t collected_roots = 0;
     uint64_t reclaimed_bytes = 0;
+    size_t segments_unlinked = 0;
+    size_t segments_compacted = 0;
+    uint64_t segment_bytes_reclaimed = 0;
     size_t sweep_batches = 0;
     size_t barrier_remarks = 0;
     uint64_t rounds_completed = 0;
@@ -48,6 +51,9 @@ struct GcStatus {
     uint64_t total_collected_objects = 0;
     uint64_t total_collected_roots = 0;
     uint64_t total_reclaimed_bytes = 0;
+    uint64_t total_segments_unlinked = 0;
+    uint64_t total_segments_compacted = 0;
+    uint64_t total_segment_bytes_reclaimed = 0;
     uint64_t last_duration_ns = 0;
     std::string last_error;
     std::string to_json() const;
@@ -122,6 +128,9 @@ private:
     size_t collected_objects_ = 0;
     size_t collected_roots_ = 0;
     uint64_t reclaimed_bytes_ = 0;
+    size_t segments_unlinked_ = 0;
+    size_t segments_compacted_ = 0;
+    uint64_t segment_bytes_reclaimed_ = 0;
     size_t sweep_batches_ = 0;
     size_t barrier_remarks_ = 0;
     std::chrono::steady_clock::time_point round_start_{};

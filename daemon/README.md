@@ -1782,3 +1782,32 @@ forkfsd request SOCKET fs-forget-revision REVISION_NAME TOKEN
   cursors targeting `--revision REVISION_NAME` (`EBUSY`). Offline `forkfsd gc`
   and `forkfsd fs-forget-revision` remain unchanged. Automatic retention policies
   and physical storage quotas remain future work.
+
+## Segmented content storage (`FFLDB003`)
+
+New repositories created by `forkfsd init` use format `FFLDB003`, which separates
+immutable object payloads from LevelDB metadata:
+
+- **Segment files**: all immutable object payloads (`0..256 KiB`, both data chunks
+  and metadata objects) are stored in append-only `<repo>/segments/DATA-<hex>.seg`
+  files (up to 64 MiB each, mode `0600`). Each segment carries a verified 48-byte
+  `FFSEG001` header and each record carries a 44-byte `FFOBJ001` header with its
+  canonical 32-byte `ObjectId` and byte length.
+- **LevelDB metadata**: LevelDB stores roots (`R/`), counters (`M/`), O(1) payload
+  size indexes (`S/<id>`), and fixed 28-byte location descriptors (`FFLOC001`:
+  segment ID, offset, length) in `O/<id>`. Payloads do not enter LevelDB WAL,
+  SSTs, or LevelDB compaction.
+- **Commit ordering**: `LevelStore::transact()` appends and `fsync`/`F_FULLFSYNC`s
+  new segment records *before* committing the synchronous LevelDB `WriteBatch`.
+  A crash before the LevelDB commit leaves only unindexed tail bytes; a storage
+  I/O error (`ENOSPC`/`EDQUOT`/`EIO`) fails closed with `requires_reopen: true`.
+- **Backward compatibility**: existing `FFLDB001` and `FFLDB002` repositories
+  remain readable and writable in inline mode.
+- **Physical segment reclamation**: both offline `forkfsd gc` and online GC
+  (`Compacting` phase) seal active segments, unlink completely unreferenced
+  sealed segments, and relocate live objects out of fragmented sealed segments
+  (>= 40% dead bytes and >= 4 KiB reclaimable) into fresh segments before
+  atomically updating `O/<id>` descriptors and unlinking the old segment. Read
+  FDs are cached in a bounded LRU and coordinated with a shared/exclusive reader
+  lock so concurrent readers never observe unlinked segments. `GcStatus` reports
+  `segments_unlinked`, `segments_compacted`, and `segment_bytes_reclaimed`.

@@ -1,15 +1,19 @@
 #pragma once
 #include "journal.h"
+#include "segment_store.h"
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <utility>
 namespace leveldb {class DB;class Cache;class FilterPolicy;class Env;}
 namespace forkfs {
 // One upstream LevelDB per repository. Objects are immutable; heads and the
 // sequence/counts are changed atomically with the same synchronous WriteBatch.
+// FFLDB003 stores immutable object payloads in SegmentStore (DATA-*.seg) while
+// LevelDB retains only metadata, roots, size indexes, and 28-byte location descriptors.
 struct StoreIoMetrics;
 class LevelStore {
 public:
@@ -22,6 +26,11 @@ public:
         size_t removed_objects=0;
         size_t removed_roots=0;
         uint64_t reclaimed_bytes=0;
+    };
+    struct SegmentReclaimResult {
+        size_t segments_unlinked=0;
+        size_t segments_compacted=0;
+        uint64_t segment_bytes_reclaimed=0;
     };
     struct ObjectScanPage {
         std::vector<Id> objects;
@@ -46,6 +55,7 @@ public:
     void verify() const;
     void compact();
     void compact_gc_ranges();
+    SegmentReclaimResult reclaim_segments(bool compact_sparse=true,bool seal_current=true);
     size_t collect(uint64_t expected,const std::set<Id>& live,
                    const std::vector<std::string>& obsolete_roots);
     Snapshot gc_snapshot() const;
@@ -60,6 +70,8 @@ public:
     SweepResult sweep_batch(uint64_t expected,const std::vector<Id>& candidate_objects,
                             const std::vector<std::string>& candidate_obsolete_roots);
     uint64_t last_foreground_tx_ns() const {return last_foreground_tx_ns_.load();}
+    bool segmented() const {return segmented_.load();}
+    std::string format() const {return format_;}
     struct CacheStats {uint64_t hits,misses;size_t charge;};
     CacheStats cache_stats() const;
     std::string metrics_json(bool detailed=false) const;
@@ -72,8 +84,10 @@ public:
 private:
     LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes);
     bool read(const std::string& key,std::string& value) const;
+    std::vector<unsigned char> decode_object_value(const Id& id,const std::string& value) const;
     void healthy() const;
     mutable std::mutex mutex_;
+    mutable std::shared_mutex segment_read_mutex_;
     struct RootFact {bool found;std::string value;};
     mutable std::mutex root_cache_mutex_;
     mutable uint64_t root_cache_sequence_=UINT64_MAX;
@@ -84,7 +98,10 @@ private:
     std::atomic<uint64_t> sequence_=0,objects_=0,roots_=0;
     std::atomic<bool> poisoned_=false;
     std::atomic<bool> indexed_sizes_=false;
+    std::atomic<bool> segmented_=false;
+    std::string format_;
     std::string repository_;
+    std::unique_ptr<SegmentStore> segments_;
     std::unique_ptr<leveldb::Cache> cache_;
     std::unique_ptr<leveldb::Cache> object_cache_;
     size_t object_cache_bytes_;

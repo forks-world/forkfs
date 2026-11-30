@@ -1,7 +1,9 @@
 #include "namespace.h"
 #include "metadata_view.h"
+#include "segment_store.h"
 #include <leveldb/db.h>
 #include <leveldb/write_batch.h>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <unistd.h>
@@ -12,9 +14,24 @@ static std::string integer(uint64_t value){std::string b(8,0);for(unsigned i=0;i
 static std::unique_ptr<leveldb::DB> raw(const std::string& path){leveldb::DB* result=nullptr;auto status=leveldb::DB::Open({},path,&result);check(status.ok());return std::unique_ptr<leveldb::DB>(result);}
 static std::string format(const std::string& path){auto db=raw(path);std::string value;check(db->Get({},"M/format",&value).ok());return value;}
 static void legacy_format(const std::string& path){
-    auto db=raw(path);std::unique_ptr<leveldb::Iterator> it(db->NewIterator({}));leveldb::WriteBatch batch;
+    auto db=raw(path);
+    std::string fmt;check(db->Get({},"M/format",&fmt).ok());
+    std::unique_ptr<forkfs::SegmentStore> segs;
+    if(fmt=="FFLDB003")segs=std::make_unique<forkfs::SegmentStore>(path);
+    std::unique_ptr<leveldb::Iterator> it(db->NewIterator({}));leveldb::WriteBatch batch;
     for(it->Seek("S/");it->Valid() && it->key().starts_with("S/");it->Next())batch.Delete(it->key());
-    check(it->status().ok());batch.Put("M/format","FFLDB001");leveldb::WriteOptions write;write.sync=true;check(db->Write(write,&batch).ok());
+    check(it->status().ok());
+    if(segs){
+        for(it->Seek("O/");it->Valid() && it->key().starts_with("O/");it->Next()){
+            auto key=it->key().ToString();check(key.size()==34);
+            std::array<unsigned char,32> oid{};std::memcpy(oid.data(),key.data()+2,32);
+            auto loc=forkfs::SegmentStore::decode_location(it->value().ToString());
+            auto payload=segs->read(oid,loc);
+            batch.Put(key,leveldb::Slice(reinterpret_cast<const char*>(payload.data()),payload.size()));
+        }
+        check(it->status().ok());
+    }
+    batch.Put("M/format","FFLDB001");leveldb::WriteOptions write;write.sync=true;check(db->Write(write,&batch).ok());
 }
 int main(){
     char pattern[]="/tmp/ff-io-allocation-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;

@@ -76,6 +76,9 @@ std::string GcStatus::to_json() const {
         << ",\"collected_objects\":" << collected_objects
         << ",\"collected_roots\":" << collected_roots
         << ",\"reclaimed_bytes\":" << reclaimed_bytes
+        << ",\"segments_unlinked\":" << segments_unlinked
+        << ",\"segments_compacted\":" << segments_compacted
+        << ",\"segment_bytes_reclaimed\":" << segment_bytes_reclaimed
         << ",\"sweep_batches\":" << sweep_batches
         << ",\"barrier_remarks\":" << barrier_remarks
         << ",\"rounds_completed\":" << rounds_completed
@@ -84,6 +87,9 @@ std::string GcStatus::to_json() const {
         << ",\"total_collected_objects\":" << total_collected_objects
         << ",\"total_collected_roots\":" << total_collected_roots
         << ",\"total_reclaimed_bytes\":" << total_reclaimed_bytes
+        << ",\"total_segments_unlinked\":" << total_segments_unlinked
+        << ",\"total_segments_compacted\":" << total_segments_compacted
+        << ",\"total_segment_bytes_reclaimed\":" << total_segment_bytes_reclaimed
         << ",\"last_duration_ns\":" << last_duration_ns
         << ",\"last_error\":" << json_escape(last_error)
         << "}\n";
@@ -255,6 +261,9 @@ void GcEngine::sync_status_locked() {
     snapshot_status_.collected_objects = collected_objects_;
     snapshot_status_.collected_roots = collected_roots_;
     snapshot_status_.reclaimed_bytes = reclaimed_bytes_;
+    snapshot_status_.segments_unlinked = segments_unlinked_;
+    snapshot_status_.segments_compacted = segments_compacted_;
+    snapshot_status_.segment_bytes_reclaimed = segment_bytes_reclaimed_;
     snapshot_status_.sweep_batches = sweep_batches_;
     snapshot_status_.barrier_remarks = barrier_remarks_;
 }
@@ -309,6 +318,9 @@ GcStatus GcEngine::start(const GcOptions& options) {
     collected_objects_ = 0;
     collected_roots_ = 0;
     reclaimed_bytes_ = 0;
+    segments_unlinked_ = 0;
+    segments_compacted_ = 0;
+    segment_bytes_reclaimed_ = 0;
     sweep_batches_ = 0;
     barrier_remarks_ = 0;
     round_start_ = std::chrono::steady_clock::now();
@@ -510,7 +522,7 @@ GcStatus GcEngine::step() {
                 live_.clear();
                 expanded_.clear();
                 pending_.clear();
-                if (options_.compact && (collected_objects_ > 0 || collected_roots_ > 0)) {
+                if (options_.compact && (collected_objects_ > 0 || collected_roots_ > 0 || store.segmented())) {
                     phase_ = Phase::Compacting;
                 } else {
                     const auto dur = static_cast<uint64_t>(
@@ -531,7 +543,16 @@ GcStatus GcEngine::step() {
                 }
             }
         } else if (phase_ == Phase::Compacting) {
-            store.compact_gc_ranges();
+            const bool swept_any = collected_objects_ > 0 || collected_roots_ > 0;
+            if (store.segmented()) {
+                auto seg_res = store.reclaim_segments(true, swept_any);
+                segments_unlinked_ += seg_res.segments_unlinked;
+                segments_compacted_ += seg_res.segments_compacted;
+                segment_bytes_reclaimed_ += seg_res.segment_bytes_reclaimed;
+            }
+            if (swept_any || segments_compacted_ > 0) {
+                store.compact_gc_ranges();
+            }
             const auto dur = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - round_start_).count());
@@ -542,6 +563,9 @@ GcStatus GcEngine::step() {
                 snapshot_status_.total_collected_objects += collected_objects_;
                 snapshot_status_.total_collected_roots += collected_roots_;
                 snapshot_status_.total_reclaimed_bytes += reclaimed_bytes_;
+                snapshot_status_.total_segments_unlinked += segments_unlinked_;
+                snapshot_status_.total_segments_compacted += segments_compacted_;
+                snapshot_status_.total_segment_bytes_reclaimed += segment_bytes_reclaimed_;
                 snapshot_status_.last_duration_ns = dur;
             }
             sync_status_locked();
