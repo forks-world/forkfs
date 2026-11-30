@@ -100,6 +100,7 @@ void serve(forkfs::Container& container, const std::string& path,bool rpc=false)
     listener.path = path; listener.dev = st.st_dev; listener.ino = st.st_ino;
     if (listen(listener.fd, 16) < 0) fail("listen");
     container.start_compaction();
+    if(rpc && container.storage_engine()=="leveldb")container.start_gc_worker();
     std::cout << container.status() << std::flush;
     if(rpc){forkfs::serve_rpc(listener.fd,container,stopping);return;}
     while (!stopping) {
@@ -150,6 +151,10 @@ int main(int argc, char** argv) {
                          "fs-hread-next HANDLE COUNT, fs-hwrite-next HANDLE INPUT_FILE\n"
                          "RPC: fs-dir-open PATH, fs-dir-page CURSOR LIMIT, fs-dir-entries CURSOR LIMIT, fs-dir-close CURSOR\n"
                          "forkfsd gc CONTAINER (offline LevelDB physical collection)\n"
+                         "RPC GC: gc-status, gc-run [MARK SCAN BATCH COMPACT], gc-start [MARK SCAN BATCH COMPACT PACE_MS]\n"
+                         "RPC GC: gc-begin [MARK SCAN BATCH COMPACT MAX_LIVE_BYTES], gc-step, gc-cancel\n"
+                         "RPC retention: fs-discard-plan WORLD, fs-discard WORLD TOKEN\n"
+                         "RPC retention: fs-forget-revision-plan REVISION, fs-forget-revision REVISION TOKEN\n"
                          "forkfsd checkpoint CONTAINER\n"
                          "forkfsd object-put CONTAINER KEY INPUT_FILE\n"
                          "forkfsd object-get CONTAINER KEY\n"

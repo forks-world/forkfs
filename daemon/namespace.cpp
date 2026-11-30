@@ -966,10 +966,49 @@ std::string Namespace::drop_world(const std::string& name,
     return result;
 }
 
-std::string Namespace::forget_revision(const std::string& name) {
+std::string Namespace::forget_revision_plan(const std::string& name) const {
     valid_view_name(name);
-    std::lock_guard lock(container_.mutex_);require_offline_locked();auto& j=*container_.journal_;
-    auto key=history+"revision/"+name;need(j.contains(key),"revision does not exist");auto id=j.root_object(key);
+    std::lock_guard lock(container_.mutex_);
+    const auto& j=*container_.journal_;
+    need(view_=="main" && !revision_ && j.is_leveldb(),
+         "online forget-revision requires a LevelDB repository and explicit revision name");
+    auto key=history+"revision/"+name;
+    if(!j.contains(key))throw std::system_error(ENOENT,std::generic_category(),"revision does not exist");
+    auto id=j.root_object(key);
+    const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+std::to_string(j.sequence())+"/"+hex_id(id);
+    auto token=hex_id(Journal::object_id(Bytes(fields.begin(),fields.end())));
+    return "{\"revision\":\""+name+"\",\"revision_id\":\""+hex_id(id)+"\",\"token\":\""+token+"\"}\n";
+}
+std::string Namespace::forget_revision(const std::string& name,
+                                       const std::optional<std::string>& expected_token) {
+    valid_view_name(name);
+    std::lock_guard lock(container_.mutex_);
+    auto& j=*container_.journal_;
+    if(expected_token) {
+        need(view_=="main" && !revision_ && j.is_leveldb(),
+             "online forget-revision requires a LevelDB repository and explicit revision name");
+        for(const auto& [handle_id,info]:container_.handles_) {
+            (void)handle_id;
+            if(info.revision && info.view==name) {
+                throw std::system_error(EBUSY,std::generic_category(),"revision has open file handles");
+            }
+        }
+    } else {
+        require_offline_locked();
+    }
+    auto key=history+"revision/"+name;
+    if(!j.contains(key)) {
+        if(expected_token)throw std::system_error(ENOENT,std::generic_category(),"revision does not exist");
+        throw std::runtime_error("revision does not exist");
+    }
+    auto id=j.root_object(key);
+    if(expected_token) {
+        const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+std::to_string(j.sequence())+"/"+hex_id(id);
+        auto current_token=hex_id(Journal::object_id(Bytes(fields.begin(),fields.end())));
+        if(*expected_token!=current_token) {
+            throw std::system_error(ESTALE,std::generic_category(),"forget-revision plan is stale");
+        }
+    }
     // Only the label is removed. Immutable parent IDs and World bases remain
     // intact, and the collector continues tracing all surviving roots.
     j.transact(j.sequence(),{{key,std::nullopt}});
@@ -1215,9 +1254,10 @@ Namespace::DirectoryCursor Namespace::open_directory(const std::string& path) co
     DirectoryCursor cursor;cursor.lifetime_=container_.lifetime_;cursor.view_=view_;cursor.revision_=revision_;cursor.prefix_=directory_prefix(id);
     if(view.legacy()){need(view.keys(cursor.prefix_).empty(),"flat namespace directory is not empty");cursor.done_=true;}
     else cursor.manifest_=revision_?revision_manifest(j,view_):j.root_object(history+"world/"+view_);
-    cursor.gc_pin_=std::make_shared<const int>(0);
+    cursor.gc_pin_=std::make_shared<const ObjectId>(cursor.manifest_);
     std::erase_if(container_.directory_pins_,[](const auto& pin){return pin.expired();});
     container_.directory_pins_.push_back(cursor.gc_pin_);
+    if(cursor.manifest_!=ObjectId{})container_.gc_pin_manifest_locked(cursor.manifest_);
     return cursor;
 }
 Namespace::DirectoryPage Namespace::read_directory(DirectoryCursor& cursor,size_t limit,bool attributes) const {

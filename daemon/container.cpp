@@ -153,7 +153,7 @@ void Container::create_legacy(const std::string& path) {
     // that another process might have replaced while initialization was running.
 }
 
-Container::Container(const std::string& path):repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()) {
+Container::Container(const std::string& path):repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()),gc_(std::make_unique<GcEngine>(*this)) {
     struct stat backing{};
     if(lstat(path.c_str(),&backing)==0 && S_ISDIR(backing.st_mode)) {
         journal_=std::make_unique<Journal>(path);id_=journal_->repository();Namespace::recover_orphans(*this);return;
@@ -200,7 +200,19 @@ Container::Container(const std::string& path):repository_path_(path),allocation_
     anchor_offset_=(&chosen==&a)?0:4096;
     fd_ = fd.n; fd.n = -1;
 }
-Container::~Container() { stop_compaction(); if (fd_ >= 0) close(fd_); }
+Container::~Container() { if (gc_) { gc_->stop_worker(); (void)gc_->cancel(); } stop_compaction(); if (fd_ >= 0) close(fd_); }
+void Container::gc_pin_manifest_locked(const std::array<unsigned char,32>& manifest) {
+    if (gc_) gc_->pin_manifest_locked(manifest);
+}
+GcStatus Container::gc_start(const GcOptions& options) { return gc_->start(options); }
+GcStatus Container::gc_step() { return gc_->step(); }
+GcStatus Container::gc_run(const GcOptions& options) { return gc_->run(options); }
+GcStatus Container::gc_cancel() { return gc_->cancel(); }
+GcStatus Container::gc_status() const { return gc_->status(); }
+void Container::start_gc_worker() { gc_->start_worker(); }
+void Container::stop_gc_worker() { gc_->stop_worker(); }
+GcStatus Container::trigger_gc(const GcOptions& options) { return gc_->trigger_background(options); }
+bool Container::wait_gc_idle(std::chrono::milliseconds timeout) { return gc_->wait_idle(timeout); }
 void Container::put(const std::string& key,const std::vector<unsigned char>& value) {
     require(!key.starts_with(std::string("\0forkfs/",8)) && !key.starts_with(std::string("\0forkfs-history/",16)),"reserved filesystem key");
     std::lock_guard lock(mutex_);
@@ -254,6 +266,7 @@ std::string Container::storage_profile() const {
     std::lock_guard lock(mutex_);return "{\"metadata_prepare_ns\":"+std::to_string(metadata_prepare_ns_)+",\"storage_metrics\":"+journal_->metrics_json(true)+"}\n";
 }
 std::string Container::status() const {
+    const auto gcs = gc_ ? gc_->status() : GcStatus{};
     std::lock_guard lock(mutex_);
     return "{\"service\":\"forkfsd\",\"state\":\"" +
         (journal_->is_leveldb()?std::string("leveldb"):std::string("object-journal")) + "\",\"storage_engine\":\"" +
@@ -271,6 +284,11 @@ std::string Container::status() const {
         ",\"compaction_races\":" + std::to_string(compaction_races_) +
         ",\"compaction_failures\":" + std::to_string(compaction_failures_) +
         ",\"compaction_last_error\":" + json_string(compaction_error_) +
+        ",\"gc_active\":" + (gcs.active ? "true" : "false") +
+        ",\"gc_phase\":" + json_string(gcs.phase) +
+        ",\"gc_rounds_completed\":" + std::to_string(gcs.rounds_completed) +
+        ",\"gc_total_collected_objects\":" + std::to_string(gcs.total_collected_objects) +
+        ",\"gc_total_reclaimed_bytes\":" + std::to_string(gcs.total_reclaimed_bytes) +
         ",\"metadata_prepare_ns\":" + std::to_string(metadata_prepare_ns_) +
         ",\"storage_metrics\":" + journal_->metrics_json() +
         ",\"uncommitted_tail\":" + (journal_->pending_tail() ? "true" : "false") + "}\n";
@@ -279,6 +297,7 @@ std::string Container::status() const {
 
 namespace forkfs {
 size_t Container::collect_garbage() {
+    require(!gc_ || !gc_->status().active,"GC round already active");
     std::lock_guard lock(mutex_);auto& j=*journal_;
     require(j.is_leveldb(),"physical GC requires LevelDB");
     require(handles_.empty() && !compaction_running_,"GC requires an idle offline repository");

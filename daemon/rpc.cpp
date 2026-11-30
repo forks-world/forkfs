@@ -138,6 +138,18 @@ public:
             }
         }
     }
+    void require_idle_revision(const std::string& view) const {
+        for (const auto& [token, session] : values_) {
+            if (session.mount && session.mount->revision && session.mount->view == view) {
+                throw RpcError(EBUSY, "revision has an active mount");
+            }
+            for (const auto& [cursor, owner] : session.directories) {
+                if (owner.revision && owner.view == view) {
+                    throw RpcError(EBUSY, "revision has an open directory cursor");
+                }
+            }
+        }
+    }
     size_t directory_count() const {size_t n=0;for(const auto& [token,s]:values_)n+=s.directories.size();return n;}
     void shutdown(){
         std::vector<std::string> pending;pending.reserve(values_.size());
@@ -159,12 +171,15 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     auto op=args[0];std::string view="main";bool revision=false;
     size_t count=2;
     if(op=="fs-mkfifo" || op=="fs-mksocket")count=args.size()>=3 && args[2]!="--world" && args[2]!="--revision" && args[2]!="--session"?3:2;
-    if(op=="status" || op=="storage-profile" || op=="fs-init" || op=="fs-check" || op=="fs-worlds" || op=="fs-revisions" || op=="fs-compact" || op=="fs-volume-name")count=1;
+    if(op=="status" || op=="storage-profile" || op=="gc-status" || op=="gc-step" || op=="gc-cancel" || op=="fs-init" || op=="fs-check" || op=="fs-worlds" || op=="fs-revisions" || op=="fs-compact" || op=="fs-volume-name")count=1;
+    if(op=="gc-run")count=args.size()==5?5:1;
+    if(op=="gc-start" || op=="gc-begin")count=args.size()==6?6:1;
     if(op=="fs-write" || op=="fs-save" || op=="fs-clone-file" || op=="fs-rename" || op=="fs-rename-excl" || op=="fs-exchange" || op=="fs-link" || op=="fs-fork" || op=="fs-restore" || op=="fs-append" || op=="fs-truncate" || op=="fs-open" || op=="fs-happend" || op=="fs-htruncate" || op=="fs-hread-next" || op=="fs-hwrite-next" || op=="fs-symlink" || op=="fs-chmod" || op=="fs-lchmod" || op=="fs-setmtime" || op=="fs-hchmod" || op=="fs-hsetmtime" || op=="fs-dir-page" || op=="fs-dir-entries" || op=="fs-hlock")count=3;
     if(op=="fs-read-at" || op=="fs-write-at" || op=="fs-hread" || op=="fs-hwrite" || op=="fs-hwriteback" || op=="fs-hseek" || op=="fs-hrange-lock" || op=="fs-punch-hole" || op=="fs-hpunch-hole")count=4;
     if(op=="fs-hmkdir")count=4;
     if(op=="fs-history")count=4;
-    if(op=="fs-discard")count=3;
+    if(op=="fs-discard" || op=="fs-forget-revision")count=3;
+    if(op=="fs-forget-revision-plan")count=2;
     if(op=="fs-merge-plan")count=4;
     if(op=="fs-merge")count=5;
     if(op=="inode-root" || op=="inode-sync" || op=="inode-space")count=1;
@@ -231,6 +246,54 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         // The dispatcher is serial, so no RPC can open the view before the commit.
         sessions.require_idle_world(args[1]);
         return fs.drop_world(args[1], args[2]);
+    }
+    if (op == "fs-forget-revision-plan" || op == "fs-forget-revision") {
+        need(!selected_view && session_token.empty(), "forget-revision takes explicit revision names without selectors");
+        Namespace fs(store);
+        if (op == "fs-forget-revision-plan") return fs.forget_revision_plan(args[1]);
+        need(args[2].size() == 64 && std::all_of(args[2].begin(), args[2].end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        }), "invalid forget-revision token");
+        sessions.require_idle_revision(args[1]);
+        return fs.forget_revision(args[1], args[2]);
+    }
+    if (op == "gc-status" || op == "gc-run" || op == "gc-start" || op == "gc-begin" || op == "gc-step" || op == "gc-cancel") {
+        need(!selected_view && session_token.empty(), "GC commands do not take view or session selectors");
+        if (op == "gc-status") return store.gc_status().to_json();
+        if (op == "gc-step") return store.gc_step().to_json();
+        if (op == "gc-cancel") return store.gc_cancel().to_json();
+        GcOptions opts;
+        auto parse_compact = [&](const std::string& text) {
+            need(text == "0" || text == "1", "GC compact flag must be 0 or 1");
+            return text == "1";
+        };
+        if (op == "gc-run") {
+            if (args.size() == 5) {
+                opts.mark_budget = static_cast<size_t>(number(args[1]));
+                opts.scan_budget = static_cast<size_t>(number(args[2]));
+                opts.sweep_batch_size = static_cast<size_t>(number(args[3]));
+                opts.compact = parse_compact(args[4]);
+            }
+            return store.gc_run(opts).to_json();
+        }
+        if (op == "gc-start") {
+            if (args.size() == 6) {
+                opts.mark_budget = static_cast<size_t>(number(args[1]));
+                opts.scan_budget = static_cast<size_t>(number(args[2]));
+                opts.sweep_batch_size = static_cast<size_t>(number(args[3]));
+                opts.compact = parse_compact(args[4]);
+                opts.pace_ms = static_cast<uint32_t>(number(args[5]));
+            }
+            return store.trigger_gc(opts).to_json();
+        }
+        if (args.size() == 6) {
+            opts.mark_budget = static_cast<size_t>(number(args[1]));
+            opts.scan_budget = static_cast<size_t>(number(args[2]));
+            opts.sweep_batch_size = static_cast<size_t>(number(args[3]));
+            opts.compact = parse_compact(args[4]);
+            opts.max_live_bytes = static_cast<size_t>(number(args[5]));
+        }
+        return store.gc_start(opts).to_json();
     }
     bool handle_op=op=="fs-open" || op=="fs-close" || op=="fs-dup" || (op.starts_with("fs-h") && op!="fs-history");
     bool dir_op=op.starts_with("fs-dir-");

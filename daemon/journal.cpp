@@ -511,6 +511,12 @@ std::vector<unsigned char> Journal::get(const std::string& key) const {
 }
 
 namespace forkfs {
+LevelStore& Journal::level_store() {
+    need(bool(leveldb_),"operation requires LevelDB");return *leveldb_;
+}
+const LevelStore& Journal::level_store() const {
+    need(bool(leveldb_),"operation requires LevelDB");return *leveldb_;
+}
 size_t Journal::collect(uint64_t expected,const std::set<std::array<unsigned char,32>>& live,const std::vector<std::string>& roots) {
     need(bool(leveldb_),"physical GC requires LevelDB");return leveldb_->collect(expected,live,roots);
 }

@@ -27,6 +27,8 @@ public:
     ~Journal();
     explicit Journal(const std::string& directory);
     bool is_leveldb() const {return bool(leveldb_);}
+    LevelStore& level_store();
+    const LevelStore& level_store() const;
     std::string repository() const;
     void compact();
     size_t collect(uint64_t expected,const std::set<std::array<unsigned char,32>>& live,
