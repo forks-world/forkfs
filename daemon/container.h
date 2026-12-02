@@ -8,6 +8,7 @@
 #include <thread>
 #include <chrono>
 #include <tuple>
+#include "gc.h"
 #include "journal.h"
 
 namespace forkfs {
@@ -30,6 +31,15 @@ public:
     std::string storage_engine() const;
     void checkpoint();
     size_t collect_garbage();
+    GcStatus gc_start(const GcOptions& options={});
+    GcStatus gc_step();
+    GcStatus gc_run(const GcOptions& options={});
+    GcStatus gc_cancel();
+    GcStatus gc_status() const;
+    void start_gc_worker();
+    void stop_gc_worker();
+    GcStatus trigger_gc(const GcOptions& options={});
+    bool wait_gc_idle(std::chrono::milliseconds timeout=std::chrono::seconds(30));
     void start_compaction();
     void stop_compaction();
     bool wait_compaction(std::chrono::milliseconds timeout=std::chrono::seconds(10));
@@ -42,7 +52,9 @@ public:
 private:
     uint64_t metadata_prepare_ns_=0;
     friend class Namespace;
-    mutable std::vector<std::weak_ptr<const int>> directory_pins_;
+    friend class GcEngine;
+    void gc_pin_manifest_locked(const std::array<unsigned char,32>& manifest);
+    mutable std::vector<std::weak_ptr<const std::array<unsigned char,32>>> directory_pins_;
     std::shared_ptr<const int> lifetime_=std::make_shared<const int>(0);
     friend class Compaction;
     struct LockRange {uint64_t start,end;unsigned char mode;};
@@ -76,5 +88,6 @@ private:
     std::unique_ptr<Journal> journal_;
     std::unique_ptr<AllocationCache> allocation_cache_;
     std::unique_ptr<TreeHeightCache> tree_height_cache_;
+    std::unique_ptr<GcEngine> gc_;
 };
 }

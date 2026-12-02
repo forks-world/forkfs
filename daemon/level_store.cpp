@@ -240,7 +240,15 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
     fault("leveldb_before_write");leveldb::WriteOptions options;options.sync=true;
     metrics_->prepare_ns+=elapsed(begin);auto write_begin=Clock::now();
     auto s=db_->Write(options,&batch);metrics_->write_ns+=elapsed(write_begin);if(!s.ok()){poisoned_=true;status(s,"commit LevelDB batch");}
-    ++metrics_->transactions;sequence_=sequence_+1;objects_=objects;roots_=roots;indexed_sizes_=true;fault("leveldb_after_write");
+    ++metrics_->transactions;sequence_=sequence_+1;objects_=objects;roots_=roots;indexed_sizes_=true;
+    last_foreground_tx_ns_=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    if(gc_barrier_active_) {
+        const std::string registry("\0forkfs-history/object/",23);
+        for(const auto& [key,hash]:updates) {
+            if(hash && !key.starts_with(registry))gc_dirty_roots_.insert(key);
+        }
+    }
+    fault("leveldb_after_write");
 }
 std::string LevelStore::metrics_json(bool detailed) const {
     auto& m=*metrics_;std::string result="{\"transactions\":"+std::to_string(m.transactions.load())+
@@ -297,5 +305,210 @@ size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std:
     sequence_=expected+1;objects_-=removed;roots_-=obsolete_roots.size();
     object_cache_->Prune();
     fault("gc_after_write");return removed;
+}
+void LevelStore::compact_gc_ranges() {
+    healthy();
+    const std::string o_begin("O/"), o_end("O0");
+    const std::string s_begin("S/"), s_end("S0");
+    const std::string r_begin("R/\0forkfs-history/object/", 25);
+    const std::string r_end("R/\0forkfs-history/object0", 25);
+    leveldb::Slice ob(o_begin), oe(o_end);
+    leveldb::Slice sb(s_begin), se(s_end);
+    leveldb::Slice rb(r_begin), re(r_end);
+    db_->CompactRange(&ob, &oe);
+    db_->CompactRange(&sb, &se);
+    db_->CompactRange(&rb, &re);
+}
+LevelStore::Snapshot LevelStore::gc_snapshot() const {
+    std::lock_guard lock(mutex_);healthy();
+    const leveldb::Snapshot* raw=db_->GetSnapshot();
+    need(raw!=nullptr,"acquire LevelDB GC snapshot");
+    leveldb::DB* db=db_.get();
+    std::shared_ptr<const void> handle(raw,[db](const void* p){
+        db->ReleaseSnapshot(static_cast<const leveldb::Snapshot*>(p));
+    });
+    return {std::move(handle),sequence_.load()};
+}
+Bytes LevelStore::object_at(const Snapshot& snap,const Id& object_id) const {
+    healthy();need(bool(snap.handle),"missing GC snapshot");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::string value;
+    auto s=db_->Get(options,"O/"+bytes(object_id),&value);
+    if(s.IsNotFound())throw std::runtime_error("GC object not indexed");
+    status(s,"read GC snapshot object");
+    Bytes result(value.begin(),value.end());
+    need(Journal::object_id(result)==object_id,"GC snapshot object hash mismatch");
+    return result;
+}
+std::optional<Id> LevelStore::root_at(const Snapshot& snap,const std::string& key) const {
+    healthy();need(bool(snap.handle),"missing GC snapshot");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::string value;
+    auto s=db_->Get(options,"R/"+key,&value);
+    if(s.IsNotFound())return std::nullopt;
+    status(s,"read GC snapshot root");
+    return id(value);
+}
+std::vector<std::pair<std::string,Id>> LevelStore::roots_at(const Snapshot& snap,const std::string& prefix) const {
+    healthy();need(bool(snap.handle),"missing GC snapshot");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::vector<std::pair<std::string,Id>> result;
+    auto search="R/"+prefix;
+    std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
+    for(it->Seek(search);it->Valid();it->Next()) {
+        auto key=it->key().ToString();
+        if(!key.starts_with(search))break;
+        result.emplace_back(key.substr(2),id(it->value().ToString()));
+    }
+    status(it->status(),"scan GC snapshot roots");
+    return result;
+}
+LevelStore::ObjectScanPage LevelStore::scan_objects_at(const Snapshot& snap,const std::string& after_raw_id,size_t limit) const {
+    healthy();need(bool(snap.handle) && limit>0,"invalid GC object scan");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
+    const std::string start="O/"+after_raw_id;
+    it->Seek(start);
+    if(!after_raw_id.empty() && it->Valid() && it->key().ToString()==start)it->Next();
+    ObjectScanPage page;
+    page.objects.reserve(limit);
+    while(it->Valid() && it->key().starts_with("O/") && page.objects.size()<limit) {
+        auto key=it->key().ToString();
+        need(key.size()==34,"invalid object key");
+        auto raw=key.substr(2);
+        page.objects.push_back(id(raw));
+        page.next_cursor=std::move(raw);
+        it->Next();
+    }
+    status(it->status(),"scan GC snapshot objects");
+    page.eof=!it->Valid() || !it->key().starts_with("O/");
+    return page;
+}
+namespace {
+std::optional<std::string> prefix_upper_bound(const std::string& prefix) {
+    for(size_t i=prefix.size();i>0;--i) {
+        auto c=static_cast<unsigned char>(prefix[i-1]);
+        if(c<0xff) {
+            std::string upper=prefix.substr(0,i);
+            upper.back()=static_cast<char>(c+1);
+            return upper;
+        }
+    }
+    return std::nullopt;
+}
+}
+LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit,const std::string& exclude_prefix) const {
+    healthy();need(bool(snap.handle) && limit>0,"invalid GC root scan");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
+    const std::string search="R/"+prefix;
+    const std::string exclude=exclude_prefix.empty()?std::string():("R/"+exclude_prefix);
+    const auto exclude_upper=exclude.empty()?std::nullopt:prefix_upper_bound(exclude);
+    auto skip_excluded=[&]() {
+        if(!exclude.empty() && it->Valid() && it->key().starts_with(exclude)) {
+            if(exclude_upper)it->Seek(*exclude_upper);
+            else return false;
+        }
+        return true;
+    };
+    const std::string start=after_key.empty()?search:("R/"+after_key);
+    it->Seek(start);
+    if(!after_key.empty() && it->Valid() && it->key().ToString()==start)it->Next();
+    RootScanPage page;
+    page.roots.reserve(limit);
+    bool exhausted=false;
+    while(it->Valid() && it->key().starts_with(search) && page.roots.size()<limit) {
+        if(!skip_excluded()){exhausted=true;break;}
+        if(!it->Valid() || !it->key().starts_with(search))break;
+        auto key=it->key().ToString().substr(2);
+        auto ref=id(it->value().ToString());
+        page.next_cursor=key;
+        page.roots.emplace_back(std::move(key),ref);
+        it->Next();
+    }
+    if(!exhausted && !skip_excluded())exhausted=true;
+    status(it->status(),"scan GC snapshot roots");
+    page.eof=exhausted || !it->Valid() || !it->key().starts_with(search);
+    return page;
+}
+void LevelStore::set_gc_barrier(bool active) {
+    std::lock_guard lock(mutex_);
+    gc_barrier_active_=active;
+    if(!active)gc_dirty_roots_.clear();
+}
+std::vector<std::string> LevelStore::take_gc_dirty_roots() {
+    std::lock_guard lock(mutex_);
+    std::vector<std::string> result(gc_dirty_roots_.begin(),gc_dirty_roots_.end());
+    gc_dirty_roots_.clear();
+    return result;
+}
+bool LevelStore::has_gc_dirty_roots() const {
+    std::lock_guard lock(mutex_);
+    return !gc_dirty_roots_.empty();
+}
+LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vector<Id>& candidate_objects,
+                                                const std::vector<std::string>& candidate_obsolete_roots) {
+    std::lock_guard lock(mutex_);healthy();
+    need(sequence_==expected && expected!=UINT64_MAX,"GC sweep sequence conflict");
+    need(gc_dirty_roots_.empty(),"GC write barrier not drained before sweep");
+    leveldb::ReadOptions ro;ro.verify_checksums=true;ro.fill_cache=false;
+    leveldb::WriteBatch batch;
+    SweepResult res{};
+    std::set<Id> seen_objects;
+    std::vector<std::string> erased_raw;
+    erased_raw.reserve(candidate_objects.size());
+    for(const auto& hash:candidate_objects) {
+        if(!seen_objects.insert(hash).second)continue;
+        auto raw=bytes(hash);
+        std::string existing;
+        auto s=db_->Get(ro,"O/"+raw,&existing);
+        if(s.IsNotFound())continue;
+        status(s,"check GC object before delete");
+        batch.Delete("O/"+raw);
+        batch.Delete("S/"+raw);
+        res.reclaimed_bytes+=existing.size();
+        ++res.removed_objects;
+        erased_raw.push_back(std::move(raw));
+    }
+    std::set<std::string> seen_roots;
+    for(const auto& key:candidate_obsolete_roots) {
+        if(!seen_roots.insert(key).second)continue;
+        std::string existing;
+        auto s=db_->Get(ro,"R/"+key,&existing);
+        if(s.IsNotFound())continue;
+        status(s,"check GC root before delete");
+        batch.Delete("R/"+key);
+        ++res.removed_roots;
+    }
+    if(res.removed_objects==0 && res.removed_roots==0)return res;
+    need(res.removed_objects<=objects_ && res.removed_roots<=roots_,"invalid GC sweep counters");
+    batch.Put("M/sequence",integer(expected+1));
+    batch.Put("M/objects",integer(objects_-res.removed_objects));
+    batch.Put("M/roots",integer(roots_-res.removed_roots));
+    fault("gc_batch_before_write");
+    leveldb::WriteOptions wo;wo.sync=true;
+    auto result=db_->Write(wo,&batch);
+    if(!result.ok()){poisoned_=true;status(result,"commit GC sweep batch");}
+    sequence_=expected+1;
+    objects_-=res.removed_objects;
+    roots_-=res.removed_roots;
+    for(const auto& raw:erased_raw)object_cache_->Erase(raw);
+    fault("gc_batch_after_write");
+    return res;
 }
 }

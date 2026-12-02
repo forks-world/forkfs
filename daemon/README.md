@@ -1734,3 +1734,51 @@ An empty input is a no-op. Missing input files fail before RPC dispatch, and
 changed append-only prefixes still fail without a publication. This corrects
 the CLI wrapper only; the writeback wire protocol and frontend semantics are
 unchanged.
+
+## Online incremental physical GC and online revision forget
+
+LevelDB repositories now support online, incremental physical garbage collection
+while `forkfsd serve --rpc` is running with active mounts, open file handles,
+orphan retentions, and open directory cursors.
+
+RPC commands (no `--world`, `--revision`, or `--session` selectors):
+
+```sh
+forkfsd request SOCKET gc-status
+forkfsd request SOCKET gc-run [MARK_BUDGET SCAN_BUDGET SWEEP_BATCH COMPACT]
+forkfsd request SOCKET gc-start [MARK_BUDGET SCAN_BUDGET SWEEP_BATCH COMPACT PACE_MS]
+forkfsd request SOCKET gc-begin [MARK_BUDGET SCAN_BUDGET SWEEP_BATCH COMPACT MAX_LIVE_BYTES]
+forkfsd request SOCKET gc-step
+forkfsd request SOCKET gc-cancel
+```
+
+- **Snapshot & write barrier**: each round captures a LevelDB MVCC snapshot and
+  pins all live `DirectoryCursor` manifests. Marking and candidate scanning run
+  outside `Container::mutex_` against the snapshot without polluting the hot
+  object LRU cache. Concurrent foreground mutations and newly opened directory
+  cursors record dirty roots/manifests through a write barrier and are re-marked
+  before any sweep batch commits.
+- **Two-phase atomic sweep**: unreachable internal `R/\0forkfs-history/object/*`
+  registry roots are swept before unreachable `O/*` and `S/*` payloads; object
+  deletion batches also co-delete any matching staging registry key in the same
+  synchronous `WriteBatch` and evict only deleted entries from the object LRU
+  cache. Stopping or crashing between batches leaves the repository consistent
+  for `forkfsd check` and `fs-check`.
+- **Compaction & pacing**: snapshots are released before lock-free range
+  compaction (`O/`, `S/`, and `R/\0forkfs-history/object/`), allowing LevelDB to
+  reclaim tombstoned SST space without blocking foreground transactions. The
+  background worker (`gc-start`) paces steps by `PACE_MS` when foreground
+  transactions ran within the last 50 ms. Exceeding `MAX_LIVE_BYTES` fails the
+  round cleanly with `ENOMEM` and disables the barrier without damaging state.
+- **Online revision label removal**:
+
+```sh
+forkfsd request SOCKET fs-forget-revision-plan REVISION_NAME
+forkfsd request SOCKET fs-forget-revision REVISION_NAME TOKEN
+```
+
+  `fs-forget-revision` verifies the sequence-bound confirmation token (`ESTALE`
+  if stale) and rejects active read-only mounts, open handles, or open directory
+  cursors targeting `--revision REVISION_NAME` (`EBUSY`). Offline `forkfsd gc`
+  and `forkfsd fs-forget-revision` remain unchanged. Automatic retention policies
+  and physical storage quotas remain future work.

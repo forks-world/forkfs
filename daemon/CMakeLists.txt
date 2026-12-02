@@ -17,7 +17,7 @@ function(forkfs_object target)
         target_compile_definitions(${target} PRIVATE _DARWIN_C_SOURCE=1)
     endif()
 endfunction()
-forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp)
+forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp gc.cpp)
 forkfs_object(forkfs_cli main.cpp rpc.cpp rpc_client.cpp)
 forkfs_object(forkfs_metadata_tree_obj metadata_tree.cpp)
 forkfs_object(forkfs_journal_obj journal.cpp)
@@ -460,6 +460,16 @@ set_tests_properties(forkfsd_clone_file_scale PROPERTIES TIMEOUT 600)
 add_test(NAME forkfsd_clone_file_rpc COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/clone_file_rpc.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_clone_file_rpc PROPERTIES TIMEOUT 120)
+
+add_executable(forkfsd_online_gc_test tests/online_gc.cpp
+    $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
+    $<TARGET_OBJECTS:forkfs_compaction_obj>)
+target_link_libraries(forkfsd_online_gc_test PRIVATE forkfs_metadata)
+add_test(NAME forkfsd_online_gc COMMAND forkfsd_online_gc_test)
+set_tests_properties(forkfsd_online_gc PROPERTIES TIMEOUT 120)
+add_test(NAME forkfsd_online_gc_rpc COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/online_gc_rpc.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfsd_leveldb_fault_test>)
+set_tests_properties(forkfsd_online_gc_rpc PROPERTIES TIMEOUT 120)
 
 if(APPLE)
     # Use host APFS scratch independently of the build filesystem; no FSKit mount needed.

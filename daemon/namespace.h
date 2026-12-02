@@ -33,7 +33,7 @@ public:
     class DirectoryCursor {
         friend class Namespace;
         std::weak_ptr<const int> lifetime_;
-        std::shared_ptr<const int> gc_pin_;
+        std::shared_ptr<const std::array<unsigned char,32>> gc_pin_;
         std::string view_,prefix_,after_;bool revision_=false,done_=false;
         std::array<unsigned char,32> manifest_{};
     };
@@ -60,8 +60,10 @@ public:
     // The RPC dispatcher excludes mounts and directory cursors before online removal.
     std::string drop_world(const std::string& name,
                            const std::optional<std::string>& expected_token = std::nullopt);
-    // Offline retention; descendants and other roots keep their data.
-    std::string forget_revision(const std::string& name);
+    // Offline or online (token-fenced) retention; descendants and other roots keep their data.
+    std::string forget_revision_plan(const std::string& name) const;
+    std::string forget_revision(const std::string& name,
+                                const std::optional<std::string>& expected_token = std::nullopt);
     void fork(const std::string& revision,const std::string& world);
     std::vector<std::string> worlds() const;
     std::vector<std::string> revisions() const;
