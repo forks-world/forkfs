@@ -1,4 +1,5 @@
 #include "container.h"
+#include "level_store.h"
 #include "namespace.h"
 #include "segment_store.h"
 #include <atomic>
@@ -271,6 +272,174 @@ void test_concurrent_readers_during_segment_relocation() {
     c.verify();
     fs.verify();
 }
+
+void test_sealed_segment_ceiling_monotonic() {
+    TempDir tmp("ceiling");
+    auto repo = tmp.path / "db";
+    std::filesystem::create_directories(repo);
+    forkfs::SegmentStore::create(repo.string());
+    forkfs::SegmentStore segs(repo.string(), 2048);
+
+    CHECK(segs.active_segment_id() == 0);
+    CHECK(segs.sealed_segment_ceiling() == 0);
+
+    // First append opens segment 1; nothing is sealed yet.
+    auto p1 = pattern(1, 1500);
+    auto loc1 = segs.append(forkfs::Journal::object_id(p1), p1);
+    segs.sync();
+    CHECK(loc1.segment_id == 1);
+    CHECK(segs.active_segment_id() == 1);
+    CHECK(segs.sealed_segment_ceiling() == 0);
+
+    // Unlinking active segment must fail closed.
+    bool rejected_active = false;
+    try {
+        (void)segs.unlink_segment(1);
+    } catch (const std::exception&) {
+        rejected_active = true;
+    }
+    CHECK(rejected_active);
+
+    // Second append exceeds 2048-byte limit and rolls over to segment 2.
+    auto p2 = pattern(2, 1500);
+    auto loc2 = segs.append(forkfs::Journal::object_id(p2), p2);
+    segs.sync();
+    CHECK(loc2.segment_id == 2);
+    CHECK(segs.active_segment_id() == 2);
+    CHECK(segs.sealed_segment_ceiling() == 1);
+
+    // Unlinking active segment 2 or future segment 3 must fail closed; sealed segment 1 succeeds.
+    bool rejected_seg2 = false;
+    try {
+        (void)segs.unlink_segment(2);
+    } catch (const std::exception&) {
+        rejected_seg2 = true;
+    }
+    CHECK(rejected_seg2);
+    bool rejected_future = false;
+    try {
+        (void)segs.unlink_segment(3);
+    } catch (const std::exception&) {
+        rejected_future = true;
+    }
+    CHECK(rejected_future);
+    CHECK(segs.unlink_segment(1));
+
+    // seal_active() seals segment 2; ceiling advances to 2 and active becomes 0.
+    CHECK(segs.seal_active() == 2);
+    CHECK(segs.active_segment_id() == 0);
+    CHECK(segs.sealed_segment_ceiling() == 2);
+    CHECK(segs.unlink_segment(2));
+
+    // Append opens segment 3; abandon() seals it and advances ceiling to 3.
+    auto p3 = pattern(3, 1500);
+    auto loc3 = segs.append(forkfs::Journal::object_id(p3), p3);
+    CHECK(loc3.segment_id == 3);
+    CHECK(segs.active_segment_id() == 3);
+    CHECK(segs.sealed_segment_ceiling() == 2);
+    segs.abandon();
+    CHECK(segs.active_segment_id() == 0);
+    CHECK(segs.sealed_segment_ceiling() == 3);
+
+    // Reopening from disk starts with active == 0 and ceiling == max on-disk segment (3).
+    {
+        forkfs::SegmentStore reopened(repo.string(), 2048);
+        CHECK(reopened.active_segment_id() == 0);
+        CHECK(reopened.sealed_segment_ceiling() == 3);
+        auto p4 = pattern(4, 1500);
+        auto loc4 = reopened.append(forkfs::Journal::object_id(p4), p4);
+        reopened.sync();
+        CHECK(loc4.segment_id == 4);
+        CHECK(reopened.active_segment_id() == 4);
+        CHECK(reopened.sealed_segment_ceiling() == 3);
+    }
+}
+
+void test_concurrent_rollover_during_online_reclaim() {
+    TempDir tmp("rollover");
+    auto repo = tmp.path / "db";
+    forkfs::LevelStore::create(repo.string());
+    // 8 KiB segment limit fits ~5 x 1536B records per segment so sweeps create
+    // both dead segments (Phase A) and fragmented segments with > 4 KiB dead
+    // bytes (Phase B relocation) while foreground writes roll segments concurrently.
+    forkfs::LevelStore store(repo.string(), forkfs::LevelStore::default_object_cache_bytes, 8192);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> total_unlinked{0};
+    std::atomic<uint64_t> total_compacted{0};
+    std::string reclaim_error;
+
+    std::thread reclaimer([&] {
+        try {
+            while (!stop.load()) {
+                auto r = store.reclaim_segments(true, false);
+                total_unlinked += r.segments_unlinked;
+                total_compacted += r.segments_compacted;
+            }
+        } catch (const std::exception& e) {
+            reclaim_error = e.what();
+        }
+    });
+
+    std::vector<std::pair<forkfs::LevelStore::Id, Bytes>> live_records;
+    std::vector<forkfs::LevelStore::Id> dead_ids;
+    std::string writer_error;
+    try {
+        for (int i = 0; i < 100; ++i) {
+            Bytes payload = pattern(static_cast<unsigned char>((i * 7 + 3) & 0xff), 1536);
+            // Make every payload unique by embedding the index.
+            payload[0] = static_cast<unsigned char>(i & 0xff);
+            payload[1] = static_cast<unsigned char>((i >> 8) & 0xff);
+            auto oid = forkfs::Journal::object_id(payload);
+
+            std::vector<forkfs::Mutation> muts;
+            forkfs::Mutation m;
+            if (i % 5 == 0) {
+                m.key = "live/" + std::to_string(i);
+                m.value = payload;
+                live_records.emplace_back(oid, std::move(payload));
+            } else {
+                m.key = "dead/" + std::to_string(i);
+                m.value = std::move(payload);
+                dead_ids.push_back(oid);
+            }
+            muts.push_back(std::move(m));
+            store.transact(store.sequence(), muts);
+
+            // Periodically sweep dead objects so sealed segments become dead/sparse while
+            // foreground rollovers continue concurrently.
+            if (dead_ids.size() >= 8) {
+                std::vector<std::string> dead_roots;
+                for (int j = i - 10; j <= i; ++j) {
+                    if (j >= 0 && j % 5 != 0) dead_roots.push_back("dead/" + std::to_string(j));
+                }
+                (void)store.sweep_batch(store.sequence(), dead_ids, dead_roots);
+                dead_ids.clear();
+            }
+        }
+    } catch (const std::exception& e) {
+        writer_error = e.what();
+    }
+
+    stop = true;
+    reclaimer.join();
+
+    if (!writer_error.empty()) throw std::runtime_error("writer_error: " + writer_error);
+    if (!reclaim_error.empty()) throw std::runtime_error("reclaim_error: " + reclaim_error);
+
+    // One final reclaim pass ensures sealed dead/sparse segments are reclaimed.
+    auto final_r = store.reclaim_segments(true, false);
+    total_unlinked += final_r.segments_unlinked;
+    total_compacted += final_r.segments_compacted;
+    CHECK(total_unlinked.load() >= 1);
+    CHECK(total_compacted.load() >= 1);
+
+    // Every single committed live object must survive bit-for-bit intact!
+    for (const auto& [oid, expected] : live_records) {
+        CHECK(store.object(oid) == expected);
+    }
+    store.verify();
+}
 }
 
 int main() {
@@ -279,6 +448,8 @@ int main() {
         test_segment_compaction_and_reclaim();
         test_segment_corruption_fails_closed();
         test_concurrent_readers_during_segment_relocation();
+        test_sealed_segment_ceiling_monotonic();
+        test_concurrent_rollover_during_online_reclaim();
         std::cout << "content segments C++ tests passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -347,6 +347,11 @@ uint64_t SegmentStore::seal_active() {
     return max_segment_id_;
 }
 
+uint64_t SegmentStore::sealed_segment_ceiling() const {
+    std::lock_guard lock(write_mutex_);
+    return active_id_ > 0 ? active_id_ - 1 : max_segment_id_;
+}
+
 uint64_t SegmentStore::active_segment_id() const {
     std::lock_guard lock(write_mutex_);
     return active_id_;
@@ -444,7 +449,8 @@ void SegmentStore::verify_headers() const {
 bool SegmentStore::unlink_segment(uint64_t segment_id) {
     {
         std::lock_guard lock(write_mutex_);
-        need(segment_id > 0 && segment_id != active_id_, "cannot unlink active segment");
+        const uint64_t ceiling = active_id_ > 0 ? active_id_ - 1 : max_segment_id_;
+        need(segment_id > 0 && segment_id <= ceiling, "cannot unlink active or unsealed segment");
     }
     {
         std::lock_guard lock(fd_mutex_);

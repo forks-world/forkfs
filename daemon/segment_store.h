@@ -67,6 +67,10 @@ public:
     // appended to again.
     uint64_t seal_active();
 
+    // Returns the highest segment ID guaranteed to be permanently sealed.
+    // No currently active or future segment can have segment_id <= returned value.
+    uint64_t sealed_segment_ceiling() const;
+
     // Thread-safe verified payload read using bounded read-only FD cache.
     Bytes read(const Id& id, const Location& loc) const;
 

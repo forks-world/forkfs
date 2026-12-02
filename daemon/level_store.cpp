@@ -105,8 +105,8 @@ void LevelStore::create(const std::string& path) {
         int rc=fsync(fd),saved=errno;close(fd);if(rc<0)throw std::system_error(saved,std::generic_category(),"sync repository directory");
     }
 }
-LevelStore::LevelStore(const std::string& path,size_t object_cache_bytes):LevelStore(path,false,object_cache_bytes) {}
-LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes):object_cache_bytes_(object_cache_bytes) {
+LevelStore::LevelStore(const std::string& path,size_t object_cache_bytes,uint64_t segment_limit):LevelStore(path,false,object_cache_bytes,segment_limit) {}
+LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes,uint64_t segment_limit):object_cache_bytes_(object_cache_bytes) {
     leveldb::Options options;options.create_if_missing=initialize;options.error_if_exists=initialize;
     metrics_=std::make_unique<StoreIoMetrics>();env_=std::make_unique<TimedEnv>(*metrics_);options.env=env_.get();
     options.paranoid_checks=true;options.compression=leveldb::kNoCompression;
@@ -131,7 +131,7 @@ LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cac
     format_=value;
     indexed_sizes_=(value=="FFLDB002" || value=="FFLDB003");
     segmented_=(value=="FFLDB003");
-    if(segmented_)segments_=std::make_unique<SegmentStore>(path);
+    if(segmented_)segments_=std::make_unique<SegmentStore>(path,segment_limit);
     need(read("M/repository",value) && value.size()==16,"invalid repository identity");
     const char* hex="0123456789abcdef";for(unsigned char c:value){repository_+=hex[c>>4];repository_+=hex[c&15];}
     need(read("M/sequence",value),"missing sequence");sequence_=number(value);
@@ -273,7 +273,11 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
         if(segments_)segments_->abandon();
         poisoned_=true;
         throw;
+    } catch(...) {
+        if(wrote_segments && segments_)segments_->abandon();
+        throw;
     }
+    healthy();
     for(const auto& [key,hash]:updates){if(hash)batch.Put("R/"+key,bytes(*hash));else batch.Delete("R/"+key);}
     batch.Put("M/sequence",integer(sequence_+1));batch.Put("M/objects",integer(objects));batch.Put("M/roots",integer(roots));
     if(!segmented_)batch.Put("M/format","FFLDB002");
@@ -321,13 +325,17 @@ std::string LevelStore::metrics_json(bool detailed) const {
 }
 void LevelStore::verify() const {
     std::lock_guard lock(mutex_);healthy();uint64_t roots=0,objects=0;
-    if(segmented_ && segments_)segments_->verify_headers();
+    if(segmented_ && segments_) {
+        std::shared_lock seg_lock(segment_read_mutex_);
+        segments_->verify_headers();
+    }
     leveldb::ReadOptions options;options.verify_checksums=true;std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
     for(it->SeekToFirst();it->Valid();it->Next()) {
         auto key=it->key().ToString(),value=it->value().ToString();
         if(key.starts_with("O/")){
             need(key.size()==34,"invalid object key");
             auto oid=id(key.substr(2));
+            std::shared_lock seg_lock(segment_read_mutex_);
             (void)decode_object_value(oid,value);
             ++objects;
         }
@@ -379,8 +387,8 @@ void LevelStore::compact_gc_ranges() {
     db_->CompactRange(&sb, &se);
     db_->CompactRange(&rb, &re);
 }
-LevelStore::Snapshot LevelStore::gc_snapshot() const {
-    std::lock_guard lock(mutex_);healthy();
+LevelStore::Snapshot LevelStore::gc_snapshot_locked() const {
+    healthy();
     const leveldb::Snapshot* raw=db_->GetSnapshot();
     need(raw!=nullptr,"acquire LevelDB GC snapshot");
     leveldb::DB* db=db_.get();
@@ -388,6 +396,10 @@ LevelStore::Snapshot LevelStore::gc_snapshot() const {
         db->ReleaseSnapshot(static_cast<const leveldb::Snapshot*>(p));
     });
     return {std::move(handle),sequence_.load()};
+}
+LevelStore::Snapshot LevelStore::gc_snapshot() const {
+    std::lock_guard lock(mutex_);
+    return gc_snapshot_locked();
 }
 Bytes LevelStore::object_at(const Snapshot& snap,const Id& object_id) const {
     healthy();need(bool(snap.handle),"missing GC snapshot");
@@ -573,26 +585,32 @@ LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vec
 LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_sparse,bool seal_current) {
     SegmentReclaimResult result{};
     if(!segmented_ || !segments_)return result;
-    healthy();
-    // Seal the currently active segment when requested so every segment <= sealed_ceiling
-    // is immutable; otherwise inspect only already-sealed segments (< active_id).
+    std::lock_guard reclaim_lock(reclaim_mutex_);
+    // Capture the sealed-segment ceiling and LevelDB snapshot atomically under mutex_ so:
+    // 1. No currently active or future segment can have segment_id <= sealed_ceiling.
+    // 2. No in-flight transact() can have appended records to a segment <= sealed_ceiling
+    //    without its O/<id> descriptors already being visible in `snap`.
     uint64_t sealed_ceiling=0;
-    if(seal_current) {
-        sealed_ceiling=segments_->seal_active();
-    } else {
-        const uint64_t active=segments_->active_segment_id();
-        for(const auto& seg:segments_->list_segments()) {
-            if(seg.segment_id!=active)sealed_ceiling=std::max(sealed_ceiling,seg.segment_id);
+    Snapshot snap{};
+    {
+        std::lock_guard lock(mutex_);
+        healthy();
+        try {
+            sealed_ceiling=seal_current?segments_->seal_active():segments_->sealed_segment_ceiling();
+        } catch(const std::system_error&) {
+            segments_->abandon();
+            poisoned_=true;
+            throw;
         }
+        if(sealed_ceiling==0)return result;
+        snap=gc_snapshot_locked();
     }
-    if(sealed_ceiling==0)return result;
 
-    // Scan live O/<id> descriptors at a consistent snapshot without holding mutex_.
+    // Scan live O/<id> descriptors at the captured snapshot without holding mutex_.
     struct LiveRef {Id object_id;SegmentStore::Location loc;};
     std::map<uint64_t,uint64_t> live_bytes;
     std::map<uint64_t,std::vector<LiveRef>> live_entries;
     {
-        auto snap=gc_snapshot();
         leveldb::ReadOptions ro;
         ro.verify_checksums=true;
         ro.fill_cache=false;
@@ -608,6 +626,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
             }
         }
         status(it->status(),"scan object locations for segment reclaim");
+        snap={};
     }
 
     auto disk_segments=segments_->list_segments();
@@ -634,42 +653,54 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
         if(dead_bytes<4096 || live_used*5>seg.file_bytes*3)continue;
 
         const auto& refs=live_entries[seg.segment_id];
-        constexpr size_t relocate_batch=4096;
+        constexpr size_t relocate_batch=64;
         for(size_t at=0;at<refs.size();) {
             const size_t end=std::min(refs.size(),at+relocate_batch);
-            struct Moved {Id object_id;SegmentStore::Location old_loc;SegmentStore::Location new_loc;};
-            std::vector<Moved> moved;
-            moved.reserve(end-at);
-            try {
-                for(size_t i=at;i<end;++i) {
-                    auto payload=segments_->read(refs[i].object_id,refs[i].loc);
-                    auto new_loc=segments_->append(refs[i].object_id,payload);
-                    moved.push_back({refs[i].object_id,refs[i].loc,new_loc});
-                }
-                segments_->sync();
-            } catch(const std::system_error&) {
-                segments_->abandon();
-                poisoned_=true;
-                throw;
+            struct Prepared {Id object_id;SegmentStore::Location old_loc;Bytes payload;};
+            std::vector<Prepared> prepared;
+            prepared.reserve(end-at);
+            // Read payloads from the sealed segment outside mutex_ so foreground
+            // writes are not blocked by old-segment disk I/O.
+            for(size_t i=at;i<end;++i) {
+                prepared.push_back({refs[i].object_id,refs[i].loc,
+                                    segments_->read(refs[i].object_id,refs[i].loc)});
             }
-            fault("segment_relocate_after_sync");
             {
+                // Serialize active-segment append/sync/abandon and descriptor update
+                // under mutex_ so Phase B never races with transact() on active_fd_.
                 std::lock_guard lock(mutex_);healthy();
-                leveldb::WriteBatch batch;
-                size_t updates=0;
+                struct Moved {Id object_id;SegmentStore::Location old_loc;SegmentStore::Location new_loc;};
+                std::vector<Moved> moved;
+                moved.reserve(prepared.size());
                 leveldb::ReadOptions ro;ro.verify_checksums=true;ro.fill_cache=false;
-                for(const auto& m:moved) {
-                    std::string cur;
-                    auto raw_key="O/"+bytes(m.object_id);
-                    auto s=db_->Get(ro,raw_key,&cur);
-                    if(s.IsNotFound())continue;
-                    status(s,"check object location during segment relocation");
-                    if(cur==SegmentStore::encode_location(m.old_loc)) {
-                        batch.Put(raw_key,SegmentStore::encode_location(m.new_loc));
-                        ++updates;
+                bool wrote_relocated=false;
+                try {
+                    for(const auto& item:prepared) {
+                        std::string cur;
+                        auto raw_key="O/"+bytes(item.object_id);
+                        auto s=db_->Get(ro,raw_key,&cur);
+                        if(s.IsNotFound())continue;
+                        status(s,"check object location during segment relocation");
+                        if(cur!=SegmentStore::encode_location(item.old_loc))continue;
+                        auto new_loc=segments_->append(item.object_id,item.payload);
+                        wrote_relocated=true;
+                        moved.push_back({item.object_id,item.old_loc,new_loc});
                     }
+                    if(wrote_relocated)segments_->sync();
+                } catch(const std::system_error&) {
+                    segments_->abandon();
+                    poisoned_=true;
+                    throw;
+                } catch(...) {
+                    if(wrote_relocated)segments_->abandon();
+                    throw;
                 }
-                if(updates>0) {
+                if(!moved.empty()) {
+                    fault("segment_relocate_after_sync");
+                    leveldb::WriteBatch batch;
+                    for(const auto& m:moved) {
+                        batch.Put("O/"+bytes(m.object_id),SegmentStore::encode_location(m.new_loc));
+                    }
                     fault("segment_relocate_before_write");
                     leveldb::WriteOptions wo;wo.sync=true;
                     auto s=db_->Write(wo,&batch);

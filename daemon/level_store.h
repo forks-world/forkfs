@@ -44,7 +44,8 @@ public:
     };
     static void create(const std::string& path);
     static constexpr size_t default_object_cache_bytes=8*1024*1024;
-    explicit LevelStore(const std::string& path,size_t object_cache_bytes=default_object_cache_bytes);
+    explicit LevelStore(const std::string& path,size_t object_cache_bytes=default_object_cache_bytes,
+                        uint64_t segment_limit=SegmentStore::default_segment_limit);
     ~LevelStore();
     void transact(uint64_t expected,const std::vector<Mutation>& changes);
     std::vector<unsigned char> object(const Id& id) const;
@@ -82,10 +83,13 @@ public:
     void poison() {poisoned_=true;}
     bool requires_reopen() const {return poisoned_;}
 private:
-    LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes);
+    LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes,
+               uint64_t segment_limit=SegmentStore::default_segment_limit);
+    Snapshot gc_snapshot_locked() const;
     bool read(const std::string& key,std::string& value) const;
     std::vector<unsigned char> decode_object_value(const Id& id,const std::string& value) const;
     void healthy() const;
+    mutable std::mutex reclaim_mutex_;
     mutable std::mutex mutex_;
     mutable std::shared_mutex segment_read_mutex_;
     struct RootFact {bool found;std::string value;};
