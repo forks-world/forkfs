@@ -4,13 +4,16 @@ Use this reference when a PR base has advanced through a stacked series or has
 rewritten equivalent commits.
 
 For forkfs, the ordinary base is `main`; use another base only for an explicitly
-documented stack. Read `docs/M1_DESIGN.md`, `arch.md`, and the affected core/CLI
-tests when resolving storage behavior. Preserve snapshot gates and immutable
-flags, hardlink groups, store/world identity checks, SQLite transaction
-boundaries, and the pool/GC state transitions touched by the change. In
-particular, a conflict fix must not let GC delete a live world or a tree still
-being created. Use the macOS/APFS validation in `../SKILL.md`; a Linux compile
-or an unrelated database test suite is not evidence for these invariants.
+documented stack. Read `docs/REVISION_ONLY.md`, `docs/COW_METADATA_TREE.md`,
+`daemon/README.md`, `arch.md`, and the affected daemon/runtime tests when
+resolving storage behavior. Preserve immutable revision roots and object IDs,
+World head atomic publication, open-handle pinning, LevelDB write-batch
+boundaries, FFRPC protocol compatibility, and the retention/GC state transitions
+touched by the change. In particular, a conflict fix must not let GC delete an
+object reachable from a live World, retained revision, active handle, or
+in-flight write. Use the `forkfsd` validation in `../SKILL.md` (and macOS/APFS
+checks when macOS/FSKit behavior is involved); an unrelated test suite is not
+evidence for these invariants.
 
 ## Establish the commit mapping
 
