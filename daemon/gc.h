@@ -111,8 +111,10 @@ private:
     std::vector<std::pair<Id, int>> pending_;
     std::vector<Id> pending_sweep_objects_;
     std::vector<std::pair<std::string, Id>> pending_sweep_roots_;
+    std::string root_cursor_;
     std::string registry_cursor_;
     std::string object_cursor_;
+    bool roots_eof_ = false;
     bool registry_eof_ = false;
     bool object_eof_ = false;
     size_t scanned_objects_ = 0;

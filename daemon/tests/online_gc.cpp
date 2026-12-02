@@ -348,6 +348,64 @@ void test_memory_budget_and_cancel() {
     c.verify();
     fs.verify();
 }
+
+void test_incremental_root_enumeration_skips_registry() {
+    TempDir tmp("pagedroots");
+    auto repo = (tmp.path / "db").string();
+    forkfs::Container::create(repo);
+    forkfs::Container c(repo);
+    forkfs::Namespace fs(c);
+    fs.initialize();
+
+    // Create multiple non-registry roots (revisions + worlds) and heavy write churn
+    // so historical registry roots vastly outnumber live non-registry roots.
+    for (int i = 0; i < 6; ++i) {
+        fs.write("/snap", bytes_of("rev-" + std::to_string(i)));
+        fs.snapshot("r" + std::to_string(i));
+    }
+    fs.fork("r0", "w1");
+    fs.fork("r1", "w2");
+    for (int i = 0; i < 60; ++i) {
+        fs.write("/churn", filled(static_cast<unsigned char>((i % 251) + 1), 2048));
+    }
+    fs.remove("/churn", false);
+
+    // start() must return immediately in marking without scanning LevelDB roots synchronously.
+    forkfs::GcOptions opts;
+    opts.mark_budget = 2;
+    opts.scan_budget = 2;
+    opts.sweep_batch_size = 8;
+    opts.compact = false;
+    auto st = c.gc_start(opts);
+    CHECK(st.active && st.phase == "marking");
+    CHECK(st.live_objects == 0 && st.pending_marks == 0);
+
+    // First step enumerates at most min(mark_budget, scan_budget) non-registry roots.
+    st = c.gc_step();
+    CHECK(st.active && st.phase == "marking");
+    CHECK(st.live_objects > 0 && st.live_objects <= 2);
+
+    size_t marking_steps = 1;
+    while (st.active) {
+        if (st.phase == "marking") ++marking_steps;
+        st = c.gc_step();
+    }
+    CHECK(marking_steps > 2);
+    CHECK(st.rounds_completed == 1);
+    CHECK(st.collected_objects >= 50);
+    CHECK(st.collected_roots >= 50);
+
+    for (int i = 0; i < 6; ++i) {
+        forkfs::Namespace rev(c, "r" + std::to_string(i), true);
+        CHECK(rev.read("/snap") == bytes_of("rev-" + std::to_string(i)));
+    }
+    forkfs::Namespace w1(c, "w1", false);
+    CHECK(w1.read("/snap") == bytes_of("rev-0"));
+    forkfs::Namespace w2(c, "w2", false);
+    CHECK(w2.read("/snap") == bytes_of("rev-1"));
+    c.verify();
+    fs.verify();
+}
 }
 
 int main() {
@@ -364,6 +422,8 @@ int main() {
         test_concurrent_background_gc_stress();
         std::cout << "6: memory_budget_and_cancel\n" << std::flush;
         test_memory_budget_and_cancel();
+        std::cout << "7: incremental_root_enumeration_skips_registry\n" << std::flush;
+        test_incremental_root_enumeration_skips_registry();
         std::cout << "online GC C++ tests passed\n";
         return 0;
     } catch (const std::exception& e) {

@@ -221,8 +221,10 @@ void GcEngine::cleanup_round_locked() {
     pending_.clear();
     pending_sweep_objects_.clear();
     pending_sweep_roots_.clear();
+    root_cursor_.clear();
     registry_cursor_.clear();
     object_cursor_.clear();
+    roots_eof_ = false;
     registry_eof_ = false;
     object_eof_ = false;
     phase_ = Phase::Idle;
@@ -296,8 +298,10 @@ GcStatus GcEngine::start(const GcOptions& options) {
     pending_.clear();
     pending_sweep_objects_.clear();
     pending_sweep_roots_.clear();
+    root_cursor_.clear();
     registry_cursor_.clear();
     object_cursor_.clear();
+    roots_eof_ = false;
     registry_eof_ = false;
     object_eof_ = false;
     scanned_objects_ = 0;
@@ -310,19 +314,11 @@ GcStatus GcEngine::start(const GcOptions& options) {
     round_start_ = std::chrono::steady_clock::now();
 
     try {
-        auto& store = container_.journal_->level_store();
-        for (const auto& [key, id] : store.roots_at(start_snap_, "")) {
-            if (key.starts_with(registry_prefix)) continue;
-            auto payload = store.object_at(start_snap_, id);
-            live_.insert(id);
-            enqueue_root(key, id, payload);
-            check_memory_budget();
-        }
         for (const auto& m : pinned_manifests) {
             pending_.emplace_back(m, 1);
             check_memory_budget();
         }
-        phase_ = pending_.empty() ? Phase::ReMarking : Phase::Marking;
+        phase_ = Phase::Marking;
         {
             std::lock_guard slock(state_mutex_);
             ++snapshot_status_.round;
@@ -349,8 +345,24 @@ GcStatus GcEngine::step() {
         };
 
         if (phase_ == Phase::Marking) {
-            trace_items(start_snap_, options_.mark_budget);
-            if (pending_.empty()) phase_ = Phase::ReMarking;
+            size_t remaining = options_.mark_budget;
+            if (!roots_eof_) {
+                const size_t root_limit = std::min(remaining, options_.scan_budget);
+                auto page = store.scan_roots_at(start_snap_, "", root_cursor_, root_limit, registry_prefix);
+                root_cursor_ = page.next_cursor;
+                roots_eof_ = page.eof;
+                for (const auto& [key, id] : page.roots) {
+                    auto payload = store.object_at(start_snap_, id);
+                    live_.insert(id);
+                    enqueue_root(key, id, payload);
+                    check_memory_budget();
+                }
+                remaining = remaining > page.roots.size() ? remaining - page.roots.size() : 0;
+            }
+            if (remaining > 0 && !pending_.empty()) {
+                trace_items(start_snap_, remaining);
+            }
+            if (roots_eof_ && pending_.empty()) phase_ = Phase::ReMarking;
         } else if (phase_ == Phase::ReMarking) {
             if (!pending_.empty()) {
                 trace_items(remark_snap_, options_.mark_budget);

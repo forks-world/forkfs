@@ -396,7 +396,20 @@ LevelStore::ObjectScanPage LevelStore::scan_objects_at(const Snapshot& snap,cons
     page.eof=!it->Valid() || !it->key().starts_with("O/");
     return page;
 }
-LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit) const {
+namespace {
+std::optional<std::string> prefix_upper_bound(const std::string& prefix) {
+    for(size_t i=prefix.size();i>0;--i) {
+        auto c=static_cast<unsigned char>(prefix[i-1]);
+        if(c<0xff) {
+            std::string upper=prefix.substr(0,i);
+            upper.back()=static_cast<char>(c+1);
+            return upper;
+        }
+    }
+    return std::nullopt;
+}
+}
+LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit,const std::string& exclude_prefix) const {
     healthy();need(bool(snap.handle) && limit>0,"invalid GC root scan");
     leveldb::ReadOptions options;
     options.verify_checksums=true;
@@ -404,20 +417,33 @@ LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const st
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
     const std::string search="R/"+prefix;
+    const std::string exclude=exclude_prefix.empty()?std::string():("R/"+exclude_prefix);
+    const auto exclude_upper=exclude.empty()?std::nullopt:prefix_upper_bound(exclude);
+    auto skip_excluded=[&]() {
+        if(!exclude.empty() && it->Valid() && it->key().starts_with(exclude)) {
+            if(exclude_upper)it->Seek(*exclude_upper);
+            else return false;
+        }
+        return true;
+    };
     const std::string start=after_key.empty()?search:("R/"+after_key);
     it->Seek(start);
     if(!after_key.empty() && it->Valid() && it->key().ToString()==start)it->Next();
     RootScanPage page;
     page.roots.reserve(limit);
+    bool exhausted=false;
     while(it->Valid() && it->key().starts_with(search) && page.roots.size()<limit) {
+        if(!skip_excluded()){exhausted=true;break;}
+        if(!it->Valid() || !it->key().starts_with(search))break;
         auto key=it->key().ToString().substr(2);
         auto ref=id(it->value().ToString());
         page.next_cursor=key;
         page.roots.emplace_back(std::move(key),ref);
         it->Next();
     }
+    if(!exhausted && !skip_excluded())exhausted=true;
     status(it->status(),"scan GC snapshot roots");
-    page.eof=!it->Valid() || !it->key().starts_with(search);
+    page.eof=exhausted || !it->Valid() || !it->key().starts_with(search);
     return page;
 }
 void LevelStore::set_gc_barrier(bool active) {

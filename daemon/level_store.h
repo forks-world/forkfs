@@ -53,7 +53,7 @@ public:
     std::optional<Id> root_at(const Snapshot& snap,const std::string& key) const;
     std::vector<std::pair<std::string,Id>> roots_at(const Snapshot& snap,const std::string& prefix) const;
     ObjectScanPage scan_objects_at(const Snapshot& snap,const std::string& after_raw_id,size_t limit) const;
-    RootScanPage scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit) const;
+    RootScanPage scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit,const std::string& exclude_prefix="") const;
     void set_gc_barrier(bool active);
     std::vector<std::string> take_gc_dirty_roots();
     bool has_gc_dirty_roots() const;
