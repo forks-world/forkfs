@@ -82,6 +82,12 @@ bool parse_segment_filename(const std::string& name, uint64_t& id_out) {
     return true;
 }
 
+bool is_staging_segment_filename(const std::string& name) {
+    if (!name.ends_with(".tmp")) return false;
+    uint64_t ignored = 0;
+    return parse_segment_filename(name.substr(0, name.size() - 4), ignored);
+}
+
 std::string hex16(uint64_t value) {
     static constexpr char hex[] = "0123456789abcdef";
     std::string out(16, '0');
@@ -181,6 +187,7 @@ SegmentStore::SegmentStore(const std::string& repo_path, uint64_t segment_limit)
     struct stat st{};
     if (lstat(dir_.c_str(), &st) < 0) io_fail("stat segments directory");
     need(S_ISDIR(st.st_mode), "segments path is not a directory");
+    cleanup_staging_segments();
     for (const auto& seg : list_segments()) {
         max_segment_id_ = std::max(max_segment_id_, seg.segment_id);
     }
@@ -203,6 +210,41 @@ SegmentStore::Bytes SegmentStore::make_header(uint64_t segment_id) {
     std::memcpy(hdr.data(), prefix.data(), 16);
     std::memcpy(hdr.data() + 16, digest.data(), 32);
     return hdr;
+}
+
+void SegmentStore::cleanup_staging_segments() const {
+    DIR* dp = opendir(dir_.c_str());
+    if (!dp) io_fail("open segments directory for recovery");
+    bool removed = false;
+    try {
+        while (true) {
+            errno = 0;
+            dirent* ent = readdir(dp);
+            if (!ent) {
+                if (errno != 0) io_fail("read segments directory for recovery");
+                break;
+            }
+            std::string name(ent->d_name);
+            if (!is_staging_segment_filename(name)) continue;
+            auto full = dir_ + "/" + name;
+            struct stat st{};
+            if (lstat(full.c_str(), &st) < 0) {
+                if (errno == ENOENT) continue;
+                io_fail("stat staging data segment");
+            }
+            need(S_ISREG(st.st_mode), "staging segment entry is not a regular file");
+            if (unlink(full.c_str()) < 0) {
+                if (errno == ENOENT) continue;
+                io_fail("unlink staging data segment");
+            }
+            removed = true;
+        }
+    } catch (...) {
+        closedir(dp);
+        throw;
+    }
+    closedir(dp);
+    if (removed) sync_dir();
 }
 
 void SegmentStore::sync_dir() const {
@@ -238,21 +280,38 @@ void SegmentStore::open_new_segment_locked() {
     need(max_segment_id_ != UINT64_MAX, "segment id exhausted");
     const uint64_t next_id = max_segment_id_ + 1;
     const auto path = segment_path(next_id);
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) io_fail("create data segment");
+    const auto tmp_path = path + ".tmp";
+    struct stat existing{};
+    if (lstat(path.c_str(), &existing) == 0) {
+        throw std::runtime_error("target data segment already exists");
+    } else if (errno != ENOENT) {
+        io_fail("stat target data segment");
+    }
+    int fd = open(tmp_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) io_fail("create staging data segment");
+    bool renamed = false;
     try {
         auto hdr = make_header(next_id);
+        if (int code = injected_io_errno("segment-header")) {
+            // Simulate a partial header write before ENOSPC/EIO.
+            (void)pwrite(fd, hdr.data(), hdr.size() / 2, 0);
+            throw std::system_error(code, std::generic_category(), "injected segment header error");
+        }
         pwrite_all(fd, hdr.data(), hdr.size(), 0);
+        fault("segment_after_header_tmp");
         auto start = Clock::now();
         sync_fd(fd);
+        if (rename(tmp_path.c_str(), path.c_str()) < 0) io_fail("publish data segment");
+        renamed = true;
+        max_segment_id_ = next_id;
         sync_dir();
         sync_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
         ++sync_calls_;
     } catch (...) {
         close(fd);
+        if (!renamed) (void)unlink(tmp_path.c_str());
         throw;
     }
-    max_segment_id_ = next_id;
     active_fd_ = fd;
     active_id_ = next_id;
     active_end_ = header_size;
@@ -417,6 +476,7 @@ std::vector<SegmentStore::SegmentInfo> SegmentStore::list_segments() const {
             }
             std::string name(ent->d_name);
             if (name == "." || name == "..") continue;
+            if (is_staging_segment_filename(name)) continue;
             uint64_t seg_id = 0;
             need(parse_segment_filename(name, seg_id), "unexpected file in segments directory");
             struct stat st{};

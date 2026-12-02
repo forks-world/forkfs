@@ -93,6 +93,7 @@ private:
     std::string segment_path(uint64_t segment_id) const;
     static Bytes make_header(uint64_t segment_id);
     std::shared_ptr<OpenFd> open_for_read(uint64_t segment_id) const;
+    void cleanup_staging_segments() const;
     void sync_dir() const;
     void open_new_segment_locked();
 

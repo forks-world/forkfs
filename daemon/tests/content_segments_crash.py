@@ -141,16 +141,17 @@ def test_segment_write_and_relocate_crashes():
         run('fs-snapshot', baseline, 'base', binary=FAULT, env=env_small)
 
         # 1. Crash during segment write (before LevelDB metadata publication).
-        for stage in ('segment_before_append', 'segment_after_append', 'segment_after_sync'):
+        for stage in ('segment_after_header_tmp', 'segment_before_append', 'segment_after_append', 'segment_after_sync'):
             db = root / f'db-{stage}'
             shutil.copytree(baseline, db)
             inp.write_bytes(b'new-uncommitted' * 2000)
             p = run('fs-write', db, '/keep', inp, binary=FAULT,
                     env={**env_small, 'FORKFS_TEST_CRASH': stage}, check=False)
             assert p.returncode == 86, (stage, p.returncode, p.stderr)
-            # Old state must be 100% intact and verifiable!
+            # Old state must be 100% intact and verifiable (including offline GC)!
             run('check', db)
             run('fs-check', db)
+            run('gc', db)
             assert run('fs-cat', db, '/keep').stdout == b'old-keep'
             # Writing after crash recovers cleanly onto a fresh/valid tail.
             inp.write_bytes(b'after-recovery')
@@ -205,7 +206,7 @@ def test_segment_io_errors_fail_closed():
         run('fs-write', baseline, '/file', inp)
         run('fs-snapshot', baseline, 'base')
 
-        for op, code in (('segment-append', errno.ENOSPC), ('segment-sync', errno.EIO)):
+        for op, code in (('segment-header', errno.ENOSPC), ('segment-append', errno.ENOSPC), ('segment-sync', errno.EIO)):
             db = root / f'db-{op}'
             shutil.copytree(baseline, db)
             runtime = root / f'run-{op}'
@@ -228,9 +229,10 @@ def test_segment_io_errors_fail_closed():
                 assert st['requires_reopen'] is True, st
             finally:
                 stop_daemon(proc)
-            # After reopen, old state is completely preserved and verifiable.
+            # After reopen, old state is completely preserved and verifiable (including offline GC).
             run('check', db)
             run('fs-check', db)
+            run('gc', db)
             assert run('fs-cat', db, '/file').stdout == b'stable-content'
             assert run('fs-cat', db, '/file', '--revision', 'base').stdout == b'stable-content'
 

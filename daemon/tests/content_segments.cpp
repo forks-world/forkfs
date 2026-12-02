@@ -440,6 +440,44 @@ void test_concurrent_rollover_during_online_reclaim() {
     }
     store.verify();
 }
+
+void test_stale_staging_segment_recovered_on_open() {
+    TempDir tmp("staging");
+    auto repo = tmp.path / "db";
+    forkfs::Container::create(repo.string());
+    {
+        forkfs::Container c(repo.string());
+        forkfs::Namespace fs(c);
+        fs.initialize();
+        fs.write("/keep", bytes_of("committed-before-crash"));
+        c.verify();
+    }
+    // Simulate a crash mid-header-write leaving a truncated staging segment file.
+    auto stale_tmp = repo / "segments" / "DATA-0000000000000009.seg.tmp";
+    {
+        std::ofstream f(stale_tmp, std::ios::binary | std::ios::trunc);
+        f.write("FFSEG001", 8);
+    }
+    CHECK(std::filesystem::exists(stale_tmp));
+
+    // Reopening must discard the incomplete staging file cleanly without failing verify/gc.
+    {
+        forkfs::Container c(repo.string());
+        CHECK(!std::filesystem::exists(stale_tmp));
+        c.verify();
+        forkfs::Namespace fs(c);
+        CHECK(fs.read("/keep") == bytes_of("committed-before-crash"));
+        fs.verify();
+        auto st = c.gc_run();
+        CHECK(!st.active && st.rounds_completed == 1);
+        // Subsequent writes must advance from real max segment (1 -> 2), ignoring stale .tmp (9).
+        fs.write("/after", bytes_of("written-after-recovery"));
+        CHECK(fs.read("/after") == bytes_of("written-after-recovery"));
+        c.verify();
+    }
+    CHECK(std::filesystem::exists(repo / "segments" / "DATA-0000000000000002.seg"));
+    CHECK(!std::filesystem::exists(repo / "segments" / "DATA-0000000000000009.seg"));
+}
 }
 
 int main() {
@@ -450,6 +488,7 @@ int main() {
         test_concurrent_readers_during_segment_relocation();
         test_sealed_segment_ceiling_monotonic();
         test_concurrent_rollover_during_online_reclaim();
+        test_stale_staging_segment_recovered_on_open();
         std::cout << "content segments C++ tests passed\n";
         return 0;
     } catch (const std::exception& e) {
