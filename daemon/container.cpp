@@ -270,7 +270,8 @@ std::string Container::status() const {
     std::lock_guard lock(mutex_);
     return "{\"service\":\"forkfsd\",\"state\":\"" +
         (journal_->is_leveldb()?std::string("leveldb"):std::string("object-journal")) + "\",\"storage_engine\":\"" +
-        (journal_->is_leveldb()?std::string("leveldb"):std::string("legacy")) + "\",\"repository_id\":\"" + id_ +
+        (journal_->is_leveldb()?std::string("leveldb"):std::string("legacy")) + "\",\"storage_format\":\"" +
+        (journal_->is_leveldb()?journal_->level_store().format():std::string("legacy")) + "\",\"repository_id\":\"" + id_ +
         "\",\"degraded_anchor\":" + (degraded_ ? "true" : "false") +
         ",\"mounted\":false,\"transactions_supported\":true,\"requires_reopen\":"+(journal_->requires_reopen()?"true":"false")+",\"last_committed_seq\":" +
         std::to_string(journal_->sequence()) + ",\"checkpoint_seq\":" +
@@ -340,7 +341,9 @@ size_t Container::collect_garbage() {
     // Remove only unreachable entries; live indices remain usable for dedup.
     std::vector<std::string> obsolete;
     for(const auto& key:registry)if(!live.contains(j.root_object(key)))obsolete.push_back(key);
-    auto removed=j.collect(j.sequence(),live,obsolete);allocation_cache_->prune();tree_height_cache_->prune();j.compact();return removed;
+    auto removed=j.collect(j.sequence(),live,obsolete);allocation_cache_->prune();tree_height_cache_->prune();
+    (void)j.level_store().reclaim_segments(true,true);
+    j.compact();return removed;
 }
 }
 

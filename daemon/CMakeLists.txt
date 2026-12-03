@@ -21,10 +21,10 @@ forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp gc.c
 forkfs_object(forkfs_cli main.cpp rpc.cpp rpc_client.cpp)
 forkfs_object(forkfs_metadata_tree_obj metadata_tree.cpp)
 forkfs_object(forkfs_journal_obj journal.cpp)
-forkfs_object(forkfs_level_obj level_store.cpp)
+forkfs_object(forkfs_level_obj level_store.cpp segment_store.cpp)
 forkfs_object(forkfs_journal_fault_obj journal.cpp)
 target_compile_definitions(forkfs_journal_fault_obj PRIVATE FORKFS_TEST_FAULTS=1)
-forkfs_object(forkfs_level_fault_obj level_store.cpp)
+forkfs_object(forkfs_level_fault_obj level_store.cpp segment_store.cpp)
 target_compile_definitions(forkfs_level_fault_obj PRIVATE FORKFS_TEST_FAULTS=1)
 forkfs_object(forkfs_compaction_obj compaction.cpp)
 forkfs_object(forkfs_compaction_fault_obj compaction.cpp)
@@ -470,6 +470,16 @@ set_tests_properties(forkfsd_online_gc PROPERTIES TIMEOUT 120)
 add_test(NAME forkfsd_online_gc_rpc COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/online_gc_rpc.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfsd_leveldb_fault_test>)
 set_tests_properties(forkfsd_online_gc_rpc PROPERTIES TIMEOUT 120)
+
+add_executable(forkfsd_content_segments_test tests/content_segments.cpp
+    $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
+    $<TARGET_OBJECTS:forkfs_compaction_obj>)
+target_link_libraries(forkfsd_content_segments_test PRIVATE forkfs_metadata)
+add_test(NAME forkfsd_content_segments COMMAND forkfsd_content_segments_test)
+set_tests_properties(forkfsd_content_segments PROPERTIES TIMEOUT 120)
+add_test(NAME forkfsd_content_segments_crash COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/content_segments_crash.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfsd_leveldb_fault_test>)
+set_tests_properties(forkfsd_content_segments_crash PROPERTIES TIMEOUT 120)
 
 if(APPLE)
     # Use host APFS scratch independently of the build filesystem; no FSKit mount needed.
