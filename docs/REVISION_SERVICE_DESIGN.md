@@ -53,7 +53,7 @@ flowchart TD
 
 ## 2. 规范对象模型与格式契约（对齐 `origin/main`）
 
-Revision Service 传输与校验的唯一对象单位是**不可变、内容寻址的规范字节对象**。对象 ID 为原始规范字节的 SHA-256（32 字节 / 64 位小写 hex）；Repository ID 为 16 字节 / 32 位小写 hex。所有 JSON 中的 `uint64` 字段一律序列化为无前导零的十进制字符串，避免跨语言精度丢失。
+Revision Service 传输与校验的唯一对象单位是**不可变、内容寻址的规范字节对象**。对象 ID 采用与 `daemon/journal.cpp` 中 `Journal::object_id` 完全一致的域分离 SHA-256（32 字节 / 64 位小写 hex）：`object_id(payload) = SHA-256("forkfs.object.v0" || LE16(4) || LE16(0) || LE64(len(payload)) || payload)`；Repository ID 为 16 字节 / 32 位小写 hex。所有 JSON 中的 `uint64` 字段一律序列化为无前导零的十进制字符串，避免跨语言精度丢失。
 
 ### 2.1 当前支持的规范对象与上限
 
@@ -63,8 +63,8 @@ Revision Service 传输与校验的唯一对象单位是**不可变、内容寻�
 | --- | --- | --- | --- |
 | **Revision 描述符** | `FFREV001` | 固定 80 字节：`magic(8)` + `manifest_id(32)` + `parent_revision_id(32, 全 0 表示无父)` + `source_sequence(u64 LE)` | 校验长度、magic、引用的 `manifest_id` 存在且合法；非零 `parent_revision_id` 存在且为合法 revision |
 | **Namespace Manifest** | `FFTREE01` | 固定 40 字节：`magic(8)` + `tree_root_id(32)` | 指向合法 CoW treap 根节点（全 0 不合法，命名空间必须包含 `\0forkfs/root`） |
-| **CoW 树节点** | `FFTRNO01` | ≥ 108 字节：`magic(8)` + `key_len(u32 LE)` + `value_id(32)` + `left_id(32)` + `right_id(32)` + `key` | `key` 以 `\0forkfs/` 开头且长度在 `8..1024`；`value_id` 非零；满足 BST 键序、确定性 treap priority（`SHA-256("forkfs.metadata.priority.v1" || key)`）与最大深度 `256` |
-| **Inode 记录** | `FFINOD01`–`FFINOD05` | `FFINOD01`(48B) / `FFINOD02`(64B, atime & birthtime) / `FFINOD03`(64B, >64 MiB 大文件，上限 1 TiB) / `FFINOD04`(72B, BSD `hidden`/`nodump` flags) / `FFINOD05`(72B, UNIX domain socket) | 校验长度、type 枚举、reserved 字段为 0 与对应键位约束 |
+| **CoW 树节点** | `FFTRNO01` | ≥ 108 字节：`magic(8)` + `key_len(u32 LE)` + `value_id(32)` + `left_id(32)` + `right_id(32)` + `key` | `key` 以 `\0forkfs/` 开头且长度在 `8..1024`；`value_id` 非零；满足 BST 键序、确定性 treap priority（`priority(key) = object_id("forkfs.metadata.priority.v1" \|\| key)`，与 `daemon/metadata_tree.cpp` 一致，等优先级时按 `key` 降序破平，即 `pa == pb ? a.key > b.key : pa > pb`）与最大深度 `256` |
+| **Inode 记录** | `FFINOD01`–`FFINOD05` | `FFINOD01`(48B) / `FFINOD02`(64B, atime & birthtime) / `FFINOD03`(64B, >64 MiB 大文件，上限 1 TiB) / `FFINOD04`(72B, BSD `hidden`/`nodump` flags) / `FFINOD05`(72B, UNIX domain socket) | 校验长度、type 枚举、`encoded_mode` 掩去 `0x80000000` xattr 存在标记后权限位仅限 `01777`（与 `daemon/namespace.cpp::decode_inode()` 一致）、reserved 字段为 0 与对应键位约束 |
 | **叶数据对象** | 无 magic（裸字节） | 内容块 / 内联内容 / symlink 目标 / xattr 值 / 目录项值；单对象硬上限 `256 KiB`（`SegmentStore::max_payload_bytes`） | **严格按父键角色判定为叶对象**，绝不因文件内容恰巧以 `FF...` 开头而误判为元数据节点 |
 
 > **历史兼容与未来演进**：旧 `FFMAN001`/`FFMAN002`/`FFRUN001` 仅作只读兼容（默认拒绝新发布，除非能力协商显式开启）。未来若引入多父 revision（如 `FFREV002`）或新 inode 版本（如 `FFINOD06`），必须通过 `/capabilities` 显式协商；服务端遇到未声明支持的新格式版本必须拒绝发布，不得静默降级或改写字节（保持 `object_id` 跨机器不变）。
@@ -198,13 +198,13 @@ Record[i]:   object_id(32B) | payload_len(u32 LE, <= 262144) | payload(payload_l
 PackTrailer: pack_digest(32B, SHA-256("forkfs.revision-service.pack.v1\0" || Header + 所有 Record))
 ```
 
-- 服务端与客户端均先校验 `pack_digest` 与 `context_hash`，再逐条校验 `SHA-256(payload) == object_id`（详细帧定义与完整端点契约见 [`REVISION_SERVICE_API.md`](REVISION_SERVICE_API.md)）。
-- 单个 pack 默认上限 `16 MiB`（可经 `GET R/capabilities` 协商），支持断点按批次续传。
+- 服务端与客户端均先校验 `pack_digest` 与 `context_hash`，再逐条校验 §2 规范域分离哈希 `object_id(payload) == object_id`（详细帧定义与完整端点契约见 [`REVISION_SERVICE_API.md`](REVISION_SERVICE_API.md)）。
+- 单个 pack 的对象 payload 总字节数默认上限为 `max_pack_payload_bytes = 16 MiB`（可经 `GET R/capabilities` 协商；不含 `FFPK0001` 帧头/记录头/trailer 开销，线缆编码上限为 `48 + 36 * max_pack_records + max_pack_payload_bytes + 32`），支持断点按批次续传。
 
 ### 4.3 服务端闭包校验规则（Fail-Closed）
 
 `POST R/uploads/{upload_id}:commit` 只有在服务端独立验证全部条件成立后才返回成功：
-1. `revision_id` 对应字节合法解析为 `FFREV001`（或已协商的扩展版本），且 `SHA-256(bytes) == revision_id`；
+1. `revision_id` 对应字节合法解析为 `FFREV001`（或已协商的扩展版本），且规范域分离哈希 `object_id(bytes) == revision_id`；
 2. 若 `parent_revision_id` 非全零，父 revision 必须已在服务端完成验证（或随本次上传一并闭环校验，拒绝悬空父引用）；
 3. `manifest_id` 解析为合法 `FFTREE01`，整棵 `FFTRNO01` CoW 树通过键序、treap priority、深度（≤ 256）及 `\0forkfs/root` 存在性校验；
 4. 所有引用的 `FFINOD01`–`FFINOD05` 记录格式、类型、大小与保留位合法；

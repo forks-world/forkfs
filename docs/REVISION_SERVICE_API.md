@@ -24,7 +24,7 @@
 | 类型 | 规范格式 | 约束 |
 | --- | --- | --- |
 | `RepositoryId` | 32 位小写 hex（16 字节） | 匹配 `^[0-9a-f]{32}$` |
-| `ObjectId` / `RevisionId` / `ManifestId` | 64 位小写 hex（32 字节 SHA-256） | 匹配 `^[0-9a-f]{64}$`；与 `forkfsd` 一致的域分离哈希 `SHA-256("forkfs.object.v0" \|\| LE16(4) \|\| LE16(0) \|\| LE64(len) \|\| payload)` |
+| `ObjectId` / `RevisionId` / `ManifestId` | 64 位小写 hex（32 字节 SHA-256） | 匹配 `^[0-9a-f]{64}$`；规范域分离哈希 `object_id(payload) = SHA-256("forkfs.object.v0" \|\| LE16(4) \|\| LE16(0) \|\| LE64(len(payload)) \|\| payload)`（与 `daemon/journal.cpp` 中 `Journal::object_id` 完全一致） |
 | `RefName` | UTF-8 字符串，1..128 字节 | 字符集 `[a-zA-Z0-9._/-]`；禁止前导/尾随 `/`、禁止 `//`、禁止 `.` 或 `..` 路径段 |
 | `Uint64String` | 十进制无符号整数字符串 | 匹配 `^(0\|[1-9][0-9]*)$` 且值 ≤ `2^64-1`；**所有 JSON u64 均用字符串表示**，避免跨语言精度丢失 |
 | `Timestamp` | RFC 3339 UTC | 例如 `2026-12-13T14:00:00Z` |
@@ -49,8 +49,8 @@
 | --- | --- | --- | --- |
 | Revision 描述符 | `FFREV001` | 80B：`magic(8)` + `manifest_id(32)` + `parent_revision_id(32)` + `source_sequence(u64 LE)` | 精确 80B；`manifest_id` 非零且指向合法 `FFTREE01`；非零 `parent_revision_id` 必须指向合法且已验证的父 revision |
 | Namespace Manifest | `FFTREE01` | 40B：`magic(8)` + `tree_root_id(32)` | 精确 40B；`tree_root_id` 非零；树内必须包含 `\0forkfs/root` |
-| CoW 树节点 | `FFTRNO01` | 108B + `key_len`：`magic(8)` + `key_len(u32 LE)` + `value_id(32)` + `left_id(32)` + `right_id(32)` + `key` | `key` 前 8 字节为 `\0forkfs/`，长度 `8..1024`；`value_id` 非零；整树满足 BST 键序、确定性 treap priority（`SHA-256("forkfs.metadata.priority.v1" || key)`）与最大深度 `256` |
-| Inode 记录 | `FFINOD01`–`FFINOD05` | `01`(48B) / `02`(64B, atime & birthtime) / `03`(64B, >64 MiB 大文件，上限 1 TiB) / `04`(72B, BSD flags) / `05`(72B, UNIX socket) | mode 仅允许 `01777` 范围内位；`nlink <= 32767`；文件大小 `<= 1 TiB`；flags 仅允许 `nodump(0x1) \| immutable(0x2) \| append(0x4) \| hidden(0x8000)`；保留字节必须为 0 |
+| CoW 树节点 | `FFTRNO01` | 108B + `key_len`：`magic(8)` + `key_len(u32 LE)` + `value_id(32)` + `left_id(32)` + `right_id(32)` + `key` | `key` 前 8 字节为 `\0forkfs/`，长度 `8..1024`；`value_id` 非零；整树满足 BST 键序、确定性 treap priority（`priority(key) = object_id("forkfs.metadata.priority.v1" \|\| key)`，即经 §1.2 域分离对象哈希封装，与 `daemon/metadata_tree.cpp` 一致；父节点必须严格满足 `higher(parent, child)`，即 `pa > pb` 或 `pa == pb && parent.key > child.key`）与最大深度 `256` |
+| Inode 记录 | `FFINOD01`–`FFINOD05` | `01`(48B) / `02`(64B, atime & birthtime) / `03`(64B, >64 MiB 大文件，上限 1 TiB) / `04`(72B, BSD flags) / `05`(72B, UNIX socket) | `encoded_mode` 的最高位 `0x80000000` 为扩展属性存在标记（`has_xattrs = (encoded_mode & 0x80000000) != 0`），掩去该标记后的权限位 `mode = encoded_mode & ~0x80000000` 仅允许 `01777` 范围内位（与 `daemon/namespace.cpp` 中 `decode_inode()` 一致）；`nlink <= 32767`；文件大小 `<= 1 TiB`；flags 仅允许 `nodump(0x1) \| immutable(0x2) \| append(0x4) \| hidden(0x8000)`；保留字节必须为 0 |
 | 叶对象 | 无 magic（裸字节） | 内联文件内容 / 64 KiB 分块内容 / symlink 目标 / xattr 值（`< 256 KiB`）/ 目录项值；单对象硬上限 `256 KiB` | **严格按父树键角色判定为叶对象**；文件内容即使以 `FFTRNO01` 等字节开头也按不透明字节处理，绝不按魔数猜测引用 |
 
 **关键不变式**：
@@ -76,7 +76,7 @@ Header (48 bytes):
   flags            4 bytes   u32 LE, must be 0
 
 Records[record_count] (object_id 严格按原始 32 字节升序，禁止重复):
-  object_id       32 bytes   SHA-256(payload)
+  object_id       32 bytes   §1.2 规范域分离哈希 object_id(payload)
   payload_len      4 bytes   u32 LE, 0..max_object_bytes (默认 262144)
   payload          payload_len bytes
 
@@ -85,9 +85,9 @@ Trailer (32 bytes):
 ```
 
 **校验规则**：
-1. 接收端必须先验证 `magic`、`flags == 0`、`context_hash`、`record_count`、总字节数上限（默认 `16 MiB`）、每条记录 `object_id` 严格递增且 `SHA-256(payload) == object_id`，以及尾部 `pack_digest` 和精确 EOF。
+1. 接收端必须先验证 `magic`、`flags == 0`、`context_hash`、`record_count`（`1..max_pack_records`）、**payload 总字节数上限**（`sum(payload_len) <= max_pack_payload_bytes`，默认 `16 MiB`）及对应的**线缆编码大小上限**（`wire_bytes <= 48 + 36 * record_count + max_pack_payload_bytes + 32`，默认上限 `16,814,160` 字节，从而保证 64 个 256 KiB 最大对象组成的整包合法）、每条记录 `object_id` 严格递增且满足 §1.2 规范域分离哈希 `object_id(payload) == object_id`，以及尾部 `pack_digest` 和精确 EOF。
 2. 服务端发送响应流中途若底层存储读取损坏，必须中止连接（截断流，**严禁**跳过对象或补发合法 trailer）。
-3. 客户端不得在收到 HTTP 200 后跳过 `pack_digest` 或逐对象 SHA-256 校验。
+3. 客户端不得在收到 HTTP 200 后跳过 `pack_digest` 或逐对象 `object_id(payload)` 规范哈希校验。
 
 ### 3.2 Merkle Inventory 节点格式：`FFIN0001`（`application/vnd.forkfs.inventory.v1`）
 
@@ -443,7 +443,7 @@ open ──(commit)──> verifying ──> committed   (revision 变为可引�
 - `scope` 必须恰好为 `{"pin_id": "..."}` 或 `{"revision_id": "..."}` 二选一（同时传或都缺返回 `400 INVALID_ARGUMENT`）：
   - **推荐 `pin_id`**：挂载/hydrate/fork 等长生命周期读取必须先建 pin，保证读取期间不被远端 GC 回收。
   - `revision_id`：仅用于单次短读取（如快速拉取 `FFREV001` + `FFTREE01` 根节点）。
-- `object_ids`：严格按 32 字节升序、去重，1..1024 条，请求对象总 payload 不得超过 `/capabilities` 公布的 `max_pack_payload_bytes`（默认 `16 MiB`）。
+- `object_ids`：严格按 32 字节升序、去重，1..1024 条，请求对象总 payload 字节数（不含 `FFPK0001` 帧头/记录头/trailer 开销）不得超过 `/capabilities` 公布的 `max_pack_payload_bytes`（默认 `16 MiB`）；编码后响应包总长度不得超过 §3.1 定义的线缆编码上限 `48 + 36 * record_count + max_pack_payload_bytes + 32`。
 - **成员关系校验**：服务端必须验证每个 `object_id` 都属于该 `scope` 所覆盖的已授权 revision 闭包（禁止把该接口当成仓库内任意对象探测 oracle），否则返回 `403 OBJECT_NOT_IN_SCOPE`。
 - **响应 `200 OK`**：`Content-Type: application/vnd.forkfs.pack.v1`，响应体为规范 `FFPK0001` 二进制包。
 
@@ -789,7 +789,7 @@ sequenceDiagram
 
 ### 13.4 规范契约验收测试矩阵（Phase 2–4 必过项）
 
-1. **格式与边界**：未知 JSON 字段拒绝；`FFREV001`/`FFTREE01`/`FFTRNO01`/`FFINOD01`–`05` 逐项畸形拒绝；文件内容以 `FFTRNO01` 开头保持叶对象语义；超过 256 KiB 对象与 16 MiB pack 拒绝。
+1. **格式与边界**：未知 JSON 字段拒绝；`FFREV001`/`FFTREE01`/`FFTRNO01`/`FFINOD01`–`05`（含 `0x80000000` xattr 标记位）逐项畸形拒绝；文件内容以 `FFTRNO01` 开头保持叶对象语义；超过 `256 KiB` 单对象或超过 `max_pack_payload_bytes`（`16 MiB` payload）的 pack 拒绝，且精确 `16 MiB` payload（含 `FFPK0001` 帧开销）的合法 pack 必须接受。
 2. **闭包完整性**：缺单个 chunk、缺父 revision、错误 treap priority、篡改单字节 pack payload 或 trailer 均导致 `:commit` 返回 `422`，且 `refs:cas` 拒绝未验证 revision。
 3. **并发与幂等**：双客户端并发 `refs:cas` 恰一个成功一个 `409 REF_CONFLICT`；同 `Idempotency-Key` 重试返回同一 `PublishReceipt` 且 `generation` 不二次增长；异请求体同 key 返回 `409 IDEMPOTENCY_CONFLICT`。
 4. **缓存、离线与故障**：冷读 singleflight 去重；远端返回篡改对象直接拒收并报 `EIO`；断网时命中 `ReadCache` 可读、未命中返回 `EIO`（绝不返回 `ENOENT` 或空洞）；本机 `GcEngine` 并发运行不回收活跃 `publish_job` 对象。
