@@ -3,8 +3,8 @@
 # BranchFS Mac-first 设计文档 v0.3
 
 > 2026-10-08 整体设计入口：[用户态版本化文件系统与元数据服务](docs/USERSPACE_FILESYSTEM_DESIGN.md)。
-> 新提案统一 revision/fork、CoW 元数据和本地/S3 持久化模型；尚未实现或通过性能验收。
-> 本文的目录透传、首版排除 S3 等约束属于历史阶段；冲突处以整体设计的目标契约为准。
+> 新提案统一 revision/fork、CoW 元数据和本地持久化 / 独立 [Revision Service](docs/REVISION_SERVICE_DESIGN.md) 模型（客户端直连 S3 的早期设想已彻底废弃）。
+> 本文的目录透传等约束属于历史阶段；冲突处以当前整体设计与 Revision Service 文档为准。
 
 > 2026-10-07 macOS 方向调整：以 [挂载式 World 与访问边界设计](docs/MACOS_FILESYSTEM_REDESIGN.md)
 > 为后续实现依据。World 必须通过真实文件系统挂载访问，backing 与控制面隔离，agent
@@ -53,7 +53,7 @@ discard()
 第一版不做：
 
 ```text
-S3
+remote revision service
 distributed
 remote cache
 PostgreSQL branching

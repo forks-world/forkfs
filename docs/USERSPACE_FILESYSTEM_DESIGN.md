@@ -1,6 +1,6 @@
 # forkfs 用户态版本化文件系统整体设计
 
-日期：2026-10-08。状态：设计提案，尚未实现；FSKit 性能、平台安全边界和云端提交均需原型验收。
+日期：2026-10-08（2026-12-13 修订：废弃客户端直连 S3 思路，远端能力统一收归独立 Revision Service，详见 [`REVISION_SERVICE_DESIGN.md`](REVISION_SERVICE_DESIGN.md)）。状态：设计提案；本地元数据核心已在 `daemon/` (`FFLDB003` + `SegmentStore`) 落地，远端 Revision Service 尚未实现。
 
 本文汇总本轮讨论，重点定义元数据服务。它是后续统一用户态核心的设计依据；
 [`MACOS_FILESYSTEM_REDESIGN.md`](MACOS_FILESYSTEM_REDESIGN.md) 保留平台探索、原始测量和
@@ -14,19 +14,20 @@ forkfs 将工作区呈现为真正的文件系统挂载。用户指定源目录�
 Linux/XFS 也不以普通目录或仅对目录做 bind mount 作为新模式的 World。
 
 核心模型是：**revision 固定一个不可变文件系统根，World 持有可移动的根引用，fork
-共享已有根，修改通过 CoW 产生新节点和内容。** 数据布局可独立于宿主文件系统，未来可
-将同一 revision 发布到 S3，让其他机器按需挂载。
+共享已有根，修改通过 CoW 产生新节点和内容。** 数据布局独立于宿主文件系统，本地与远端
+revision 访问、发布和按需拉取统一通过专门的 [`Revision Service`](REVISION_SERVICE_DESIGN.md) 完成；
+客户端不直接连接 S3 或任意裸对象存储。
 
 | 决策 | 首版设计 |
 | --- | --- |
-| 元数据服务 | 本机常驻、可信的权威服务，管理一个 repository 中全部 World；不是每次 stat 访问云端 |
+| 元数据服务 | 本机常驻、可信的权威服务，管理一个 repository 中全部 World；不是每次 stat 访问远端 |
 | 挂载前端 | Linux FUSE；macOS FSKit；Windows 评估 WinFsp。共享存储核心，各自验证语义、部署和性能 |
 | 元数据结构 | 持久化 CoW B+tree 与不可变 inode 记录组成的 DAG；版本不靠层层查找父 World |
-| 本地事务存储 | 首选原型使用 SQLite WAL 保存不可变元数据节点、可变根目录与对象索引；不是直接克隆数据库 |
-| 数据存储 | 不可变内容 extent；本地追加写 segment 存放，S3 后端按对象持久化 |
+| 本地事务存储 | 本地嵌入式事务库（当前实现为 LevelDB `FFLDB003`）保存不可变元数据节点、可变根目录与对象索引；不是直接克隆数据库 |
+| 数据存储 | 不可变内容 extent；本地追加写 segment（`SegmentStore`）存放，远端持久化完全封装在独立 Revision Service 之后 |
 | 分叉 | 从已持久化 revision 共享根，注册新 World 引用；活跃 World 先经过 checkpoint 屏障 |
-| 多端 | 首阶段每 World 一个本机写者；跨机器通过发布 revision 和创建新 World 协作 |
-| 云端 | 本地读写优先；显式区分本地已持久化和云端已发布，不把本地 fsync 当作上传完成 |
+| 多端 | 首阶段每 World 一个本机写者；跨机器通过 Revision Service 发布 revision 并创建新 World 协作 |
+| 远端边界 | 本地读写优先；客户端禁止直连对象存储，统一经 Revision Service 显式区分本地已持久化与远端已发布，不把本地 fsync 当作发布完成 |
 | 安全 | 私有存储身份、认证控制面、受限 agent 启动链；挂载本身不能阻止直接打开宿主路径 |
 
 macFUSE 因安装负担已被用户排除；不要求恢复模式、安全策略降级或第三方内核扩展。
@@ -47,10 +48,10 @@ flowchart TD
     CLI[可信 CLI / 管理界面] --> Broker[认证控制面]
     Broker --> Engine
     Engine --> Cache[内存目录、inode 与内容缓存]
-    Engine --> DB[本地 SQLite：节点、根、事务记录、对象索引]
+    Engine --> DB[本地事务库：节点、根、事务记录、对象索引]
     Engine --> Seg[本地不可变数据 extent / segments]
-    Engine --> Sync[发布与按需下载服务]
-    Sync --> S3[S3：不可变对象、revision 清单与云端引用]
+    Engine --> RevClient[Revision Service 客户端层（本地/远端统一路由与只读缓存）]
+    RevClient --> RevSvc[独立 Revision Service（鉴权、闭包校验、CAS ref、内部存储后端）]
 ```
 
 “元数据服务”首先是逻辑上的权威角色，部署时不强制增加第二次逐操作 RPC：
@@ -60,13 +61,13 @@ flowchart TD
   如果系统身份和扩展生命周期要求独立 daemon，明确测量额外 IPC；不能假定同进程可行。
 - 多个前端访问同一 repository 时，必须只有一个权威写入协调者。扩展重启、多个挂载实例
   不得各自以旧缓存更新同一根。若 FSKit 无法承载这一部署方式，属于选型阻塞项。
-- agent 不获得数据库、segment、S3 凭据或管理 socket；前端只获得其 World 的能力。
+- agent 不获得数据库、segment、远端 Revision Service 凭据或管理 socket；前端只获得其 World 的能力。
 
 ### 2.1 Linux、macOS、Windows 的复用边界
 
 | 层 | 三平台共享 | 平台实现 |
 | --- | --- | --- |
-| 格式与算法 | inode/目录/extent 编码、CoW、revision/fork、引用回收、S3 对象与发布 | 与平台路径和 C/C++ ABI 解耦的规范字节编码 |
+| 格式与算法 | inode/目录/extent 编码、CoW、revision/fork、引用回收、Revision Service 传输与发布 | 与平台路径和 C/C++ ABI 解耦的规范字节编码 |
 | 文件系统语义 | 原子变更集、句柄身份、持久性与根提交 | Linux FUSE、macOS FSKit、Windows WinFsp 回调与缓存协议 |
 | 本地 storage adapter | 对象 API 与提交顺序 | 文件 I/O、同步屏障、目录持久化、锁、句柄寿命和错误映射 |
 | 安全与安装 | 能力模型、私有 backing、禁止降级契约 | 服务身份、IPC 认证、受限进程环境、平台驱动/扩展安装 |
@@ -106,7 +107,7 @@ Windows 的受限执行边界需单独原型，不能把进程作业管理机制
 
 1. `visible_seq`：已由引擎接受并对本 World 可见的操作，部分可能尚未持久化。
 2. `durable_seq`：内容与元数据已按本地提交协议落盘，重启可恢复。
-3. `published_revision`：其完整对象闭包已上传，并通过云端发布协议可被另一机器使用。
+3. `published_revision`：其完整对象闭包已提交并通过独立 Revision Service 校验与发布，可被获授权的其他机器使用。
 
 这些序号不是应用 syscall 的全局时钟；内核尚未下发的脏页不在服务已接受的操作中。
 revision 不自动对应每个 write 或每次编辑器保存。命名 checkpoint、周期策略和事务提交
@@ -198,8 +199,8 @@ publish(revision, remote_ref, expected_remote_version, request_id) -> publish re
   World 的数据准备、读、hash 和下载并行。提交时校验 expected head 防止丢失更新。
 - 数据 I/O 不占数据库写锁。读者 pin 一个一致视图；live 读合并已发布的内存变更集，
   revision 读只访问不可变节点。缓存项按对象 hash 或 World generation 区分。
-- 首版每 repository 一个 SQLite 提交协调者；短事务批量提交已准备好的变更，不在事务
-  内下载 S3 或扫描全树。SQLite 单写者是明确的伸缩风险，8/32 World 必须单独测。
+- 首版每 repository 一个本地提交协调者；短事务批量提交已准备好的变更，不在事务
+  内请求远端 Revision Service 或扫描全树。单写者是明确的伸缩风险，8/32 World 必须单独测。
 - group commit 可以摊薄同步成本，但不能让 fsync 成功早于所需批次持久化；设队列上限、
   调度公平性和背压，防止构建流量饿死交互保存。
 
@@ -244,7 +245,7 @@ SQLite 提供事务底座，CoW 版本树由 forkfs 显式实现；SQLite 的读
 
 WAL 与 `synchronous=FULL` 是初始持久化配置，打开后检查实际结果。目录同步、设备 flush
 以及 macOS 的完整同步要求由平台 storage adapter 实现并做故障测试；不得只因选了 FULL
-就声称整个外部 segment 协议已安全。WAL 位于本机，不放在 S3 或网络共享目录。
+就声称整个外部 segment 协议已安全。WAL 位于本机，不放在远端存储或网络共享目录。
 长读事务与 WAL checkpoint 要有界；SQLite checkpoint 与 World checkpoint 名称相近但
 语义无关。依据见 [SQLite WAL](https://www.sqlite.org/wal.html) 与
 [synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous)。
@@ -277,7 +278,7 @@ fsync。持久化错误必须传播给对应同步操作，并使受影响 World
 原型 fsync 可以提交同 World 已接受到 q 的完整批次以简化依赖跟踪；这比最小文件同步
 更强且可能更贵，须计入保存尾延迟。目录项持久性另按目录 fsync/平台语义处理。
 读权限检查、缓存与 atime 策略由挂载声明一致执行；不能用关闭安全或伪造同步来优化。
-从云端导入的 World 可以仍引用只有远端副本的旧 extent；它们依靠远端 retention 保活。
+从远端 Revision Service 导入的 World 可以仍引用只有远端副本的旧 extent；它们依靠远端 retention 保活。
 这种模式的“本地持久化”保证新写入和引用记录恢复，不意味着完整文件已离线可用；
 完整离线可用必须另外下载并 pin 内容闭包，CLI/status 应分别报告。
 
@@ -385,71 +386,40 @@ retention pin 决定；释放后该历史版本显示“内容已回收”，不
 这与删除全局对象不同。用户声明离线可用的 revision 必须把完整所需闭包保存在本地并
 持有离线 pin；仅有根缓存不代表离线可挂载。
 
-## 9. S3：对象存储与发布协议
+## 9. Revision Service 与远端发布协议
 
-### 9.1 数据布局与缓存
+> **架构变更（2026-12-13）**：客户端直连 S3 / 裸对象存储的方案已彻底废弃。客户端与本机
+> `forkfsd` 不持有底层对象存储凭据，不直接执行桶级条件写或依赖对象存储 ETag/锁文件，
+> 也不感知服务端内部的对象存储布局。所有远端 revision 发现、按需拉取、闭包发布、ref CAS、
+> 租约保活与远端 GC 统一由独立的 **Revision Service** 承担。
 
-```text
-repositories/<repo>/objects/<type>/<hash>    不可变节点与内容
-repositories/<repo>/revisions/<revision>    不可变 manifest
-repositories/<repo>/refs/<branch>           可变云端 head / generation
-```
+完整架构、对象格式契约、协议端点与实施阶段以 [`REVISION_SERVICE_DESIGN.md`](REVISION_SERVICE_DESIGN.md) 为准。
+以下保留与本机文件系统引擎直接耦合的核心边界：
 
-首阶段以正确性为先逐对象上传，不把本地 segment 的机器偏移写入远端 manifest。
-大量小对象的请求费用和冷启动延迟是明确风险；后续可用不可变 pack + 索引合并传输，
-但对象逻辑身份保持不变，并单独处理 pack GC 和 range read。元数据 LRU、目录预取、
-内容缓存、在途下载合并与校验用于避免 Git/build 每次 syscall 请求 S3。
+### 9.1 统一抽象与本地缓存边界
 
-已有本地干净缓存可在离线时读取；未缓存的远端内容返回明确网络/数据不可用错误，
-不能伪造 hole 或 ENOENT。离线修改只能在所需旧数据可获取时进行；离线 fork 不宣称
-其他机器已经可见。缓存与未发布写入在配额上分开，前者可淘汰，后者不能擅自丢弃。
+- `forkfsd` 面向内部的 `RevisionService` 抽象编程，由其统一路由本地对象（`LevelStore` + `SegmentStore`）与远端 `Revision Service`：
+  - 单机/离线部署仅装配本地 Provider，零网络依赖。
+  - 启用远端后，冷读 miss 通过 `Revision Service` 批量/按需拉取不可变对象，经 SHA-256 校验后回填本地可淘汰只读缓存，并做在途请求合并（singleflight）。
+- 已有本地干净缓存可在离线时读取；未缓存的远端内容返回明确网络/不可用错误，不能伪造 hole 或 `ENOENT`。
+- 本地可淘汰缓存与未发布的本地写入在配额和 GC 域上严格分开：前者可按配额淘汰，后者在未完成远端发布或显式清理前绝不能擅自丢弃。
 
 ### 9.2 发布状态机
 
 ```text
-LOCAL_DURABLE → UPLOADING → OBJECTS_READY → REF_COMMITTED → PUBLISHED
-                       ↘ 可重试失败           ↘ 冲突，保留本地 revision
+LOCAL_DURABLE → PINNED → UPLOADING → SERVER_VERIFIED → REF_COMMITTED → REMOTE_PUBLISHED
+                                 ↘ 可重试失败              ↘ 冲突，保留本地 revision
 ```
 
-1. 对 revision 加 publish pin，持久化任务 ID 和预期远端 head；冻结其完整对象闭包。
-2. 上传缺失内容与元数据对象，校验长度/摘要；同 hash 对象采用条件创建或验证已有对象。
-   S3 ETag 仅作为条件更新令牌，不能普遍当作内容 MD5/hash。
-3. 上传不可变 revision manifest。只有其全部依赖都确认可用，才允许发布 head。
-4. 对远端 ref 执行带预期版本的条件写。成功是云端分支发布点；冲突不得盲目覆盖或
-   自动重新绑定到新 head。读取当前 ref，向用户返回冲突，保留自己的 revision 可另建分支。
-5. 保存发布回执，再标记本地 PUBLISHED、解除任务 pin。响应丢失时通过任务 ID、revision
-   和云端 generation 对账，不重复推进 head。
+1. 本机对目标 revision 加持久 publish pin，冻结其完整对象闭包并生成幂等 `request_id`。
+2. 向远端 Revision Service 协商缺失对象并分批上传对象包；服务端独立校验 SHA-256 与闭包引用完整性后才接受提交。
+3. 通过 Revision Service 的条件更新接口（CAS ref，校验预期 `generation` 与可选 `writer_epoch`）推进远端分支引用；冲突时不覆盖他人提交，保留本地 revision 供用户处理。
+4. 持久化服务端签发的不可变 `PublishReceipt` 后标记 `REMOTE_PUBLISHED` 并释放本地 publish pin；响应丢失时按 `request_id` 与服务端对账。
 
-远端 ref 建议包括 `{revision, generation, writer_epoch, request_id}`，generation 单调
-增加，避免 ABA。对象上传成功而 head 未更新只产生可清理对象；不能出现 head 已更新但
-对象仍在后台上传的状态。S3 单对象条件写不提供跨对象事务，这就是先上传闭包的原因。
-参考 [S3 条件写](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
-与 [S3 一致性模型](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)。
-“S3 兼容”服务必须实际验证这些能力；缺少必要条件写时要求独立协调服务，不能静默退化
-成 last-writer-wins。不得把本地 SQLite 文件上传后就称作可并发云端元数据服务。
+### 9.3 多端写入与远端 GC 边界
 
-### 9.3 多端写入边界
-
-首阶段：同一 World 只有一个本机写者；另一机器挂载已发布 revision 只读，或 fork 为
-不同 World 后写入。不提供自动跨机器接管同一个可写 World。离线写入产生独立分支，
-由显式发布/冲突处理衔接，不承诺自动文件合并。
-
-后续若允许共享云端 World 的写者迁移，增加小型协调服务：认证 writer、持有 lease、
-分配单调 fencing epoch，并在每次 head 提交时拒绝旧 epoch。服务校验与实际 ref 更新
-须共同序列化，不能校验后留出接管竞态；禁止客户端绕过服务直接改 head。
-租约超时、客户端时钟或一个 S3 lock 文件本身不足以阻止旧写者继续提交。断网旧写者
-只能保留本地分支，恢复连接后重新获取授权，不可覆盖新写者。
-
-### 9.4 云端 GC
-
-首版关闭远端物理删除，只提供对象占用统计和清理 dry-run；本地 GC 不推导全局无引用。
-各机器可能保留云端 revision、正在上传或长期离线，不能用本机 refcount 删除 S3 对象。
-
-启用远端 GC 前必须有权威 retention catalog，覆盖已发布 roots、远端保留 revision、
-导入/发布 pins 和需要远端内容的读者。保守首实现采用 repository 维护屏障：暂停新的
-发布/引用变更，排空或持久登记在途上传，固定 catalog 代次做可恢复的 mark/sweep；
-期间禁止注册可能指向待删对象的新引用。删除状态与 catalog 联动并验证对象版本，
-完整结束后释放屏障。宽限期不能替代该并发协议；未来并发 GC 另行设计 epoch/pin 协议。
+- **多端写入**：首阶段同一 World 只有一个本机写者；其他机器从 Revision Service 只读挂载已发布 revision，或 fork 为独立 World 后本地写入。若未来支持写者迁移，由 Revision Service 及其授权协调层统一签发 lease 与单调 fencing epoch，禁止客户端绕过服务修改 ref。
+- **远端 GC**：本机 refcount 与本地 GC 绝不触发远端物理删除。远端对象回收完全由 Revision Service 依据服务端权威 retention catalog（已发布 refs、活跃 pins、在途 staging 上传及 fencing 代次）独立执行。
 
 ## 10. 权限、隔离和失效
 
@@ -466,8 +436,7 @@ World ID 或存储路径不构成授权。元数据 daemon 可以管理很多 Wo
 部分已授权读，因此“停止 daemon”不等于立刻撤销全部访问；完整撤销须同时处理进程、
 fd、mmap 与挂载代次。平台安全测试继承平台调研文档中的绕过矩阵。
 
-S3 凭据仅在可信同步进程中使用，权限限制在 repository 前缀；GC 删除权限与一般上传
-权限分开。hash 校验解决内容完整性，不等于访问控制或加密。客户端加密与密钥轮换作为
+远端 Revision Service 凭据仅在可信本机服务进程中使用，权限严格限制在授权 repository 与最小动作范围；客户端永不持有底层对象存储凭据，远端 GC 删除权限也仅归 Revision Service 内部管理面。hash 校验解决内容完整性，不等于访问控制或加密。客户端加密与密钥轮换作为
 单独能力设计，首版不宣传端到端加密，也不进行跨租户内容去重。
 
 ## 11. 故障恢复与容量
@@ -480,7 +449,7 @@ S3 凭据仅在可信同步进程中使用，权限限制在 repository 前缀�
 | 引用 GC 中途退出 | 从事务化队列续跑，不重复释放出边 |
 | segment 压缩搬迁中途退出 | location 指向已同步副本；旧副本延迟回收 |
 | 上传部分完成 | root 不发布，任务可重试；本地内容与 pin 保留 |
-| 云端 head 成功、回执丢失 | 查 ref 和请求 ID 对账，不误判上传失败后删除对象 |
+| 远端 ref 提交成功、回执丢失 | 向 Revision Service 按 `request_id` 与 ref 对账，不误判发布失败后删除对象 |
 | ENOSPC / 配额耗尽 | 不发布缺内容的根，保留已有 revision；同步操作报告失败 |
 | 校验失败 / 元数据不可读 | 挂载失败或明确 EIO，停止破坏性 GC；不以空树替代 |
 
@@ -511,7 +480,7 @@ refcount 乘对象大小当作物理占用。设置最低应急空间，保证�
 | 本地持久化 | 同口径 fsync、group commit、元数据页和内容写放大 | SQLite/segment 能否兑现延迟与持久性 |
 | revision fork | 同一根的 1/100/1000 个 World、第一次 CoW 写 | 元数据分叉与完整挂载成本分别报告 |
 | 活跃 checkpoint | 多写者、mmap、rename、open-unlink 并发 | 屏障是否可靠，以及停写尾延迟 |
-| S3 | 冷挂载、热缓存、离线、重试、publish 冲突 | 请求数、流量、缓存命中和云端可用时间 |
+| Revision Service | 冷挂载、热缓存、离线、重试、publish 冲突 | 请求数、流量、缓存命中和远端可用时间 |
 | 并发与维护 | 8/32 active、1000 idle，GC/压平/上传并行 | 单写者与队列是否限制吞吐和交互延迟 |
 
 fork 的根引用事务与脏数据 checkpoint、平台挂载、隔离探针分别计时，不能以其中最快
@@ -526,8 +495,7 @@ fork 的根引用事务与脏数据 checkpoint、平台挂载、隔离探针分�
    extent；完成 hardlink/open-unlink、fsync、崩溃注入、计数重建和 ENOSPC 测试。
 3. **本地 World 生命周期**：revision、fork、diff、挂载能力、受控 checkpoint/restore、
    session orphan 与回收；通过 Git/build 和绕过矩阵后才开放受保护模式。
-4. **S3 不可变 revision**：上传闭包、条件发布、只读远端挂载、按需下载、本地独立分支。
-   远端物理 GC 保持关闭；验证失败重试和发布冲突。
+4. **Revision Service 不可变 revision 同步**：在 `forkfsd` 中引入 `RevisionService` 抽象，接入独立 Revision Service 实现闭包校验发布、CAS ref、只读远端挂载、按需拉取与跨机 fork（详见 [`REVISION_SERVICE_DESIGN.md`](REVISION_SERVICE_DESIGN.md)）。远端物理 GC 保持关闭直至服务端 retention catalog 就绪。
 5. **后续优化**：小对象 pack、缓存策略、并发控制、远端 retention/GC、可选写者迁移。
    是否拆分数据库或更换事务组件由实测决定，不先引入分布式元数据集群。
 

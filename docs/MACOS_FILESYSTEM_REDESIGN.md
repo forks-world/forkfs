@@ -1,7 +1,7 @@
 # macOS 主线重设计：挂载式 World 与不可绕过的访问边界
 
 > 2026-10-08 整体方案见 [用户态版本化文件系统设计](USERSPACE_FILESYSTEM_DESIGN.md)，重点为
-> 元数据服务、CoW revision/fork、本地事务及 S3 发布。本文保留平台选型过程和实测证据；
+> 元数据服务、CoW revision/fork、本地事务及经由独立 [Revision Service](REVISION_SERVICE_DESIGN.md) 的远端发布（已废弃客户端直连对象存储）。本文保留平台选型过程和实测证据；
 > APFS 映像优先等阶段性结论不代表统一用户态核心已定型或已通过性能门槛。
 
 状态：2026-10-07 的新设计方向，尚未实现。用户要求 macOS 不能继续提供普通文件夹式

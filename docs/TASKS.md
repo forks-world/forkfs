@@ -14,12 +14,12 @@
 验证顺序；下面的 APFS 映像与平台调研保留为实验基线，不等于新存储引擎已实现。
 
 - [x] 编写整体设计：元数据 DAG、inode/目录/extent、revision/fork、事务提交、引用回收、
-  本地与 S3 发布状态、多端边界、平台隔离与分阶段验收。
+  本地与远端 Revision Service 发布状态、多端边界、平台隔离与分阶段验收（客户端直连 S3 思路已废弃，详见 [REVISION_SERVICE_DESIGN.md](REVISION_SERVICE_DESIGN.md)）。
 - [ ] 极简 FSKit/FUSE 内存元数据后端，分离前端往返和存储开销；原始数据决定是否继续。
 - [ ] 本地 CoW 元数据与 SQLite/segment 提交原型，验证 fsync、故障恢复、hardlink、
   open-unlink、计数重建、ENOSPC 与多 World 调度。
 - [ ] 活跃 checkpoint 写回屏障、挂载代次撤销、真实 Git/build 和 agent 绕过验收。
-- [ ] S3 不可变对象上传、条件发布、只读远端挂载及独立本地分支；首版关闭远端物理 GC。
+- [ ] 独立 Revision Service 接入：不可变 revision 闭包上传、服务端校验与 CAS 发布、只读远端挂载、按需拉取与独立本地分支（见 [REVISION_SERVICE_DESIGN.md](REVISION_SERVICE_DESIGN.md)）；首版关闭远端物理 GC。
 - [ ] 按测量决定 extent/页粒度、批次窗口、pack 与后续远端协调；不投入 macFUSE 或 LKL。
 
 ## macOS 文件系统主线重设计（2026-10-07）
