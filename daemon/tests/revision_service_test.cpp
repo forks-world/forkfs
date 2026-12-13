@@ -1,0 +1,470 @@
+#include "container.h"
+#include "namespace.h"
+#include "remote_revision_provider.h"
+#include "revision_http.h"
+#include "revision_service.h"
+#include "revision_wire.h"
+
+#include <arpa/inet.h>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <netinet/in.h>
+#include <stdexcept>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace forkfs;
+
+namespace {
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "CHECK FAILED: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Bytes to_bytes(std::string_view s) {
+    return Bytes(reinterpret_cast<const unsigned char*>(s.data()),
+                 reinterpret_cast<const unsigned char*>(s.data() + s.size()));
+}
+
+void test_wire_json_and_hex() {
+    auto empty_h = rev_sha256(Bytes{});
+    check(rev_hex_encode(empty_h) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "SHA-256('') matches NIST vector without null-pointer UB");
+    auto h = rev_sha256(to_bytes("abc"));
+    check(rev_hex_encode(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256('abc') matches NIST vector");
+    auto decoded = rev_hex_decode_32("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    check(decoded.has_value() && *decoded == h, "hex_decode_32 roundtrip");
+    check(!rev_hex_decode_32("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD").has_value(),
+          "hex_decode_32 rejects uppercase");
+    check(!rev_hex_decode_16("0123456789abcdef0123456789abcde").has_value(),
+          "hex_decode_16 rejects short input");
+
+    // Strict JSON checks
+    auto p1 = rev_parse_json_strict(R"({"a":"hello\nworld","b":[true,false,null],"c":42})");
+    check(p1.ok && p1.value.is_object(), "valid JSON parses");
+    check(p1.value.as_object().at("a").as_string() == "hello\nworld", "string escape decoded");
+
+    auto dup = rev_parse_json_strict(R"({"a":1,"a":2})");
+    check(!dup.ok, "duplicate JSON keys rejected");
+
+    auto trailing = rev_parse_json_strict(R"({"a":1} extra)");
+    check(!trailing.ok, "trailing garbage rejected");
+
+    auto ctrl = rev_parse_json_strict("{\"a\":\"\x01\"}");
+    check(!ctrl.ok, "unescaped control char rejected");
+
+    std::string deep(100, '[');
+    deep.append(100, ']');
+    check(!rev_parse_json_strict(deep).ok, "excessive nesting rejected");
+}
+
+void test_pack_and_inventory_wire() {
+    auto repo = rev_hex_decode_16("0123456789abcdef0123456789abcdef");
+    check(repo.has_value(), "valid repo id");
+    ObjectId ctx = rev_pack_context_hash(*repo, "upload", "upl_001");
+    ObjectId wrong_ctx = rev_pack_context_hash(*repo, "upload", "upl_002");
+
+    Bytes p1 = to_bytes("payload-one");
+    Bytes p2 = to_bytes("payload-two-longer");
+    ObjectId id1 = Journal::object_id(p1);
+    ObjectId id2 = Journal::object_id(p2);
+
+    std::vector<RevPackRecord> recs = {{id1, p1}, {id2, p2}};
+    if (recs[1].object_id < recs[0].object_id) std::swap(recs[0], recs[1]);
+
+    Bytes pack = rev_encode_pack(ctx, recs);
+    auto ok_dec = rev_decode_and_verify_pack(pack, ctx);
+    check(ok_dec.ok && ok_dec.records.size() == 2, "FFPK0001 roundtrip succeeds");
+    check(ok_dec.records[0].object_id == recs[0].object_id && ok_dec.records[0].payload == recs[0].payload,
+          "FFPK0001 record 0 matches");
+    check(ok_dec.records[1].object_id == recs[1].object_id && ok_dec.records[1].payload == recs[1].payload,
+          "FFPK0001 record 1 matches");
+
+    // Wrong context rejected
+    check(!rev_decode_and_verify_pack(pack, wrong_ctx).ok, "FFPK0001 wrong context rejected");
+
+    // Tampered payload rejected
+    Bytes bad_pack = pack;
+    bad_pack[pack.size() - 40] ^= 0x01;
+    check(!rev_decode_and_verify_pack(bad_pack, ctx).ok, "FFPK0001 tampered payload rejected");
+
+    // Tampered digest rejected
+    Bytes bad_digest = pack;
+    bad_digest.back() ^= 0x80;
+    check(!rev_decode_and_verify_pack(bad_digest, ctx).ok, "FFPK0001 tampered digest rejected");
+
+    // Empty pack rejected (spec requires 1..1024 records)
+    bool empty_threw = false;
+    try {
+        (void)rev_encode_pack(ctx, {});
+    } catch (const std::runtime_error&) {
+        empty_threw = true;
+    }
+    check(empty_threw, "empty FFPK0001 rejected");
+
+    // FFIN0001 leaf + branch verification
+    auto append_le64 = [](Bytes& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<unsigned char>((v >> (8 * i)) & 0xFF));
+    };
+    auto build_leaf = [&](const std::string& prefix, const std::vector<RevInventoryEntry>& entries) -> Bytes {
+        Bytes raw;
+        raw.insert(raw.end(), {'F', 'F', 'I', 'N', '0', '0', '0', '1'});
+        raw.push_back(0); // leaf
+        raw.push_back(static_cast<unsigned char>(prefix.size()));
+        for (char c : prefix) raw.push_back(static_cast<unsigned char>(c));
+        uint64_t sum_bytes = 0;
+        for (const auto& e : entries) sum_bytes += e.payload_len;
+        append_le64(raw, entries.size());
+        append_le64(raw, sum_bytes);
+        uint32_t cnt = static_cast<uint32_t>(entries.size());
+        for (int i = 0; i < 4; ++i) raw.push_back(static_cast<unsigned char>((cnt >> (8 * i)) & 0xFF));
+        for (const auto& e : entries) {
+            raw.insert(raw.end(), e.object_id.begin(), e.object_id.end());
+            for (int i = 0; i < 4; ++i) raw.push_back(static_cast<unsigned char>((e.payload_len >> (8 * i)) & 0xFF));
+        }
+        return raw;
+    };
+
+    std::vector<RevInventoryEntry> leaf_entries = {
+        {recs[0].object_id, static_cast<uint32_t>(recs[0].payload.size())},
+        {recs[1].object_id, static_cast<uint32_t>(recs[1].payload.size())},
+    };
+    Bytes leaf_raw = build_leaf("", leaf_entries);
+    ObjectId leaf_hash = rev_inventory_node_hash(leaf_raw);
+
+    auto ver_leaf = rev_decode_and_verify_inventory_node(leaf_raw, leaf_hash);
+    check(ver_leaf.ok && !ver_leaf.node.is_branch && ver_leaf.node.entries.size() == 2 &&
+              ver_leaf.node.prefix.empty(),
+          "FFIN0001 leaf verifies");
+    ObjectId bad_hash = leaf_hash;
+    bad_hash[0] ^= 0xFF;
+    check(!rev_decode_and_verify_inventory_node(leaf_raw, bad_hash).ok,
+          "FFIN0001 wrong node hash rejected");
+
+    // Branch node pointing to two leaves ('0' and 'f')
+    ObjectId c0 = rev_sha256(to_bytes("child0"));
+    ObjectId cf = rev_sha256(to_bytes("childf"));
+    Bytes branch_raw;
+    branch_raw.insert(branch_raw.end(), {'F', 'F', 'I', 'N', '0', '0', '0', '1'});
+    branch_raw.push_back(1); // branch
+    branch_raw.push_back(0); // empty prefix
+    append_le64(branch_raw, 2);
+    append_le64(branch_raw, recs[0].payload.size() + recs[1].payload.size());
+    uint16_t bitmap = (1U << 0) | (1U << 15);
+    branch_raw.push_back(static_cast<unsigned char>(bitmap & 0xFF));
+    branch_raw.push_back(static_cast<unsigned char>((bitmap >> 8) & 0xFF));
+    branch_raw.insert(branch_raw.end(), c0.begin(), c0.end());
+    branch_raw.insert(branch_raw.end(), cf.begin(), cf.end());
+    ObjectId branch_hash = rev_inventory_node_hash(branch_raw);
+
+    auto ver_branch = rev_decode_and_verify_inventory_node(branch_raw, branch_hash);
+    check(ver_branch.ok && ver_branch.node.is_branch && ver_branch.node.child_hashes.size() == 2,
+          "FFIN0001 branch verifies");
+    check(ver_branch.node.child_hashes[0] == c0 && ver_branch.node.child_hashes[1] == cf,
+          "FFIN0001 branch child hashes match");
+
+    // Branch with zero subtree_object_count must be rejected
+    Bytes zero_branch;
+    zero_branch.insert(zero_branch.end(), {'F', 'F', 'I', 'N', '0', '0', '0', '1', 1, 0});
+    append_le64(zero_branch, 0);
+    append_le64(zero_branch, 0);
+    zero_branch.push_back(1);
+    zero_branch.push_back(0);
+    zero_branch.insert(zero_branch.end(), c0.begin(), c0.end());
+    check(!rev_decode_and_verify_inventory_node(zero_branch, rev_inventory_node_hash(zero_branch)).ok,
+          "FFIN0001 branch with zero subtree_object_count rejected");
+}
+
+void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::path& tmp) {
+    auto dir_a = tmp / "container_a";
+    auto dir_b = tmp / "container_b";
+    Container::create(dir_a.string());
+    Container::create(dir_b.string());
+
+    ObjectId rev1_id{};
+    ObjectId rev2_id{};
+    ObjectId rev3_id{};
+    ObjectId pin_rev1_id{};
+    ObjectId pin_rev2_id{};
+    std::string persisted_pin_id;
+
+    {
+        Container c(dir_a.string());
+        Namespace fs(c);
+        fs.initialize();
+        fs.write("/alpha.txt", to_bytes("alpha-v1-content-12345"));
+        std::string r1_hex = fs.snapshot("v1");
+        rev1_id = *rev_hex_decode_32(r1_hex);
+
+        fs.write("/beta.txt", to_bytes("beta-v2-content-67890"));
+        fs.set_xattr("/beta.txt", "user.tag", to_bytes("v2tag"), Namespace::XattrPolicy::Upsert);
+        std::string r2_hex = fs.snapshot("v2");
+        rev2_id = *rev_hex_decode_32(r2_hex);
+
+        // Large-ish multi-chunk file in v3
+        Bytes big(140 * 1024, 0x5A);
+        fs.write("/big.bin", big);
+        std::string r3_hex = fs.snapshot("v3");
+        rev3_id = *rev_hex_decode_32(r3_hex);
+
+        // LocalRevisionProvider ancestry & closure checks
+        LocalRevisionProvider local(c);
+        check(local.resolve_revision_selector("v3") == rev3_id, "resolve by name");
+        check(local.resolve_revision_selector(r3_hex) == rev3_id, "resolve by 64-hex");
+
+        auto chain = local.ancestor_chain_parent_first(rev3_id);
+        check(chain.size() == 3 && chain[0] == rev1_id && chain[1] == rev2_id && chain[2] == rev3_id,
+              "parent-first ancestry chain is v1 -> v2 -> v3");
+
+        auto closure3 = local.collect_closure(rev3_id);
+        check(closure3.object_count > 3 && closure3.payload_bytes > 140 * 1024,
+              "closure includes revision descriptor, manifest, tree, inodes, and chunks");
+
+        // Import entire parent-first chain into empty Container B
+        Container cb(dir_b.string());
+        LocalRevisionProvider local_b(cb);
+        for (const auto& rev : chain) {
+            auto cl = local.collect_closure(rev);
+            std::vector<ObjectId> ids;
+            for (const auto& [oid, _] : cl.objects) ids.push_back(oid);
+            auto missing = local_b.filter_missing_objects(ids);
+            auto recs = local.read_objects_batch(missing);
+            if (!recs.empty()) recs.push_back(recs.front()); // verify duplicate dedup in import_objects
+            local_b.import_objects(recs);
+        }
+        local_b.bind_local_revision("imported-v3", rev3_id);
+        // Idempotent re-bind succeeds
+        local_b.bind_local_revision("imported-v3", rev3_id);
+        // Conflicting bind fails
+        bool threw = false;
+        try {
+            local_b.bind_local_revision("imported-v3", rev1_id);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        check(threw, "conflicting bind_local_revision rejected");
+
+        Namespace fs_b_rev(cb, "imported-v3", true);
+        fs_b_rev.verify();
+        check(fs_b_rev.read("/alpha.txt") == to_bytes("alpha-v1-content-12345"), "imported alpha matches");
+        check(fs_b_rev.get_xattr("/beta.txt", "user.tag") == to_bytes("v2tag"), "imported xattr matches");
+        check(fs_b_rev.read("/big.bin") == big, "imported chunked file matches");
+
+        // Now test publish_pin GC protection on a detached branch whose world and revision
+        // labels are ALL dropped/forgotten so ONLY publish_pin keeps its 2-generation chain alive!
+        fs.fork("v1", "ephemeral");
+        Namespace fs_eph(c, "ephemeral", false);
+        fs_eph.write("/eph1.txt", to_bytes("ephemeral-gen-1-unique-payload"));
+        pin_rev1_id = *rev_hex_decode_32(fs_eph.snapshot("eph1"));
+        fs_eph.write("/eph2.txt", to_bytes("ephemeral-gen-2-unique-payload"));
+        pin_rev2_id = *rev_hex_decode_32(fs_eph.snapshot("eph2"));
+
+        persisted_pin_id = c.acquire_publish_pin(pin_rev2_id);
+        auto pins = c.list_publish_pins();
+        check(pins.size() == 1 && pins[0].first == persisted_pin_id && pins[0].second == pin_rev2_id,
+              "publish pin persisted and listed");
+
+        // Drop the ephemeral world and forget both ephemeral revision labels!
+        (void)fs.drop_world("ephemeral");
+        (void)fs.forget_revision("eph1");
+        (void)fs.forget_revision("eph2");
+
+        // Run ONLINE GC while publish_pin is held
+        auto gc_st = c.gc_run();
+        check(gc_st.rounds_completed == 1, "online GC completed");
+
+        // Verify pin_rev2 AND its ancestor pin_rev1 and their closures are STILL completely intact!
+        auto chain_after_online = local.ancestor_chain_parent_first(pin_rev2_id);
+        check(chain_after_online.size() == 3 && chain_after_online[0] == rev1_id &&
+                  chain_after_online[1] == pin_rev1_id && chain_after_online[2] == pin_rev2_id,
+              "online GC preserved pinned eph2 and ancestor eph1");
+        auto cl2_after = local.collect_closure(pin_rev2_id);
+        for (const auto& [oid, _] : cl2_after.objects) {
+            check(local.has_object(oid), "online GC preserved every object in pinned eph2 closure");
+        }
+    }
+
+    // Reopen Container A (simulating crash recovery with an unreleased publish_pin)
+    {
+        Container c(dir_a.string());
+        auto pins = c.list_publish_pins();
+        check(pins.size() == 1 && pins[0].first == persisted_pin_id && pins[0].second == pin_rev2_id,
+              "publish pin survived container reopen");
+
+        // Run OFFLINE GC while publish_pin is held
+        (void)c.collect_garbage();
+
+        LocalRevisionProvider local(c);
+        auto cl2 = local.collect_closure(pin_rev2_id);
+        check(cl2.object_count > 0, "offline GC preserved pinned eph2 closure");
+        auto cl1 = local.collect_closure(pin_rev1_id);
+        check(cl1.object_count > 0, "offline GC preserved pinned eph2's ancestor eph1 closure");
+
+        // Now release publish_pin and run offline GC — eph2 and eph1 should now be collected!
+        c.release_publish_pin(persisted_pin_id);
+        check(c.list_publish_pins().empty(), "publish pin removed");
+        size_t collected = c.collect_garbage();
+        check(collected > 0, "releasing publish pin allows GC to collect forgotten revision objects");
+        check(!local.has_revision_descriptor(pin_rev2_id), "forgotten unpinned eph2 collected after pin release");
+        check(!local.has_revision_descriptor(pin_rev1_id), "forgotten unpinned eph1 collected after pin release");
+    }
+}
+
+void test_read_cache_singleflight_and_lru() {
+    ReadCache cache(64); // 64-byte budget
+
+    Bytes a(32, 0x11);
+    Bytes b(32, 0x22);
+    Bytes c(32, 0x33);
+    ObjectId id_a = Journal::object_id(a);
+    ObjectId id_b = Journal::object_id(b);
+    ObjectId id_c = Journal::object_id(c);
+
+    // 1. Singleflight coalescing across 8 concurrent threads
+    std::atomic<int> load_calls{0};
+    std::vector<std::thread> threads;
+    std::vector<Bytes> results(8);
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&, i]() {
+            results[static_cast<size_t>(i)] = cache.get_or_fetch(id_a, [&](const ObjectId&) -> Bytes {
+                ++load_calls;
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                return a;
+            });
+        });
+    }
+    for (auto& t : threads) t.join();
+    check(load_calls.load() == 1, "singleflight coalesced 8 concurrent loads into 1");
+    for (const auto& r : results) check(r == a, "all singleflight waiters received verified payload");
+    check(cache.stats().coalesced >= 1, "coalesced metric incremented");
+
+    // 2. Hash mismatch rejected and not cached
+    bool mismatch_threw = false;
+    try {
+        (void)cache.get_or_fetch(id_b, [&](const ObjectId&) -> Bytes { return c; }); // wrong bytes for id_b
+    } catch (const std::exception&) {
+        mismatch_threw = true;
+    }
+    check(mismatch_threw, "ReadCache rejects loader payload with wrong hash");
+    check(!cache.try_get(id_b).has_value(), "corrupt payload not inserted into cache");
+
+    // 3. LRU eviction with 64-byte budget
+    cache.put_verified(id_b, b); // cache now has [b, a] = 64 bytes
+    check(cache.try_get(id_a).has_value(), "a still present and now MRU: [a, b]");
+    cache.put_verified(id_c, c); // evicts b -> [c, a]
+    check(!cache.try_get(id_b).has_value(), "LRU victim b evicted");
+    check(cache.try_get(id_a).has_value() && cache.try_get(id_c).has_value(), "a and c retained");
+    check(cache.stats().evictions >= 1, "eviction counter incremented");
+}
+
+void test_http_client_loopback() {
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(srv >= 0, "create loopback test socket");
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    check(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind loopback");
+    socklen_t alen = sizeof(addr);
+    check(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0, "getsockname");
+    uint16_t port = ntohs(addr.sin_port);
+    check(::listen(srv, 8) == 0, "listen loopback");
+
+    std::thread server([srv]() {
+        for (int req_idx = 0; req_idx < 2; ++req_idx) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli < 0) break;
+            char buf[4096];
+            std::string req;
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            std::string reply;
+            if (req.find("GET /fixed ") != std::string::npos) {
+                reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: yes\r\nConnection: close\r\n\r\nhello";
+            } else {
+                reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        "5\r\nchunk\r\n6\r\n-world\r\n0\r\n\r\n";
+            }
+            size_t off = 0;
+            while (off < reply.size()) {
+                ssize_t n = ::send(cli, reply.data() + off, reply.size() - off, 0);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+            ::close(cli);
+        }
+        ::close(srv);
+    });
+
+    RevHttpClient client("http://127.0.0.1:" + std::to_string(port));
+    auto r1 = client.request("GET", "/fixed");
+    check(r1.transport_error.empty() && r1.status == 200, "fixed HTTP GET succeeded");
+    check(r1.body == to_bytes("hello"), "fixed body matches");
+    check(r1.headers.at("x-test") == "yes", "response header parsed lowercase");
+
+    auto r2 = client.request("GET", "/chunked");
+    check(r2.transport_error.empty() && r2.status == 200, "chunked HTTP GET succeeded");
+    check(r2.body == to_bytes("chunk-world"), "chunked body decoded");
+
+    server.join();
+
+    // Closed port returns transport_error cleanly
+    auto r3 = client.request("GET", "/closed");
+    check(!r3.transport_error.empty() && !r3.client_error, "closed port reports retryable transport_error");
+
+    // Request-line & header injection rejected as non-retryable client_error
+    auto bad_hdr = client.request("GET", "/ok", {{"X-Bad:Key", "val"}});
+    check(!bad_hdr.transport_error.empty() && bad_hdr.client_error, "invalid header name rejected");
+    auto bad_path = client.request("GET", "/bad path");
+    check(!bad_path.transport_error.empty() && bad_path.client_error, "space in request target rejected");
+    bool bad_url_threw = false;
+    try {
+        (void)rev_parse_http_endpoint("http://127.0.0.1:8080/p?q=1");
+    } catch (const std::runtime_error&) {
+        bad_url_threw = true;
+    }
+    check(bad_url_threw, "query string in endpoint URL rejected");
+}
+
+} // namespace
+
+int main() {
+    auto tmp = std::filesystem::temp_directory_path() /
+               ("forkfs_rev_svc_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    try {
+        test_wire_json_and_hex();
+        test_pack_and_inventory_wire();
+        test_publish_pin_gc_protection_and_local_provider(tmp);
+        test_read_cache_singleflight_and_lru();
+        test_http_client_loopback();
+    } catch (const std::exception& e) {
+        std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
+        std::filesystem::remove_all(tmp);
+        return 1;
+    }
+
+    std::filesystem::remove_all(tmp);
+    std::cout << "revision_service_test: ALL PASSED\n";
+    return 0;
+}

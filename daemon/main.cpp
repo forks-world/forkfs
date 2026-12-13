@@ -1,5 +1,6 @@
 #include "container.h"
 #include "namespace.h"
+#include "remote_revision_provider.h"
 #include "rpc.h"
 #include <cerrno>
 #include <charconv>
@@ -208,6 +209,10 @@ int main(int argc, char** argv) {
                          "forkfsd fs-revisions CONTAINER\n"
                          "forkfsd fs-drop-world CONTAINER WORLD_NAME (offline; main is protected)\n"
                          "forkfsd fs-forget-revision CONTAINER REVISION_NAME (offline; removes label only)\n"
+                         "forkfsd fs-publish CONTAINER REVISION_NAME REF --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--expected-generation N|null] [--idempotency-key KEY]\n"
+                         "forkfsd fs-pull CONTAINER REF LOCAL_REVISION_NAME --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
+                         "forkfsd fs-hydrate CONTAINER REVISION_ID LOCAL_REVISION_NAME --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
+                         "forkfsd fs-remote-refs CONTAINER --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--prefix PFX]\n"
                          "fs-* read commands accept --world NAME or --revision NAME.\n"
                          "fs-* write commands accept --world NAME.\n"
                          "fs-diff/fs-history take explicit revisions and accept no view selector.\n"
@@ -229,6 +234,15 @@ int main(int argc, char** argv) {
             auto result=forkfs::request_rpc(argv[2],fields);
             std::cout.write(result.data(),result.size());
             if(!std::cout)throw std::runtime_error("cannot write RPC output");return 0;
+        }
+        if (forkfs::is_remote_revision_command(command)) {
+            forkfs::Container container(argv[2]);
+            std::vector<std::string> remote_args;
+            remote_args.reserve(static_cast<size_t>(argc - 2));
+            remote_args.push_back(command);
+            for (int i = 3; i < argc; ++i) remote_args.emplace_back(argv[i]);
+            std::cout << forkfs::run_remote_revision_command(container, remote_args, true);
+            return 0;
         }
         std::string view="main";bool revision_view=false;
         int base_argc=4;

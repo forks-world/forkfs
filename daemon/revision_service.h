@@ -1,0 +1,215 @@
+#pragma once
+#include "container.h"
+#include "revision_wire.h"
+
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace forkfs {
+
+class RevisionServiceError : public std::runtime_error {
+public:
+    int http_status = 0;
+    std::string code;
+    bool retryable = false;
+
+    RevisionServiceError(int status, std::string err_code, const std::string& msg, bool is_retryable = false)
+        : std::runtime_error(msg),
+          http_status(status),
+          code(std::move(err_code)),
+          retryable(is_retryable) {}
+};
+
+struct RevisionMeta {
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    ObjectId parent_revision_id{};
+    uint64_t source_sequence = 0;
+    ObjectId inventory_root{};
+    uint64_t object_count = 0;
+    uint64_t payload_bytes = 0;
+    std::vector<std::string> codecs_used;
+    std::string verified_at;
+};
+
+struct RefHead {
+    std::string name;
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    uint64_t generation = 0;
+    std::string updated_at;
+    std::string publisher;
+    std::string durability;
+};
+
+struct PublishReceipt {
+    std::string receipt_id;
+    std::string request_id;
+    std::string repository_id;
+    std::string ref;
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    ObjectId inventory_root{};
+    uint64_t generation = 0;
+    std::string durability;
+    std::string committed_at;
+};
+
+struct ClosureSummary {
+    ObjectId revision_id{};
+    RevDescriptor descriptor{};
+    std::map<ObjectId, uint32_t> objects;
+    uint64_t object_count = 0;
+    uint64_t payload_bytes = 0;
+};
+
+// Abstract revision provider contract decoupled from local LevelDB vs remote Revision Service.
+class RevisionProvider {
+public:
+    virtual ~RevisionProvider() = default;
+    virtual bool is_remote() const = 0;
+    virtual std::optional<RefHead> resolve_ref(const std::string& ref_name) = 0;
+    virtual std::vector<RefHead> list_refs(const std::string& prefix = "") = 0;
+    virtual std::optional<RevisionMeta> get_revision_meta(const ObjectId& revision_id) = 0;
+    virtual Bytes get_object(const ObjectId& id) = 0;
+};
+
+// RAII guard holding a persistent local publish_pin root in Container so local GC
+// (both online incremental GcEngine and offline collect_garbage) cannot collect a
+// revision or its ancestors while an upload is in flight.
+class PublishPinGuard {
+public:
+    PublishPinGuard() = default;
+    PublishPinGuard(Container& container, const ObjectId& revision_id);
+    static PublishPinGuard adopt(Container& container, std::string existing_pin_id);
+    ~PublishPinGuard();
+
+    PublishPinGuard(const PublishPinGuard&) = delete;
+    PublishPinGuard& operator=(const PublishPinGuard&) = delete;
+    PublishPinGuard(PublishPinGuard&& other) noexcept;
+    PublishPinGuard& operator=(PublishPinGuard&& other) noexcept;
+
+    const std::string& pin_id() const { return pin_id_; }
+    void release();
+
+private:
+    Container* container_ = nullptr;
+    std::string pin_id_;
+};
+
+// Phase 1 local revision provider wrapping forkfs::Container (LevelStore/SegmentStore + GcEngine).
+// Zero network dependencies; acquires Container::mutex_ only for bounded local operations.
+class LocalRevisionProvider : public RevisionProvider {
+public:
+    explicit LocalRevisionProvider(Container& container) : container_(container) {}
+
+    bool is_remote() const override { return false; }
+    std::optional<RefHead> resolve_ref(const std::string& ref_name) override;
+    std::vector<RefHead> list_refs(const std::string& prefix = "") override;
+    std::optional<RevisionMeta> get_revision_meta(const ObjectId& revision_id) override;
+    Bytes get_object(const ObjectId& id) override;
+
+    // Resolves either a named local revision (`\0forkfs-history/revision/<name>`) or a 64-hex revision ID.
+    ObjectId resolve_revision_selector(const std::string& name_or_hex) const;
+
+    // Returns [oldest_ancestor, ..., target_revision] in parent-first order.
+    std::vector<ObjectId> ancestor_chain_parent_first(const ObjectId& target_revision) const;
+
+    // Traverses FFREV001 -> FFTREE01 -> FFTRNO01 -> leaf objects without retaining payload bytes.
+    ClosureSummary collect_closure(const ObjectId& revision_id) const;
+
+    // Local existence & batch object access helpers for incremental sync.
+    bool has_object(const ObjectId& id) const;
+    bool has_revision_descriptor(const ObjectId& revision_id) const;
+    bool has_complete_revision_closure(const ObjectId& revision_id) const;
+    std::vector<ObjectId> filter_missing_objects(const std::vector<ObjectId>& ids) const;
+    std::vector<RevPackRecord> read_objects_batch(const std::vector<ObjectId>& ids) const;
+
+    // Verifies object hashes and commits missing objects into local Container in bounded transactions.
+    size_t import_objects(const std::vector<RevPackRecord>& records);
+
+    // Atomically imports `records`, re-checks that every ID in `required_ids` is present under
+    // Container::mutex_, and if complete acquires a persistent local publish_pin for `revision_id`
+    // while still holding Container::mutex_ (eliminating online-GC sweep windows).
+    // Returns any IDs from `required_ids` still missing (non-empty only if concurrent GC swept a
+    // previously-unreferenced object during download); `pin_out` is populated iff return is empty.
+    std::vector<ObjectId> import_and_pin_revision(const std::vector<RevPackRecord>& records,
+                                                  const std::vector<ObjectId>& required_ids,
+                                                  const ObjectId& revision_id,
+                                                  PublishPinGuard& pin_out);
+
+    // Atomically binds `\0forkfs-history/revision/<local_name>` to an already-imported FFREV001 revision.
+    // Returns true if newly bound, false if already bound to the identical revision_id.
+    bool bind_local_revision(const std::string& local_name, const ObjectId& revision_id);
+
+    // Removes `\0forkfs-history/revision/<local_name>` if it currently points to `expected_revision_id`.
+    void unbind_local_revision(const std::string& local_name, const ObjectId& expected_revision_id);
+
+    Container& container() { return container_; }
+    const Container& container() const { return container_; }
+
+private:
+    Container& container_;
+};
+
+// Bounded byte-budgeted LRU ReadCache with singleflight miss coalescing.
+// Verifies Journal::object_id(payload) == id on every insert so corrupted data is never cached.
+class ReadCache {
+public:
+    struct Stats {
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        uint64_t coalesced = 0;
+        uint64_t evictions = 0;
+        size_t bytes_used = 0;
+        size_t entries = 0;
+    };
+
+    explicit ReadCache(size_t max_bytes = 64 * 1024 * 1024);
+
+    std::optional<Bytes> try_get(const ObjectId& id);
+    void put_verified(const ObjectId& id, Bytes payload);
+    Bytes get_or_fetch(const ObjectId& id, const std::function<Bytes(const ObjectId&)>& fetcher);
+    void clear();
+    Stats stats() const;
+
+private:
+    struct Entry {
+        ObjectId id{};
+        Bytes payload;
+    };
+    struct InFlight {
+        bool done = false;
+        Bytes payload;
+        std::exception_ptr error;
+        std::condition_variable cv;
+    };
+
+    void insert_locked(const ObjectId& id, Bytes payload);
+
+    size_t max_bytes_;
+    mutable std::mutex mutex_;
+    std::list<Entry> lru_;
+    std::map<ObjectId, std::list<Entry>::iterator> index_;
+    std::map<ObjectId, std::shared_ptr<InFlight>> inflight_;
+    size_t bytes_used_ = 0;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+    uint64_t coalesced_ = 0;
+    uint64_t evictions_ = 0;
+};
+
+} // namespace forkfs

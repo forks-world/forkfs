@@ -17,7 +17,8 @@ function(forkfs_object target)
         target_compile_definitions(${target} PRIVATE _DARWIN_C_SOURCE=1)
     endif()
 endfunction()
-forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp gc.cpp)
+forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp gc.cpp
+    revision_wire.cpp revision_service.cpp revision_http.cpp remote_revision_provider.cpp)
 forkfs_object(forkfs_cli main.cpp rpc.cpp rpc_client.cpp)
 forkfs_object(forkfs_metadata_tree_obj metadata_tree.cpp)
 forkfs_object(forkfs_journal_obj journal.cpp)
@@ -480,6 +481,19 @@ set_tests_properties(forkfsd_content_segments PROPERTIES TIMEOUT 120)
 add_test(NAME forkfsd_content_segments_crash COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/content_segments_crash.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfsd_leveldb_fault_test>)
 set_tests_properties(forkfsd_content_segments_crash PROPERTIES TIMEOUT 120)
+
+add_executable(forkfsd_revision_service_test tests/revision_service_test.cpp
+    $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
+    $<TARGET_OBJECTS:forkfs_compaction_obj>)
+target_include_directories(forkfsd_revision_service_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(forkfsd_revision_service_test PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(forkfsd_revision_service_test PRIVATE forkfs_metadata)
+add_test(NAME forkfsd_revision_service COMMAND forkfsd_revision_service_test)
+set_tests_properties(forkfsd_revision_service PROPERTIES TIMEOUT 120)
+
+add_test(NAME forkfsd_revision_sync_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/revision_service_e2e.py $<TARGET_FILE:forkfsd>)
+set_tests_properties(forkfsd_revision_sync_e2e PROPERTIES TIMEOUT 120)
 
 if(APPLE)
     # Use host APFS scratch independently of the build filesystem; no FSKit mount needed.

@@ -152,6 +152,10 @@ void GcEngine::enqueue_root(const std::string& key, const Id& id, const std::vec
         require(payload.size() == 32, "invalid GC base");
         auto rev = extract_id(payload, 0);
         if (rev != Id{}) pending_.emplace_back(rev, 0);
+    } else if (key.starts_with(history_prefix + "publish_pin/")) {
+        require(payload.size() == 32, "invalid GC publish pin");
+        auto rev = extract_id(payload, 0);
+        if (rev != Id{}) pending_.emplace_back(rev, 0);
     }
 }
 
@@ -404,6 +408,7 @@ GcStatus GcEngine::step() {
                             key.starts_with(history_prefix + "world/") ||
                             key.starts_with(history_prefix + "revision/") ||
                             key.starts_with(history_prefix + "base/") ||
+                            key.starts_with(history_prefix + "publish_pin/") ||
                             (key.starts_with(history_prefix + "orphan/") && key.ends_with("/tree"));
                         if (needs_payload) {
                             auto payload = store.object_at(remark_snap_, *ref);

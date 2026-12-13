@@ -1,5 +1,6 @@
 #include "rpc.h"
 #include "namespace.h"
+#include "remote_revision_provider.h"
 #include <algorithm>
 #include <chrono>
 #include <charconv>
@@ -169,6 +170,12 @@ struct Activity {
 };
 std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string> args){
     auto op=args[0];std::string view="main";bool revision=false;
+    if (is_remote_revision_command(op)) {
+        for (const auto& a : args) {
+            if (a.find('\0') != std::string::npos) throw RpcError(EINVAL, "NUL in RPC argument");
+        }
+        return run_remote_revision_command(store, args, false);
+    }
     size_t count=2;
     if(op=="fs-mkfifo" || op=="fs-mksocket")count=args.size()>=3 && args[2]!="--world" && args[2]!="--revision" && args[2]!="--session"?3:2;
     if(op=="status" || op=="storage-profile" || op=="gc-status" || op=="gc-step" || op=="gc-cancel" || op=="fs-init" || op=="fs-check" || op=="fs-worlds" || op=="fs-revisions" || op=="fs-compact" || op=="fs-volume-name")count=1;
@@ -608,6 +615,7 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                         }
                     }catch(const RpcError& e){p.out=response(static_cast<uint32_t>(e.code)+1,e.what());}
                     catch(const std::exception& e){p.out=response(1,e.what());}
+                    if(!p.out.empty())p.deadline=Clock::now()+std::chrono::seconds(5);
                 }
             }
             if(!p.out.empty() && (events&POLLOUT)){
