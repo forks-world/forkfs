@@ -322,6 +322,9 @@ size_t Container::collect_garbage() {
         else if(key.starts_with(h+"base/")){require(b.size()==32,"invalid GC base");trace(extract(b,0),0);}
         else if(key.starts_with(h+"publish_pin/")){require(b.size()==32,"invalid GC publish pin");trace(extract(b,0),0);}
     }
+    for(const auto& [_, oids]:hydration_pins_) {
+        for(const auto& oid:oids)if(oid!=Id{})mark(oid);
+    }
     while(!pending.empty()) {
         auto [id,kind]=pending.back();pending.pop_back();
         if(!expanded.insert({id,kind}).second)continue;
@@ -386,6 +389,28 @@ std::string Container::acquire_publish_pin_locked(const std::array<unsigned char
 std::string Container::acquire_publish_pin(const std::array<unsigned char,32>& revision_id) {
     std::lock_guard lock(mutex_);
     return acquire_publish_pin_locked(revision_id);
+}
+
+uint64_t Container::begin_hydration_pin() {
+    std::lock_guard lock(mutex_);
+    uint64_t id = next_hydration_pin_id_++;
+    hydration_pins_.emplace(id, std::vector<std::array<unsigned char, 32>>{});
+    return id;
+}
+
+void Container::add_hydration_pin_objects_locked(
+    uint64_t pin_id, const std::vector<std::array<unsigned char, 32>>& objects) {
+    if (objects.empty()) return;
+    auto it = hydration_pins_.find(pin_id);
+    if (it != hydration_pins_.end()) {
+        it->second.insert(it->second.end(), objects.begin(), objects.end());
+    }
+    if (gc_) gc_->pin_objects_locked(objects);
+}
+
+void Container::end_hydration_pin(uint64_t pin_id) {
+    std::lock_guard lock(mutex_);
+    hydration_pins_.erase(pin_id);
 }
 
 void Container::release_publish_pin(const std::string& pin_id) {

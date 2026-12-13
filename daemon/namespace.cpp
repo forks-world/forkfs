@@ -800,7 +800,7 @@ std::string Namespace::revision_history(const std::string& tip,const std::string
         return (c>='0' && c<='9') || (c>='a' && c<='f');})),"invalid history cursor");
     std::lock_guard lock(container_.mutex_);const auto& journal=*container_.journal_;
     auto tip_id=journal.root_object(history+"revision/"+tip),current=tip_id;
-    std::set<ObjectId> visited;std::optional<uint64_t> newer_sequence;
+    std::set<ObjectId> visited;
     bool found=after_id.empty(),eof=true;std::vector<std::string> entries;std::string last;
     while(current!=ObjectId{}) {
         need(visited.insert(current).second,"invalid revision ancestry cycle");
@@ -808,7 +808,7 @@ std::string Namespace::revision_history(const std::string& tip,const std::string
         need(descriptor.size()==80 && !memcmp(descriptor.data(),"FFREV001",8),"invalid revision record");
         ObjectId manifest{},parent{};std::copy_n(descriptor.data()+8,32,manifest.begin());std::copy_n(descriptor.data()+40,32,parent.begin());
         auto sequence=load(descriptor.data()+72,8);
-        need(manifest!=ObjectId{} && (!newer_sequence || sequence<*newer_sequence),"invalid revision ancestry sequence");newer_sequence=sequence;
+        need(manifest!=ObjectId{},"invalid revision manifest");
         auto id=hex_id(current);
         if(!found){if(id==after_id)found=true;current=parent;continue;}
         if(entries.size()==limit){eof=false;break;}
@@ -1587,14 +1587,12 @@ std::string merge_json_string(const std::string& value) {
 }
 
 bool revision_ancestor(const Journal& journal, const ObjectId& base, ObjectId revision) {
-    std::optional<uint64_t> previous;
+    std::set<ObjectId> visited;
     while (revision != ObjectId{}) {
+        need(visited.insert(revision).second, "invalid merge ancestry cycle");
         if (revision == base) return true;
         auto record = journal.get_object(revision);
         need(record.size() == 80 && !memcmp(record.data(), "FFREV001", 8), "invalid merge revision");
-        auto sequence = load(record.data() + 72, 8);
-        need(!previous || sequence < *previous, "invalid merge ancestry sequence");
-        previous = sequence;
         std::copy_n(record.data() + 40, revision.size(), revision.begin());
     }
     return false;

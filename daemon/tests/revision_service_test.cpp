@@ -319,6 +319,21 @@ void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::pa
         check(collected > 0, "releasing publish pin allows GC to collect forgotten revision objects");
         check(!local.has_revision_descriptor(pin_rev2_id), "forgotten unpinned eph2 collected after pin release");
         check(!local.has_revision_descriptor(pin_rev1_id), "forgotten unpinned eph1 collected after pin release");
+
+        // Verify HydrationPinGuard protects staged streaming objects across online & offline GC!
+        Bytes staged_payload = to_bytes("staged-streaming-hydration-object-payload");
+        ObjectId staged_id = Journal::object_id(staged_payload);
+        {
+            HydrationPinGuard hpin(c);
+            local.import_objects_pinned({{staged_id, staged_payload}}, hpin.id());
+            auto gc_res = c.gc_run();
+            check(gc_res.rounds_completed >= 1, "online GC completed with active hydration pin");
+            check(local.has_object(staged_id), "online GC preserved hydration-pinned staged object");
+            (void)c.collect_garbage();
+            check(local.has_object(staged_id), "offline GC preserved hydration-pinned staged object");
+        }
+        (void)c.collect_garbage();
+        check(!local.has_object(staged_id), "unpinned staged object collected after HydrationPinGuard release");
     }
 }
 

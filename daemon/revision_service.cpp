@@ -84,6 +84,41 @@ void PublishPinGuard::release() {
     container_ = nullptr;
 }
 
+HydrationPinGuard::HydrationPinGuard(Container& container)
+    : container_(&container), id_(container.begin_hydration_pin()) {}
+
+HydrationPinGuard::~HydrationPinGuard() {
+    release();
+}
+
+HydrationPinGuard::HydrationPinGuard(HydrationPinGuard&& other) noexcept
+    : container_(other.container_), id_(other.id_) {
+    other.container_ = nullptr;
+    other.id_ = 0;
+}
+
+HydrationPinGuard& HydrationPinGuard::operator=(HydrationPinGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        container_ = other.container_;
+        id_ = other.id_;
+        other.container_ = nullptr;
+        other.id_ = 0;
+    }
+    return *this;
+}
+
+void HydrationPinGuard::release() {
+    if (container_ && id_ != 0) {
+        try {
+            container_->end_hydration_pin(id_);
+        } catch (...) {
+        }
+    }
+    container_ = nullptr;
+    id_ = 0;
+}
+
 // ==================== LocalRevisionProvider ====================
 
 std::optional<RefHead> LocalRevisionProvider::resolve_ref(const std::string& ref_name) {
@@ -162,9 +197,12 @@ std::vector<ObjectId> LocalRevisionProvider::ancestor_chain_parent_first(const O
     std::lock_guard lock(container_.mutex_);
     std::vector<ObjectId> chain;
     std::set<ObjectId> visited;
-    std::optional<uint64_t> newer_seq;
     ObjectId cur = target_revision;
+    constexpr size_t kMaxAncestryDepth = 100000;
     while (!is_zero_id(cur)) {
+        if (chain.size() >= kMaxAncestryDepth) {
+            throw std::runtime_error("local revision ancestry depth exceeds limit");
+        }
         if (!visited.insert(cur).second) {
             throw std::runtime_error("local revision ancestry cycle detected");
         }
@@ -173,10 +211,8 @@ std::vector<ObjectId> LocalRevisionProvider::ancestor_chain_parent_first(const O
         if (!desc) {
             throw std::runtime_error("invalid FFREV001 revision descriptor in ancestry: " + rev_hex_encode(cur));
         }
-        if (newer_seq && desc->source_sequence >= *newer_seq) {
-            throw std::runtime_error("non-monotonic revision sequence in local ancestry");
-        }
-        newer_seq = desc->source_sequence;
+        // Note: source_sequence is repository-local provenance and need not be monotonic
+        // across imported revisions pulled from another container and forked locally.
         chain.push_back(cur);
         cur = desc->parent_revision_id;
     }
@@ -321,6 +357,11 @@ std::vector<RevPackRecord> LocalRevisionProvider::read_objects_batch(const std::
 }
 
 size_t LocalRevisionProvider::import_objects(const std::vector<RevPackRecord>& records) {
+    return import_objects_pinned(records, 0);
+}
+
+size_t LocalRevisionProvider::import_objects_pinned(const std::vector<RevPackRecord>& records,
+                                                    uint64_t hydration_pin_id) {
     // Verify hashes before acquiring Container::mutex_ so hashing stays off the lock.
     for (const auto& rec : records) {
         if (rec.payload.size() > kRevMaxObjectBytes) {
@@ -339,6 +380,8 @@ size_t LocalRevisionProvider::import_objects(const std::vector<RevPackRecord>& r
     size_t imported = 0;
     std::vector<Mutation> batch;
     std::set<ObjectId> batch_seen;
+    std::vector<ObjectId> pinned_ids;
+    if (hydration_pin_id != 0) pinned_ids.reserve(records.size());
     size_t batch_bytes = 0;
 
     auto flush = [&]() {
@@ -350,6 +393,7 @@ size_t LocalRevisionProvider::import_objects(const std::vector<RevPackRecord>& r
     };
 
     for (const auto& rec : records) {
+        if (hydration_pin_id != 0) pinned_ids.push_back(rec.object_id);
         if (batch_seen.contains(rec.object_id)) continue;
         std::string key = kHistoryPrefix + "object/" + rev_hex_encode(rec.object_id);
         if (j.contains(key)) continue;
@@ -362,6 +406,9 @@ size_t LocalRevisionProvider::import_objects(const std::vector<RevPackRecord>& r
         ++imported;
     }
     flush();
+    if (hydration_pin_id != 0 && !pinned_ids.empty()) {
+        container_.add_hydration_pin_objects_locked(hydration_pin_id, pinned_ids);
+    }
     return imported;
 }
 
@@ -370,7 +417,8 @@ std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
     const std::vector<ObjectId>& required_ids,
     const ObjectId& revision_id,
     PublishPinGuard& pin_out) {
-    // Verify hashes off the lock.
+    // Verify hashes off the lock, and release any prior pin before acquiring Container::mutex_.
+    pin_out.release();
     for (const auto& rec : records) {
         if (rec.payload.size() > kRevMaxObjectBytes) {
             throw std::runtime_error("imported object exceeds 256 KiB");

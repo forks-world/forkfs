@@ -61,9 +61,15 @@ private:
     friend class Namespace;
     friend class GcEngine;
     friend class LocalRevisionProvider;
+    friend class HydrationPinGuard;
     std::string acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id);
+    uint64_t begin_hydration_pin();
+    void add_hydration_pin_objects_locked(uint64_t pin_id, const std::vector<std::array<unsigned char,32>>& objects);
+    void end_hydration_pin(uint64_t pin_id);
     void gc_pin_manifest_locked(const std::array<unsigned char,32>& manifest);
     mutable std::vector<std::weak_ptr<const std::array<unsigned char,32>>> directory_pins_;
+    std::map<uint64_t, std::vector<std::array<unsigned char,32>>> hydration_pins_;
+    uint64_t next_hydration_pin_id_ = 1;
     std::shared_ptr<const int> lifetime_=std::make_shared<const int>(0);
     friend class Compaction;
     struct LockRange {uint64_t start,end;unsigned char mode;};

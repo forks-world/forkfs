@@ -527,26 +527,40 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
     return entries;
 }
 
-std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
+void RemoteRevisionProvider::batch_get_objects_stream(
     const std::string& scope_kind,
     const std::string& scope_id,
     const std::vector<RevInventoryEntry>& entries,
+    const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
     uint64_t* cache_hits_out) {
-    std::vector<RevPackRecord> result;
-    result.reserve(entries.size());
+    std::vector<RevPackRecord> cached_batch;
+    uint64_t cached_bytes = 0;
+    auto flush_cached = [&]() {
+        if (cached_batch.empty()) return;
+        on_batch(std::move(cached_batch));
+        cached_batch.clear();
+        cached_bytes = 0;
+    };
 
     std::vector<RevInventoryEntry> uncached;
     uncached.reserve(entries.size());
     for (const auto& e : entries) {
         if (auto hit = cache_.try_get(e.object_id)) {
             if (cache_hits_out) ++(*cache_hits_out);
-            result.push_back({e.object_id, std::move(*hit)});
+            size_t hsz = hit->size();
+            if (!cached_batch.empty() &&
+                (cached_batch.size() >= kRevMaxPackRecords || cached_bytes + hsz > kRevMaxPackPayloadBytes)) {
+                flush_cached();
+            }
+            cached_bytes += hsz;
+            cached_batch.push_back({e.object_id, std::move(*hit)});
         } else {
             uncached.push_back(e);
         }
     }
+    flush_cached();
 
-    if (uncached.empty()) return result;
+    if (uncached.empty()) return;
 
     // Sort and deduplicate uncached requests for strictly ascending object_ids contract.
     std::sort(uncached.begin(), uncached.end(),
@@ -608,10 +622,24 @@ std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
                                            "batch-get returned mismatched object_id", false);
             }
             cache_.put_verified(dec.records[i].object_id, dec.records[i].payload);
-            result.push_back(std::move(dec.records[i]));
         }
+        on_batch(std::move(dec.records));
     }
+}
 
+std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
+    const std::string& scope_kind,
+    const std::string& scope_id,
+    const std::vector<RevInventoryEntry>& entries,
+    uint64_t* cache_hits_out) {
+    std::vector<RevPackRecord> result;
+    result.reserve(entries.size());
+    batch_get_objects_stream(
+        scope_kind, scope_id, entries,
+        [&](std::vector<RevPackRecord>&& batch) {
+            for (auto& rec : batch) result.push_back(std::move(rec));
+        },
+        cache_hits_out);
     return result;
 }
 
@@ -760,7 +788,6 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
         // 3. Upload missing objects in size-bounded FFPK0001 packs (<= 1024 records, <= 16 MiB payload)
         ObjectId pack_ctx = rev_pack_context_hash(repo_bytes_, "upload", upload_id);
         size_t pos = 0;
-        size_t pack_idx = 0;
         while (pos < missing_ids.size()) {
             std::vector<ObjectId> batch_ids;
             uint64_t batch_bytes = 0;
@@ -773,11 +800,14 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             }
             std::vector<RevPackRecord> recs = local.read_objects_batch(batch_ids);
             Bytes pack_bytes = rev_encode_pack(pack_ctx, recs);
+            // Derive pack Idempotency-Key from the pack's own trailing FFPK0001 digest so an
+            // interrupted publish retrying with a smaller missing set never collides on pack_idx.
+            std::string pack_sig = rev_hex_encode(pack_bytes.data() + pack_bytes.size() - 32, 16);
 
             auto presp = do_request_with_retry(
                 "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/packs",
                 {{"Content-Type", "application/vnd.forkfs.pack.v1"},
-                 {"Idempotency-Key", ikey_prefix + "-p-" + rhex.substr(0, 10) + "-" + std::to_string(pack_idx)}},
+                 {"Idempotency-Key", ikey_prefix + "-p-" + pack_sig}},
                 pack_bytes,
                 true);
             if (!presp.transport_error.empty() || presp.status != 200) {
@@ -785,7 +815,6 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             }
             result.uploaded_objects += recs.size();
             result.uploaded_bytes += batch_bytes;
-            ++pack_idx;
         }
 
         // 4. Commit upload (triggers strict server-side closure validation + Merkle inventory generation)
@@ -889,9 +918,28 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     std::reverse(chain.begin(), chain.end());
 
     // Hydrate any ancestor whose complete local closure is absent, plus always verify target_rev.
+    // Pin any skipped already-complete ancestor immediately so concurrent online GC cannot sweep it
+    // while target_rev is streaming; fall back to hydrating it if pinning fails.
+    std::vector<PublishPinGuard> local_hydration_pins;
     std::vector<ObjectId> to_hydrate;
     for (const auto& rev_id : chain) {
-        if (rev_id == target_rev || !local.has_complete_revision_closure(rev_id)) {
+        if (rev_id == target_rev) {
+            to_hydrate.push_back(rev_id);
+            continue;
+        }
+        bool pinned_local = false;
+        if (local.has_complete_revision_closure(rev_id)) {
+            try {
+                PublishPinGuard g(local.container(), rev_id);
+                if (local.has_complete_revision_closure(rev_id)) {
+                    local_hydration_pins.push_back(std::move(g));
+                    pinned_local = true;
+                }
+            } catch (...) {
+                pinned_local = false;
+            }
+        }
+        if (!pinned_local) {
             to_hydrate.push_back(rev_id);
         }
     }
@@ -903,7 +951,6 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     // 3. Hydrate in parent-first batches (acquiring remote read pins up to 64 revisions per pin).
     // Atomically import + re-check closure presence + acquire local publish_pin under Container::mutex_
     // so concurrent online GC can never sweep objects mid-pull.
-    std::vector<PublishPinGuard> local_hydration_pins;
     size_t idx = 0;
     while (idx < to_hydrate.size()) {
         size_t end = std::min(idx + 64, to_hydrate.size());
@@ -941,8 +988,8 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
             result.reused_local_objects += (all_ids.size() - missing_ids.size());
 
             PublishPinGuard rev_pin;
+            HydrationPinGuard staging_pin(local.container());
             for (int gc_retry = 0; gc_retry < 3; ++gc_retry) {
-                std::vector<RevPackRecord> fetched;
                 if (!missing_ids.empty()) {
                     std::set<ObjectId> missing_set(missing_ids.begin(), missing_ids.end());
                     std::vector<RevInventoryEntry> missing_entries;
@@ -954,18 +1001,26 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
                     std::string scope_kind = use_pin_scope ? "pin" : "revision";
                     std::string scope_id = use_pin_scope ? remote_pin.pin_id : rev_hex_encode(rev_id);
 
-                    fetched = batch_get_objects(scope_kind, scope_id, missing_entries, &result.cache_hits);
-                    uint64_t fetched_bytes = 0;
-                    for (const auto& rec : fetched) fetched_bytes += rec.payload.size();
-                    result.hydrated_objects += fetched.size();
-                    result.hydrated_bytes += fetched_bytes;
+                    // Stream each bounded <= 16 MiB pack straight to local storage under staging_pin
+                    // so peak hydration RAM stays bounded regardless of revision size.
+                    batch_get_objects_stream(
+                        scope_kind, scope_id, missing_entries,
+                        [&](std::vector<RevPackRecord>&& pack_batch) {
+                            uint64_t batch_bytes = 0;
+                            for (const auto& rec : pack_batch) batch_bytes += rec.payload.size();
+                            local.import_objects_pinned(pack_batch, staging_pin.id());
+                            result.hydrated_objects += pack_batch.size();
+                            result.hydrated_bytes += batch_bytes;
+                        },
+                        &result.cache_hits);
                 }
 
-                // Atomically import fetched objects, verify every ID in all_ids is present under
-                // Container::mutex_, and pin rev_id under that same lock.
-                missing_ids = local.import_and_pin_revision(fetched, all_ids, rev_id, rev_pin);
+                // Atomically verify every ID in all_ids is present under Container::mutex_ and
+                // promote to a persistent publish_pin on rev_id before dropping staging_pin.
+                missing_ids = local.import_and_pin_revision({}, all_ids, rev_id, rev_pin);
                 if (missing_ids.empty()) break;
             }
+            staging_pin.release();
             if (!missing_ids.empty()) {
                 throw RevisionServiceError(409, "CONCURRENT_GC_CONFLICT",
                                            "local GC reclaimed objects during hydration; retry pull", true);
@@ -1115,12 +1170,6 @@ std::string run_remote_revision_command(Container& container,
     cfg.endpoint = std::move(endpoint);
     cfg.repository_id = std::move(repo_id);
     cfg.bearer_token = std::move(token);
-    if (!allow_token_env_flag) {
-        // Bound remote timeouts over RPC so slow endpoints do not stall the RPC event loop.
-        cfg.connect_timeout_ms = 2000;
-        cfg.io_timeout_ms = 5000;
-        cfg.max_retries = 1;
-    }
 
     RemoteRevisionProvider remote(std::move(cfg));
 

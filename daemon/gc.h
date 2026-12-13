@@ -87,6 +87,9 @@ public:
     // Called under Container::mutex_ when a new directory cursor pins a manifest.
     void pin_manifest_locked(const Id& manifest);
 
+    // Called under Container::mutex_ when staged hydration imports objects before revision binding.
+    void pin_objects_locked(const std::vector<Id>& objects);
+
 private:
     enum class Phase { Idle, Marking, ReMarking, SweepingRegistry, SweepingObjects, Compacting };
     static const char* phase_name(Phase p);
@@ -96,7 +99,8 @@ private:
     void enqueue_root(const std::string& key, const Id& id, const std::vector<unsigned char>& payload);
     void drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
                                    std::vector<std::string>& dirty_roots,
-                                   std::vector<Id>& dirty_manifests);
+                                   std::vector<Id>& dirty_manifests,
+                                   std::vector<Id>& dirty_objects);
     void fail_round_locked(const std::string& error);
     void cleanup_round_locked();
     void sync_status_locked();
@@ -138,6 +142,7 @@ private:
     // Protected by state_mutex_ (leaf lock, safe under Container::mutex_).
     bool barrier_enabled_ = false;
     std::set<Id> dirty_manifests_;
+    std::set<Id> dirty_objects_;
     GcStatus snapshot_status_{};
 
     // Background worker state (protected by state_mutex_).

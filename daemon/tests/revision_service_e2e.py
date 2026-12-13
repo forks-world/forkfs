@@ -167,11 +167,15 @@ class MockRevisionServiceState:
         self.revisions = {}  # (repo, rev_hex) -> dict
         self.inventory_nodes = {}  # (repo, rev_hex) -> {node_hex: bytes}
         self.refs = {}  # (repo, ref_name) -> dict
+        self.upload_idempotency = {}  # (repo, ikey) -> upload_id
+        self.pack_idempotency = {}  # (repo, uid, ikey) -> body_sha256
         self.cas_idempotency = {}  # (repo, ref_name, ikey) -> response dict
         self.pins = {}  # (repo, pin_id) -> list[rev_hex]
         self.counter = 0
         self.read_only = False
         self.inject_503_once = False
+        self.delay_next_refs_s = 0.0
+        self.fail_next_commit_422 = False
         self.pins_created = 0
         self.pins_released = 0
 
@@ -239,6 +243,14 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
         if not repo:
             self._send_error_json(404, "NOT_FOUND", "bad path")
             return
+
+        delay_s = 0.0
+        with st.lock:
+            if rest == "refs" and st.delay_next_refs_s > 0.0:
+                delay_s = st.delay_next_refs_s
+                st.delay_next_refs_s = 0.0
+        if delay_s > 0.0:
+            time.sleep(delay_s)
 
         with st.lock:
             if st.inject_503_once:
@@ -318,6 +330,14 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
             return
         body = self._read_body()
 
+        delay_s = 0.0
+        with st.lock:
+            if rest == "refs" and st.delay_next_refs_s > 0.0:
+                delay_s = st.delay_next_refs_s
+                st.delay_next_refs_s = 0.0
+        if delay_s > 0.0:
+            time.sleep(delay_s)
+
         with st.lock:
             if st.inject_503_once:
                 st.inject_503_once = False
@@ -330,8 +350,15 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_error_json(503, "STORAGE_READ_ONLY", "read only", retryable=False)
                     return
                 req = json.loads(body)
+                ikey = self.headers.get("Idempotency-Key", "")
+                if ikey and (repo, ikey) in st.upload_idempotency:
+                    uid = st.upload_idempotency[(repo, ikey)]
+                    self._send_json(201, {"upload_id": uid})
+                    return
                 uid = st.next_id("upl")
                 st.uploads[(repo, uid)] = {"revision_id": req["revision_id"], "staged": {}}
+                if ikey:
+                    st.upload_idempotency[(repo, ikey)] = uid
                 self._send_json(201, {"upload_id": uid})
                 return
 
@@ -357,6 +384,14 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 if not upl:
                     self._send_error_json(404, "NOT_FOUND", "upload not found")
                     return
+                ikey = self.headers.get("Idempotency-Key", "")
+                body_hash = sha256(body)
+                if ikey:
+                    prev_hash = st.pack_idempotency.get((repo, uid, ikey))
+                    if prev_hash is not None and prev_hash != body_hash:
+                        self._send_error_json(409, "IDEMPOTENCY_CONFLICT", "same pack key with different body")
+                        return
+                    st.pack_idempotency[(repo, uid, ikey)] = body_hash
                 ctx = pack_context_hash(repo, "upload", uid)
                 recs = decode_and_verify_pack(body, ctx)
                 for oid, payload in recs:
@@ -366,6 +401,10 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
 
             # POST /uploads/{id}:commit
             if rest.startswith("uploads/") and rest.endswith(":commit"):
+                if st.fail_next_commit_422:
+                    st.fail_next_commit_422 = False
+                    self._send_error_json(422, "SIMULATED_COMMIT_FAIL", "injected failure before retry", retryable=False)
+                    return
                 uid = urllib.parse.unquote(rest[len("uploads/") : -len(":commit")])
                 upl = st.uploads.get((repo, uid))
                 if not upl:
@@ -801,9 +840,67 @@ def main():
         diff_paths = {entry["path"] for entry in diff_b["changes"]}
         assert "/docs/v3.txt" in diff_paths and "/docs/added.txt" in diff_paths, diff_paths
 
-        # Confirm forked world is writable on Machine B
+        # Confirm forked world is writable on Machine B, AND verify cross-repository
+        # pull -> fork -> snapshot (with smaller local source_sequence) -> publish back works!
         run([forkfsd, "fs-write", repo_b, "/local_edit.txt", str(f_v3), "--world", "work"])
         assert run([forkfsd, "fs-cat", repo_b, "/local_edit.txt", "--world", "work"]).stdout == f_v3.read_bytes()
+        b_v1_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v1", "--world", "work"]).stdout)["revision_id"]
+        hist_b_local = json.loads(run([forkfsd, "fs-history", repo_b, "b-v1"]).stdout)
+        assert [e["revision_id"] for e in hist_b_local["entries"]] == [b_v1_id, v3_id, v2_id, v1_id], hist_b_local
+        pub_b = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v1",
+                    "main",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--expected-generation",
+                    "2",
+                ]
+            ).stdout
+        )
+        assert pub_b["ref"]["revision_id"] == b_v1_id and pub_b["ref"]["generation"] == "3", pub_b
+
+        # Verify interrupted multi-pack publish retry with same --idempotency-key does NOT hit
+        # 409 IDEMPOTENCY_CONFLICT (pack keys are content-derived, not pack_idx-derived).
+        f_extra = tmp / "extra.txt"
+        f_extra.write_bytes(b"pack retry test payload\n")
+        run([forkfsd, "fs-write", repo_b, "/retry_pack.txt", str(f_extra), "--world", "work"])
+        b_v2_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v2", "--world", "work"]).stdout)["revision_id"]
+        # Pre-stage one object into a resumed upload session and simulate retry with same key:
+        pub_b2_cmd = [
+            forkfsd,
+            "fs-publish",
+            repo_b,
+            "b-v2",
+            "retry-ref",
+            "--endpoint",
+            endpoint,
+            "--repo-id",
+            shared_repo_id,
+            "--token",
+            TOKEN,
+            "--idempotency-key",
+            "stable-pack-retry-key",
+        ]
+        # Fail first commit with 422, then add a tiny missing object removal simulation by clearing 1 staged obj
+        # so the retry uploads a DIFFERENT subset of objects under the exact same upload_id & --idempotency-key!
+        state.fail_next_commit_422 = True
+        run(pub_b2_cmd, expect_ok=False)
+        with state.lock:
+            uid_retry = next(u for (r, u), d in state.uploads.items() if r == shared_repo_id and d["revision_id"] == b_v2_id)
+            # Drop one staged object so the retry fetches a smaller, different missing subset into the same upload_id!
+            first_key = next(iter(state.uploads[(shared_repo_id, uid_retry)]["staged"]))
+            del state.uploads[(shared_repo_id, uid_retry)]["staged"][first_key]
+        pub_b2_ok = json.loads(run(pub_b2_cmd).stdout)
+        assert pub_b2_ok["ref"]["revision_id"] == b_v2_id, pub_b2_ok
 
         # 7. fs-hydrate by explicit revision ID against a READ-ONLY Revision Service + --token-env
         state.read_only = True
@@ -873,6 +970,35 @@ def main():
                 expect_ok=False,
             )
             assert b"--token-env" in bad_env.stderr, bad_env.stderr
+
+            # Verify async RPC dispatch: while a slow remote fs-remote-refs (1.5s) is in flight,
+            # ordinary local RPCs (status) must complete immediately (< 0.5s) without blocking!
+            state.delay_next_refs_s = 1.5
+            slow_res = {}
+            def run_slow():
+                slow_res["out"] = run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_a,
+                        "fs-remote-refs",
+                        "--endpoint",
+                        endpoint,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                    ]
+                ).stdout
+            t_slow = threading.Thread(target=run_slow)
+            t_slow.start()
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            st_fast = json.loads(run([forkfsd, "request", sock_a, "status"]).stdout)
+            dt_fast = time.monotonic() - t0
+            assert st_fast["state"] == "leveldb" and dt_fast < 0.6, f"RPC loop blocked during remote call: {dt_fast:.2f}s"
+            t_slow.join(timeout=10)
+            assert not t_slow.is_alive() and "refs" in json.loads(slow_res["out"]), slow_res
 
             # Create v4 over RPC and publish over RPC
             f_v4 = tmp / "v4.txt"

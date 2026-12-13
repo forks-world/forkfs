@@ -110,6 +110,27 @@ private:
     std::string pin_id_;
 };
 
+// RAII guard protecting staged object IDs imported across bounded streaming batches
+// from concurrent online/offline GC until the revision's persistent publish_pin is acquired.
+class HydrationPinGuard {
+public:
+    HydrationPinGuard() = default;
+    explicit HydrationPinGuard(Container& container);
+    ~HydrationPinGuard();
+
+    HydrationPinGuard(const HydrationPinGuard&) = delete;
+    HydrationPinGuard& operator=(const HydrationPinGuard&) = delete;
+    HydrationPinGuard(HydrationPinGuard&& other) noexcept;
+    HydrationPinGuard& operator=(HydrationPinGuard&& other) noexcept;
+
+    uint64_t id() const { return id_; }
+    void release();
+
+private:
+    Container* container_ = nullptr;
+    uint64_t id_ = 0;
+};
+
 // Phase 1 local revision provider wrapping forkfs::Container (LevelStore/SegmentStore + GcEngine).
 // Zero network dependencies; acquires Container::mutex_ only for bounded local operations.
 class LocalRevisionProvider : public RevisionProvider {
@@ -140,6 +161,10 @@ public:
 
     // Verifies object hashes and commits missing objects into local Container in bounded transactions.
     size_t import_objects(const std::vector<RevPackRecord>& records);
+
+    // Same as import_objects(), and atomically registers all record object_ids under `hydration_pin_id`
+    // while holding Container::mutex_ so concurrent online GC cannot sweep staged batches.
+    size_t import_objects_pinned(const std::vector<RevPackRecord>& records, uint64_t hydration_pin_id);
 
     // Atomically imports `records`, re-checks that every ID in `required_ids` is present under
     // Container::mutex_, and if complete acquires a persistent local publish_pin for `revision_id`

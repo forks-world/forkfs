@@ -88,6 +88,13 @@ public:
                                                  const std::vector<RevInventoryEntry>& entries,
                                                  uint64_t* cache_hits_out = nullptr);
 
+    // Streams verified <= 16 MiB batches directly to `on_batch` so large hydrations stay bounded in RAM.
+    void batch_get_objects_stream(const std::string& scope_kind,
+                                  const std::string& scope_id,
+                                  const std::vector<RevInventoryEntry>& entries,
+                                  const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
+                                  uint64_t* cache_hits_out = nullptr);
+
     // Server-side pin management.
     std::string create_pin(const std::vector<ObjectId>& revision_ids,
                            const std::string& reason = "hydrate");

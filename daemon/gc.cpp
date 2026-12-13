@@ -198,7 +198,8 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
 
 void GcEngine::drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
                                          std::vector<std::string>& dirty_roots,
-                                         std::vector<Id>& dirty_manifests) {
+                                         std::vector<Id>& dirty_manifests,
+                                         std::vector<Id>& dirty_objects) {
     std::lock_guard lock(container_.mutex_);
     auto& store = container_.journal_->level_store();
     dirty_roots = store.take_gc_dirty_roots();
@@ -206,8 +207,10 @@ void GcEngine::drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
         std::lock_guard slock(state_mutex_);
         dirty_manifests.assign(dirty_manifests_.begin(), dirty_manifests_.end());
         dirty_manifests_.clear();
+        dirty_objects.assign(dirty_objects_.begin(), dirty_objects_.end());
+        dirty_objects_.clear();
     }
-    if (!dirty_roots.empty() || !dirty_manifests.empty()) {
+    if (!dirty_roots.empty() || !dirty_manifests.empty() || !dirty_objects.empty()) {
         remark_snap = store.gc_snapshot();
     }
 }
@@ -223,6 +226,7 @@ void GcEngine::cleanup_round_locked() {
         std::lock_guard slock(state_mutex_);
         barrier_enabled_ = false;
         dirty_manifests_.clear();
+        dirty_objects_.clear();
     }
     start_snap_ = {};
     remark_snap_ = {};
@@ -277,6 +281,14 @@ void GcEngine::pin_manifest_locked(const Id& manifest) {
     if (barrier_enabled_) dirty_manifests_.insert(manifest);
 }
 
+void GcEngine::pin_objects_locked(const std::vector<Id>& objects) {
+    std::lock_guard slock(state_mutex_);
+    if (!barrier_enabled_) return;
+    for (const auto& id : objects) {
+        if (id != Id{}) dirty_objects_.insert(id);
+    }
+}
+
 GcStatus GcEngine::start(const GcOptions& options) {
     validate_options(options);
     std::lock_guard exec_lock(exec_mutex_);
@@ -284,6 +296,7 @@ GcStatus GcEngine::start(const GcOptions& options) {
         throw std::system_error(EBUSY, std::generic_category(), "GC round already active");
     }
     std::vector<Id> pinned_manifests;
+    std::vector<Id> pinned_objects;
     {
         std::lock_guard lock(container_.mutex_);
         auto& j = *container_.journal_;
@@ -298,10 +311,16 @@ GcStatus GcEngine::start(const GcOptions& options) {
             std::lock_guard slock(state_mutex_);
             barrier_enabled_ = true;
             dirty_manifests_.clear();
+            dirty_objects_.clear();
         }
         std::erase_if(container_.directory_pins_, [](const auto& pin) { return pin.expired(); });
         for (const auto& pin : container_.directory_pins_) {
             if (auto m = pin.lock(); m && *m != Id{}) pinned_manifests.push_back(*m);
+        }
+        for (const auto& [_, oids] : container_.hydration_pins_) {
+            for (const auto& oid : oids) {
+                if (oid != Id{}) pinned_objects.push_back(oid);
+            }
         }
     }
 
@@ -332,6 +351,10 @@ GcStatus GcEngine::start(const GcOptions& options) {
     try {
         for (const auto& m : pinned_manifests) {
             pending_.emplace_back(m, 1);
+            check_memory_budget();
+        }
+        for (const auto& oid : pinned_objects) {
+            live_.insert(oid);
             check_memory_budget();
         }
         phase_ = Phase::Marking;
@@ -385,19 +408,20 @@ GcStatus GcEngine::step() {
                 if (pending_.empty()) {
                     remark_snap_ = {};
                     if (!store.has_gc_dirty_roots()) {
-                        bool manifests_empty = false;
+                        bool barrier_empty = false;
                         {
                             std::lock_guard slock(state_mutex_);
-                            manifests_empty = dirty_manifests_.empty();
+                            barrier_empty = dirty_manifests_.empty() && dirty_objects_.empty();
                         }
-                        if (manifests_empty) phase_ = resume_sweep_phase();
+                        if (barrier_empty) phase_ = resume_sweep_phase();
                     }
                 }
             } else {
                 std::vector<std::string> dirty_roots;
                 std::vector<Id> dirty_manifests;
-                drain_barrier_into_remark(remark_snap_, dirty_roots, dirty_manifests);
-                if (dirty_roots.empty() && dirty_manifests.empty()) {
+                std::vector<Id> dirty_objects;
+                drain_barrier_into_remark(remark_snap_, dirty_roots, dirty_manifests, dirty_objects);
+                if (dirty_roots.empty() && dirty_manifests.empty() && dirty_objects.empty()) {
                     phase_ = resume_sweep_phase();
                 } else {
                     ++barrier_remarks_;
@@ -422,6 +446,10 @@ GcStatus GcEngine::step() {
                             pending_.emplace_back(m, 1);
                             check_memory_budget();
                         }
+                    }
+                    for (const auto& oid : dirty_objects) {
+                        live_.insert(oid);
+                        check_memory_budget();
                     }
                     trace_items(remark_snap_, options_.mark_budget);
                     if (pending_.empty()) {
@@ -451,7 +479,7 @@ GcStatus GcEngine::step() {
                 bool dirty = store.has_gc_dirty_roots();
                 if (!dirty) {
                     std::lock_guard slock(state_mutex_);
-                    dirty = !dirty_manifests_.empty();
+                    dirty = !dirty_manifests_.empty() || !dirty_objects_.empty();
                 }
                 if (dirty) {
                     for (auto& entry : batch) pending_sweep_roots_.push_back(std::move(entry));
@@ -492,7 +520,7 @@ GcStatus GcEngine::step() {
                 bool dirty = store.has_gc_dirty_roots();
                 if (!dirty) {
                     std::lock_guard slock(state_mutex_);
-                    dirty = !dirty_manifests_.empty();
+                    dirty = !dirty_manifests_.empty() || !dirty_objects_.empty();
                 }
                 if (dirty) {
                     for (const auto& id : batch) pending_sweep_objects_.push_back(id);
@@ -517,6 +545,7 @@ GcStatus GcEngine::step() {
                         std::lock_guard slock(state_mutex_);
                         barrier_enabled_ = false;
                         dirty_manifests_.clear();
+                        dirty_objects_.clear();
                     }
                     container_.allocation_cache_->prune();
                     container_.tree_height_cache_->prune();
