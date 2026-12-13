@@ -176,8 +176,16 @@ class MockRevisionServiceState:
         self.inject_503_once = False
         self.delay_next_refs_s = 0.0
         self.fail_next_commit_422 = False
+        self.short_lease_s = 0
+        self.inject_pin_expired_once = False
+        self.upload_renewals = 0
+        self.pin_renewals = 0
         self.pins_created = 0
         self.pins_released = 0
+
+    def lease_expiry_iso(self) -> str:
+        ttl = self.short_lease_s if self.short_lease_s > 0 else 900
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ttl))
 
     def next_id(self, prefix: str) -> str:
         self.counter += 1
@@ -359,7 +367,17 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 st.uploads[(repo, uid)] = {"revision_id": req["revision_id"], "staged": {}}
                 if ikey:
                     st.upload_idempotency[(repo, ikey)] = uid
-                self._send_json(201, {"upload_id": uid})
+                self._send_json(201, {"upload_id": uid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /uploads/{id}/renew
+            if rest.startswith("uploads/") and rest.endswith("/renew"):
+                uid = urllib.parse.unquote(rest[len("uploads/") : -len("/renew")])
+                if (repo, uid) not in st.uploads:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                st.upload_renewals += 1
+                self._send_json(200, {"upload_id": uid, "expires_at": st.lease_expiry_iso()})
                 return
 
             # POST /uploads/{id}/objects:missing
@@ -545,7 +563,17 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 revs = [s["revision_id"] for s in req["selectors"]]
                 st.pins[(repo, pid)] = revs
                 st.pins_created += 1
-                self._send_json(201, {"pin_id": pid})
+                self._send_json(201, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /pins/{id}/renew
+            if rest.startswith("pins/") and rest.endswith("/renew"):
+                pid = urllib.parse.unquote(rest[len("pins/") : -len("/renew")])
+                if (repo, pid) not in st.pins:
+                    self._send_error_json(404, "NOT_FOUND", "pin not found")
+                    return
+                st.pin_renewals += 1
+                self._send_json(200, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})
                 return
 
             # POST /objects:batch-get
@@ -554,6 +582,10 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 scope = req["scope"]
                 if "pin_id" in scope:
                     scope_kind, scope_id = "pin", scope["pin_id"]
+                    if st.inject_pin_expired_once:
+                        st.inject_pin_expired_once = False
+                        self._send_error_json(410, "PIN_EXPIRED", "simulated pin expiry", retryable=False)
+                        return
                     if (repo, scope_id) not in st.pins:
                         self._send_error_json(404, "NOT_FOUND", "pin not found")
                         return
@@ -901,6 +933,59 @@ def main():
             del state.uploads[(shared_repo_id, uid_retry)]["staged"][first_key]
         pub_b2_ok = json.loads(run(pub_b2_cmd).stdout)
         assert pub_b2_ok["ref"]["revision_id"] == b_v2_id, pub_b2_ok
+
+        # Verify proactive upload lease renewal, proactive pin lease renewal, and 410 PIN_EXPIRED recovery!
+        f_lease = tmp / "lease.txt"
+        f_lease.write_bytes(b"lease renewal verification payload\n")
+        run([forkfsd, "fs-write", repo_b, "/lease.txt", str(f_lease), "--world", "work"])
+        b_v3_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v3", "--world", "work"]).stdout)["revision_id"]
+        state.short_lease_s = 1  # triggers immediate proactive renewal during upload & pull
+        pub_lease = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v3",
+                    "lease-ref",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert pub_lease["ref"]["revision_id"] == b_v3_id, pub_lease
+        assert state.upload_renewals >= 1, f"expected proactive upload lease renewal, got {state.upload_renewals}"
+
+        repo_d = str(tmp / "machine_d")
+        run([forkfsd, "init", repo_d])
+        state.inject_pin_expired_once = True
+        pull_lease = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_d,
+                    "lease-ref",
+                    "pulled-lease",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--fork",
+                    "lease-work",
+                ]
+            ).stdout
+        )
+        state.short_lease_s = 0
+        assert pull_lease["revision_id"] == b_v3_id, pull_lease
+        assert state.pin_renewals >= 1, f"expected proactive pin lease renewal, got {state.pin_renewals}"
+        assert run([forkfsd, "fs-cat", repo_d, "/lease.txt", "--world", "lease-work"]).stdout == f_lease.read_bytes()
 
         # 7. fs-hydrate by explicit revision ID against a READ-ONLY Revision Service + --token-env
         state.read_only = True

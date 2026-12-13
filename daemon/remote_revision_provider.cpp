@@ -2,8 +2,10 @@
 #include "namespace.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <memory>
 #include <set>
 #include <thread>
@@ -45,6 +47,67 @@ ObjectId req_hex32_field(const RevJson::Object& obj, const std::string& key, con
     }
     return *h;
 }
+
+std::optional<int64_t> parse_rfc3339_utc(std::string_view s) {
+    // Expect YYYY-MM-DDTHH:MM:SS[.frac]Z
+    if (s.size() < 20 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != 't') ||
+        s[13] != ':' || s[16] != ':' || (s.back() != 'Z' && s.back() != 'z')) {
+        return std::nullopt;
+    }
+    auto parse_int = [&](size_t pos, size_t len) -> std::optional<int64_t> {
+        int64_t v = 0;
+        auto r = std::from_chars(s.data() + pos, s.data() + pos + len, v);
+        if (r.ec != std::errc{} || r.ptr != s.data() + pos + len) return std::nullopt;
+        return v;
+    };
+    auto y = parse_int(0, 4);
+    auto m = parse_int(5, 2);
+    auto d = parse_int(8, 2);
+    auto H = parse_int(11, 2);
+    auto M = parse_int(14, 2);
+    auto S = parse_int(17, 2);
+    if (!y || !m || !d || !H || !M || !S) return std::nullopt;
+    if (*m < 1 || *m > 12 || *d < 1 || *d > 31 || *H < 0 || *H > 23 || *M < 0 || *M > 59 || *S < 0 || *S > 60) {
+        return std::nullopt;
+    }
+    // Howard Hinnant days_from_civil algorithm (portable UTC epoch days).
+    int64_t yr = *y - (*m <= 2 ? 1 : 0);
+    int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+    int64_t yoe = yr - era * 400;
+    int64_t doy = (153 * (*m + (*m > 2 ? -3 : 9)) + 2) / 5 + *d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    return days * 86400 + (*H) * 3600 + (*M) * 60 + std::min<int64_t>(*S, 59);
+}
+
+std::optional<int64_t> opt_expiry_field(const RevJson::Object& obj) {
+    auto it = obj.find("expires_at");
+    if (it == obj.end() || !it->second.is_string()) return std::nullopt;
+    return parse_rfc3339_utc(it->second.as_string());
+}
+
+struct LeaseRenewTracker {
+    std::chrono::steady_clock::time_point next_renew = std::chrono::steady_clock::time_point::max();
+
+    void reset(std::optional<int64_t> expires_at_utc, int64_t fallback_lease_s = 900) {
+        auto now_steady = std::chrono::steady_clock::now();
+        int64_t remaining_s = fallback_lease_s;
+        if (expires_at_utc) {
+            int64_t now_utc = static_cast<int64_t>(std::time(nullptr));
+            remaining_s = *expires_at_utc - now_utc;
+        }
+        if (remaining_s <= 1) {
+            next_renew = now_steady;
+        } else {
+            int64_t wait_s = std::max<int64_t>(1, remaining_s / 2);
+            next_renew = now_steady + std::chrono::seconds(wait_s);
+        }
+    }
+
+    bool should_renew() const {
+        return std::chrono::steady_clock::now() >= next_renew;
+    }
+};
 
 struct RemotePinGuard {
     RemoteRevisionProvider* provider = nullptr;
@@ -409,7 +472,8 @@ std::vector<ObjectId> RemoteRevisionProvider::get_ancestry_tip_first(const Objec
 std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const ObjectId& revision_id,
                                                                       const ObjectId& inventory_root,
                                                                       uint64_t expected_object_count,
-                                                                      uint64_t expected_payload_bytes) {
+                                                                      uint64_t expected_payload_bytes,
+                                                                      const std::function<void()>& on_progress) {
     std::string rhex = rev_hex_encode(revision_id);
     std::vector<RevInventoryEntry> entries;
     entries.reserve(static_cast<size_t>(std::min<uint64_t>(expected_object_count, 65536)));
@@ -444,6 +508,7 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
         if (!visited_nodes.insert(item.hash).second) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR", "cycle in remote Merkle inventory", false);
         }
+        if (on_progress) on_progress();
 
         std::string nhex = rev_hex_encode(item.hash);
         auto resp = do_request_with_retry(
@@ -532,7 +597,8 @@ void RemoteRevisionProvider::batch_get_objects_stream(
     const std::string& scope_id,
     const std::vector<RevInventoryEntry>& entries,
     const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
-    uint64_t* cache_hits_out) {
+    uint64_t* cache_hits_out,
+    const std::function<void()>& on_progress) {
     std::vector<RevPackRecord> cached_batch;
     uint64_t cached_bytes = 0;
     auto flush_cached = [&]() {
@@ -575,6 +641,7 @@ void RemoteRevisionProvider::batch_get_objects_stream(
 
     size_t pos = 0;
     while (pos < uncached.size()) {
+        if (on_progress) on_progress();
         std::vector<ObjectId> batch_ids;
         uint64_t batch_bytes = 0;
         while (pos < uncached.size() && batch_ids.size() < kRevMaxPackRecords) {
@@ -643,8 +710,9 @@ std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
     return result;
 }
 
-std::string RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revision_ids,
-                                               const std::string& reason) {
+std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pin_with_expiry(
+    const std::vector<ObjectId>& revision_ids,
+    const std::string& reason) {
     RevJson::Array sels;
     for (const auto& rev : revision_ids) {
         RevJson::Object s;
@@ -664,16 +732,45 @@ std::string RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revi
         throw_api_error(resp, "POST pins");
     }
     RevJson j = parse_json_response(resp, "POST pins");
-    return req_str_field(j.as_object(), "pin_id", "POST pins");
+    std::string pid = req_str_field(j.as_object(), "pin_id", "POST pins");
+    return {std::move(pid), opt_expiry_field(j.as_object())};
 }
 
-void RemoteRevisionProvider::renew_pin(const std::string& pin_id) {
+std::string RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revision_ids,
+                                               const std::string& reason) {
+    return create_pin_with_expiry(revision_ids, reason).first;
+}
+
+std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const std::string& pin_id) {
     auto resp = do_request_with_retry("POST", repo_prefix() + "/pins/" + rev_url_encode(pin_id) + "/renew",
                                       {{"Content-Type", "application/json"}},
                                       str_to_bytes("{}"), true);
     if (!resp.transport_error.empty() || resp.status != 200) {
         throw_api_error(resp, "POST pins/renew");
     }
+    auto parsed = rev_parse_json_strict(bytes_to_str(resp.body));
+    if (parsed.ok && parsed.value.is_object()) {
+        return opt_expiry_field(parsed.value.as_object());
+    }
+    return std::nullopt;
+}
+
+void RemoteRevisionProvider::renew_pin(const std::string& pin_id) {
+    (void)renew_pin_with_expiry(pin_id);
+}
+
+std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const std::string& upload_id) {
+    auto resp = do_request_with_retry("POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/renew",
+                                      {{"Content-Type", "application/json"}},
+                                      str_to_bytes("{}"), true);
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "POST uploads/renew");
+    }
+    auto parsed = rev_parse_json_strict(bytes_to_str(resp.body));
+    if (parsed.ok && parsed.value.is_object()) {
+        return opt_expiry_field(parsed.value.as_object());
+    }
+    return std::nullopt;
 }
 
 void RemoteRevisionProvider::release_pin(const std::string& pin_id) {
@@ -738,6 +835,13 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             ++result.skipped_revisions;
             continue;
         }
+        LeaseRenewTracker upload_lease;
+        upload_lease.reset(opt_expiry_field(uj.as_object()));
+        auto maybe_renew_upload = [&]() {
+            if (upload_lease.should_renew()) {
+                upload_lease.reset(renew_upload_with_expiry(upload_id));
+            }
+        };
 
         // 2. Query missing objects in sorted chunks of <= 4096 IDs
         std::vector<ObjectId> all_ids;
@@ -747,6 +851,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
         std::vector<ObjectId> missing_ids;
         std::set<ObjectId> missing_seen;
         for (size_t off = 0; off < all_ids.size(); off += kRevMaxMissingQueryIds) {
+            maybe_renew_upload();
             size_t end = std::min(off + kRevMaxMissingQueryIds, all_ids.size());
             RevJson::Array arr;
             arr.reserve(end - off);
@@ -789,6 +894,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
         ObjectId pack_ctx = rev_pack_context_hash(repo_bytes_, "upload", upload_id);
         size_t pos = 0;
         while (pos < missing_ids.size()) {
+            maybe_renew_upload();
             std::vector<ObjectId> batch_ids;
             uint64_t batch_bytes = 0;
             while (pos < missing_ids.size() && batch_ids.size() < kRevMaxPackRecords) {
@@ -818,6 +924,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
         }
 
         // 4. Commit upload (triggers strict server-side closure validation + Merkle inventory generation)
+        maybe_renew_upload();
         RevJson::Object cbody;
         cbody["expected_object_count"] = std::to_string(closure.object_count);
         cbody["expected_payload_bytes"] = std::to_string(closure.payload_bytes);
@@ -836,6 +943,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             bool committed = false;
             while (std::chrono::steady_clock::now() < poll_deadline) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                maybe_renew_upload();
                 auto gresp = do_request_with_retry(
                     "GET", repo_prefix() + "/uploads/" + rev_url_encode(upload_id), {}, {}, true);
                 if (!gresp.transport_error.empty() || gresp.status != 200) {
@@ -958,17 +1066,48 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
                                         to_hydrate.begin() + static_cast<std::ptrdiff_t>(end));
 
         RemotePinGuard remote_pin;
+        LeaseRenewTracker pin_lease;
         bool use_pin_scope = false;
-        try {
-            remote_pin = RemotePinGuard(*this, create_pin(pin_slice, "hydrate"));
-            use_pin_scope = true;
-        } catch (const RevisionServiceError& e) {
-            // Read-only revision service mounts reject pin mutations (no GC runs on read_only mounts);
-            // fall back cleanly to revision-scoped batch-get.
-            if (e.code != "STORAGE_READ_ONLY") throw;
-        }
+        auto acquire_slice_pin = [&](size_t from_pos) {
+            std::vector<ObjectId> remaining(pin_slice.begin() + static_cast<std::ptrdiff_t>(from_pos),
+                                            pin_slice.end());
+            remote_pin.release();
+            use_pin_scope = false;
+            try {
+                auto [pid, exp] = create_pin_with_expiry(remaining, "hydrate");
+                remote_pin = RemotePinGuard(*this, std::move(pid));
+                pin_lease.reset(exp);
+                use_pin_scope = true;
+            } catch (const RevisionServiceError& e) {
+                // Read-only revision service mounts reject pin mutations (no GC runs on read_only mounts);
+                // fall back cleanly to revision-scoped batch-get.
+                if (e.code != "STORAGE_READ_ONLY") throw;
+            }
+        };
+        acquire_slice_pin(0);
 
-        for (const auto& rev_id : pin_slice) {
+        for (size_t slice_pos = 0; slice_pos < pin_slice.size(); ++slice_pos) {
+            const auto& rev_id = pin_slice[slice_pos];
+            auto maybe_renew_pin_for_walk = [&]() {
+                if (!use_pin_scope || !pin_lease.should_renew()) return;
+                try {
+                    pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id));
+                } catch (const RevisionServiceError& e) {
+                    if (e.code == "PIN_EXPIRED") {
+                        acquire_slice_pin(slice_pos);
+                    } else {
+                        throw;
+                    }
+                }
+            };
+            auto maybe_renew_pin_in_stream = [&]() {
+                if (!use_pin_scope || !pin_lease.should_renew()) return;
+                // Let PIN_EXPIRED propagate out of batch_get_objects_stream so the retry loop
+                // re-acquires a fresh pin and recomputes scope_id / pack_context_hash cleanly.
+                pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id));
+            };
+            maybe_renew_pin_for_walk();
+
             auto meta_opt = get_revision_meta(rev_id);
             if (!meta_opt) {
                 throw RevisionServiceError(404, "NOT_FOUND",
@@ -976,9 +1115,9 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
             }
             const auto& meta = *meta_opt;
 
-            // Walk and verify FFIN0001 Merkle inventory
+            // Walk and verify FFIN0001 Merkle inventory (renewing pin lease during large walks)
             std::vector<RevInventoryEntry> inv_entries = walk_inventory(
-                rev_id, meta.inventory_root, meta.object_count, meta.payload_bytes);
+                rev_id, meta.inventory_root, meta.object_count, meta.payload_bytes, maybe_renew_pin_for_walk);
 
             std::vector<ObjectId> all_ids;
             all_ids.reserve(inv_entries.size());
@@ -989,7 +1128,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
 
             PublishPinGuard rev_pin;
             HydrationPinGuard staging_pin(local.container());
-            for (int gc_retry = 0; gc_retry < 3; ++gc_retry) {
+            for (int gc_retry = 0; gc_retry < 4; ++gc_retry) {
                 if (!missing_ids.empty()) {
                     std::set<ObjectId> missing_set(missing_ids.begin(), missing_ids.end());
                     std::vector<RevInventoryEntry> missing_entries;
@@ -998,21 +1137,34 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
                         if (missing_set.contains(e.object_id)) missing_entries.push_back(e);
                     }
 
-                    std::string scope_kind = use_pin_scope ? "pin" : "revision";
-                    std::string scope_id = use_pin_scope ? remote_pin.pin_id : rev_hex_encode(rev_id);
-
-                    // Stream each bounded <= 16 MiB pack straight to local storage under staging_pin
-                    // so peak hydration RAM stays bounded regardless of revision size.
-                    batch_get_objects_stream(
-                        scope_kind, scope_id, missing_entries,
-                        [&](std::vector<RevPackRecord>&& pack_batch) {
-                            uint64_t batch_bytes = 0;
-                            for (const auto& rec : pack_batch) batch_bytes += rec.payload.size();
-                            local.import_objects_pinned(pack_batch, staging_pin.id());
-                            result.hydrated_objects += pack_batch.size();
-                            result.hydrated_bytes += batch_bytes;
-                        },
-                        &result.cache_hits);
+                    // Stream each bounded <= 16 MiB pack straight to local storage under staging_pin,
+                    // renewing the remote pin lease proactively and re-acquiring on 410 PIN_EXPIRED.
+                    bool pin_expired = false;
+                    try {
+                        maybe_renew_pin_for_walk();
+                        std::string scope_kind = use_pin_scope ? "pin" : "revision";
+                        std::string scope_id = use_pin_scope ? remote_pin.pin_id : rev_hex_encode(rev_id);
+                        batch_get_objects_stream(
+                            scope_kind, scope_id, missing_entries,
+                            [&](std::vector<RevPackRecord>&& pack_batch) {
+                                uint64_t batch_bytes = 0;
+                                for (const auto& rec : pack_batch) batch_bytes += rec.payload.size();
+                                local.import_objects_pinned(pack_batch, staging_pin.id());
+                                result.hydrated_objects += pack_batch.size();
+                                result.hydrated_bytes += batch_bytes;
+                            },
+                            &result.cache_hits,
+                            maybe_renew_pin_in_stream);
+                    } catch (const RevisionServiceError& e) {
+                        if (use_pin_scope && e.code == "PIN_EXPIRED" && gc_retry < 3) {
+                            acquire_slice_pin(slice_pos);
+                            missing_ids = local.filter_missing_objects(all_ids);
+                            pin_expired = true;
+                        } else {
+                            throw;
+                        }
+                    }
+                    if (pin_expired) continue;
                 }
 
                 // Atomically verify every ID in all_ids is present under Container::mutex_ and

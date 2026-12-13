@@ -80,7 +80,8 @@ public:
     std::vector<RevInventoryEntry> walk_inventory(const ObjectId& revision_id,
                                                   const ObjectId& inventory_root,
                                                   uint64_t expected_object_count,
-                                                  uint64_t expected_payload_bytes);
+                                                  uint64_t expected_payload_bytes,
+                                                  const std::function<void()>& on_progress = {});
 
     // Fetches verified objects via POST /objects:batch-get (chunked <= 1024 records, <= 16 MiB payload).
     std::vector<RevPackRecord> batch_get_objects(const std::string& scope_kind,
@@ -93,13 +94,21 @@ public:
                                   const std::string& scope_id,
                                   const std::vector<RevInventoryEntry>& entries,
                                   const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
-                                  uint64_t* cache_hits_out = nullptr);
+                                  uint64_t* cache_hits_out = nullptr,
+                                  const std::function<void()>& on_progress = {});
 
-    // Server-side pin management.
+    // Server-side lease/pin management.
     std::string create_pin(const std::vector<ObjectId>& revision_ids,
                            const std::string& reason = "hydrate");
     void renew_pin(const std::string& pin_id);
     void release_pin(const std::string& pin_id);
+
+    // Internal lease-aware renewal helpers (return optional RFC3339 UTC expiry epoch seconds).
+    std::pair<std::string, std::optional<int64_t>> create_pin_with_expiry(
+        const std::vector<ObjectId>& revision_ids,
+        const std::string& reason = "hydrate");
+    std::optional<int64_t> renew_pin_with_expiry(const std::string& pin_id);
+    std::optional<int64_t> renew_upload_with_expiry(const std::string& upload_id);
 
     // End-to-end parent-first publish (acquires local PublishPinGuard during transfer).
     PublishResult publish_revision(LocalRevisionProvider& local, const PublishOptions& opts);
