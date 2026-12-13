@@ -3,6 +3,7 @@
 #include "revision_service.h"
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,6 +18,17 @@ struct RemoteServiceConfig {
     int max_retries = 4;
     int connect_timeout_ms = 5000;
     int io_timeout_ms = 30000;
+    int64_t verify_timeout_ms = 0; // 0 = poll until terminal state (bounded by server max_upload_lifetime_seconds)
+};
+
+struct ServiceLimits {
+    size_t max_object_bytes = kRevMaxObjectBytes;
+    size_t max_pack_records = kRevMaxPackRecords;
+    size_t max_pack_payload_bytes = kRevMaxPackPayloadBytes;
+    size_t max_missing_query_ids = kRevMaxMissingQueryIds;
+    size_t max_pin_revisions = 64;
+    int64_t default_lease_seconds = 900;
+    int64_t max_upload_lifetime_seconds = 86400;
 };
 
 struct PublishOptions {
@@ -97,6 +109,9 @@ public:
                                   uint64_t* cache_hits_out = nullptr,
                                   const std::function<void()>& on_progress = {});
 
+    // Negotiates and validates protocol/codecs/limits via GET /capabilities (cached per instance).
+    ServiceLimits negotiate_capabilities();
+
     // Server-side lease/pin management.
     std::string create_pin(const std::vector<ObjectId>& revision_ids,
                            const std::string& reason = "hydrate");
@@ -137,6 +152,8 @@ private:
     RepoIdBytes repo_bytes_{};
     RevHttpClient http_;
     ReadCache cache_;
+    mutable std::mutex caps_mu_;
+    mutable std::optional<ServiceLimits> negotiated_limits_;
 };
 
 // Shared CLI and RPC command dispatcher for fs-publish, fs-pull, fs-hydrate, and fs-remote-refs.

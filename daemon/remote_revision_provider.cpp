@@ -208,6 +208,107 @@ std::string RemoteRevisionProvider::repo_prefix() const {
     return "/v1/repositories/" + cfg_.repository_id;
 }
 
+ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
+    {
+        std::lock_guard<std::mutex> lk(caps_mu_);
+        if (negotiated_limits_) return *negotiated_limits_;
+    }
+
+    auto resp = do_request_with_retry("GET", repo_prefix() + "/capabilities", {}, {}, true);
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET capabilities");
+    }
+    RevJson j = parse_json_response(resp, "GET capabilities");
+    const auto& o = j.as_object();
+
+    std::string proto = req_str_field(o, "protocol", "GET capabilities");
+    if (proto != "forkfs.revision-service/1") {
+        throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                   "unsupported revision service protocol: " + proto, false);
+    }
+    if (auto rit = o.find("repository_id"); rit != o.end()) {
+        if (!rit->second.is_string() || rit->second.as_string() != cfg_.repository_id) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "capabilities repository_id mismatch", false);
+        }
+    }
+
+    auto cit = o.find("codecs");
+    if (cit == o.end() || !cit->second.is_object()) {
+        throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET capabilities missing codecs object", false);
+    }
+    const auto& codecs = cit->second.as_object();
+    auto require_codec = [&](const std::string& group, const std::string& needed) {
+        auto git = codecs.find(group);
+        if (git == codecs.end() || !git->second.is_array()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities missing codecs." + group, false);
+        }
+        for (const auto& entry : git->second.as_array()) {
+            if (entry.is_string() && entry.as_string() == needed) return;
+        }
+        throw RevisionServiceError(502, "UNSUPPORTED_CODEC",
+                                   "revision service does not support required codec " + needed +
+                                       " in codecs." + group,
+                                   false);
+    };
+    require_codec("revisions", "FFREV001");
+    require_codec("manifests", "FFTREE01");
+    require_codec("tree_nodes", "FFTRNO01");
+    require_codec("packs", "FFPK0001");
+    require_codec("inventory", "FFIN0001");
+
+    auto lit = o.find("limits");
+    if (lit == o.end() || !lit->second.is_object()) {
+        throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET capabilities missing limits object", false);
+    }
+    const auto& lo = lit->second.as_object();
+    auto parse_pos_limit = [&](const std::string& key, size_t client_max) -> size_t {
+        uint64_t v = req_u64_str_field(lo, key, "GET capabilities limits");
+        if (v == 0) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities limit must be > 0: " + key, false);
+        }
+        return static_cast<size_t>(std::min<uint64_t>(v, client_max));
+    };
+
+    ServiceLimits limits;
+    limits.max_object_bytes = parse_pos_limit("max_object_bytes", kRevMaxObjectBytes);
+    limits.max_pack_records = parse_pos_limit("max_pack_records", kRevMaxPackRecords);
+    limits.max_pack_payload_bytes = parse_pos_limit("max_pack_payload_bytes", kRevMaxPackPayloadBytes);
+    limits.max_missing_query_ids = parse_pos_limit("max_missing_query_ids", kRevMaxMissingQueryIds);
+    limits.max_pin_revisions = parse_pos_limit("max_pin_revisions", 64);
+
+    if (auto dit = lo.find("default_lease_seconds"); dit != lo.end()) {
+        if (!dit->second.is_string()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities default_lease_seconds must be u64 string", false);
+        }
+        auto v = rev_parse_u64_string(dit->second.as_string());
+        if (!v || *v == 0) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities invalid default_lease_seconds", false);
+        }
+        limits.default_lease_seconds = static_cast<int64_t>(std::min<uint64_t>(*v, 86400));
+    }
+    if (auto mit = lo.find("max_upload_lifetime_seconds"); mit != lo.end()) {
+        if (!mit->second.is_string()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities max_upload_lifetime_seconds must be u64 string", false);
+        }
+        auto v = rev_parse_u64_string(mit->second.as_string());
+        if (!v || *v == 0) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities invalid max_upload_lifetime_seconds", false);
+        }
+        limits.max_upload_lifetime_seconds = static_cast<int64_t>(std::min<uint64_t>(*v, 7ULL * 86400ULL));
+    }
+
+    std::lock_guard<std::mutex> lk(caps_mu_);
+    negotiated_limits_ = limits;
+    return limits;
+}
+
 RevHttpResponse RemoteRevisionProvider::do_request_with_retry(
     const std::string& method,
     const std::string& path_and_query,
@@ -599,6 +700,8 @@ void RemoteRevisionProvider::batch_get_objects_stream(
     const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
     uint64_t* cache_hits_out,
     const std::function<void()>& on_progress) {
+    const ServiceLimits limits = negotiate_capabilities();
+
     std::vector<RevPackRecord> cached_batch;
     uint64_t cached_bytes = 0;
     auto flush_cached = [&]() {
@@ -615,7 +718,7 @@ void RemoteRevisionProvider::batch_get_objects_stream(
             if (cache_hits_out) ++(*cache_hits_out);
             size_t hsz = hit->size();
             if (!cached_batch.empty() &&
-                (cached_batch.size() >= kRevMaxPackRecords || cached_bytes + hsz > kRevMaxPackPayloadBytes)) {
+                (cached_batch.size() >= limits.max_pack_records || cached_bytes + hsz > limits.max_pack_payload_bytes)) {
                 flush_cached();
             }
             cached_bytes += hsz;
@@ -638,15 +741,22 @@ void RemoteRevisionProvider::batch_get_objects_stream(
                    uncached.end());
 
     ObjectId expected_ctx = rev_pack_context_hash(repo_bytes_, scope_kind, scope_id);
+    const uint64_t fallback_obj_est =
+        std::min<uint64_t>(limits.max_object_bytes, limits.max_pack_payload_bytes);
 
     size_t pos = 0;
     while (pos < uncached.size()) {
         if (on_progress) on_progress();
         std::vector<ObjectId> batch_ids;
         uint64_t batch_bytes = 0;
-        while (pos < uncached.size() && batch_ids.size() < kRevMaxPackRecords) {
-            uint64_t est = (uncached[pos].payload_len > 0) ? uncached[pos].payload_len : kRevMaxObjectBytes;
-            if (!batch_ids.empty() && batch_bytes + est > kRevMaxPackPayloadBytes) break;
+        while (pos < uncached.size() && batch_ids.size() < limits.max_pack_records) {
+            if (uncached[pos].payload_len > limits.max_object_bytes ||
+                uncached[pos].payload_len > limits.max_pack_payload_bytes) {
+                throw RevisionServiceError(413, "OBJECT_TOO_LARGE",
+                                           "remote object payload exceeds negotiated service pack limit", false);
+            }
+            uint64_t est = (uncached[pos].payload_len > 0) ? uncached[pos].payload_len : fallback_obj_est;
+            if (!batch_ids.empty() && batch_bytes + est > limits.max_pack_payload_bytes) break;
             batch_bytes += est;
             batch_ids.push_back(uncached[pos].object_id);
             ++pos;
@@ -674,7 +784,10 @@ void RemoteRevisionProvider::batch_get_objects_stream(
         if (!resp.transport_error.empty() || resp.status != 200) {
             throw_api_error(resp, "POST objects:batch-get");
         }
-        auto dec = rev_decode_and_verify_pack(resp.body, expected_ctx);
+        auto dec = rev_decode_and_verify_pack(resp.body, expected_ctx,
+                                              limits.max_object_bytes,
+                                              limits.max_pack_records,
+                                              limits.max_pack_payload_bytes);
         if (!dec.ok) {
             throw RevisionServiceError(502, "INTEGRITY_ERROR",
                                        "FFPK0001 verification failed on batch-get: " + dec.error, false);
@@ -797,6 +910,9 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
 
     ObjectId target_rev = local.resolve_revision_selector(opts.revision_selector);
 
+    // Negotiate service capabilities and limits before constructing any transfer batches (§4.1).
+    const ServiceLimits limits = negotiate_capabilities();
+
     // Hold a persistent local publish_pin across the entire upload/commit/CAS sequence so local GC
     // (online or offline) cannot reclaim the revision or any ancestor while transferring.
     PublishPinGuard local_pin(local.container(), target_rev);
@@ -836,23 +952,23 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             continue;
         }
         LeaseRenewTracker upload_lease;
-        upload_lease.reset(opt_expiry_field(uj.as_object()));
+        upload_lease.reset(opt_expiry_field(uj.as_object()), limits.default_lease_seconds);
         auto maybe_renew_upload = [&]() {
             if (upload_lease.should_renew()) {
-                upload_lease.reset(renew_upload_with_expiry(upload_id));
+                upload_lease.reset(renew_upload_with_expiry(upload_id), limits.default_lease_seconds);
             }
         };
 
-        // 2. Query missing objects in sorted chunks of <= 4096 IDs
+        // 2. Query missing objects in sorted chunks bounded by negotiated max_missing_query_ids
         std::vector<ObjectId> all_ids;
         all_ids.reserve(closure.objects.size());
         for (const auto& [oid, _] : closure.objects) all_ids.push_back(oid);
 
         std::vector<ObjectId> missing_ids;
         std::set<ObjectId> missing_seen;
-        for (size_t off = 0; off < all_ids.size(); off += kRevMaxMissingQueryIds) {
+        for (size_t off = 0; off < all_ids.size(); off += limits.max_missing_query_ids) {
             maybe_renew_upload();
-            size_t end = std::min(off + kRevMaxMissingQueryIds, all_ids.size());
+            size_t end = std::min(off + limits.max_missing_query_ids, all_ids.size());
             RevJson::Array arr;
             arr.reserve(end - off);
             for (size_t i = off; i < end; ++i) arr.emplace_back(rev_hex_encode(all_ids[i]));
@@ -890,16 +1006,20 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             }
         }
 
-        // 3. Upload missing objects in size-bounded FFPK0001 packs (<= 1024 records, <= 16 MiB payload)
+        // 3. Upload missing objects in FFPK0001 packs bounded by negotiated service limits
         ObjectId pack_ctx = rev_pack_context_hash(repo_bytes_, "upload", upload_id);
         size_t pos = 0;
         while (pos < missing_ids.size()) {
             maybe_renew_upload();
             std::vector<ObjectId> batch_ids;
             uint64_t batch_bytes = 0;
-            while (pos < missing_ids.size() && batch_ids.size() < kRevMaxPackRecords) {
+            while (pos < missing_ids.size() && batch_ids.size() < limits.max_pack_records) {
                 uint64_t sz = closure.objects.at(missing_ids[pos]);
-                if (!batch_ids.empty() && batch_bytes + sz > kRevMaxPackPayloadBytes) break;
+                if (sz > limits.max_object_bytes || sz > limits.max_pack_payload_bytes) {
+                    throw RevisionServiceError(413, "OBJECT_TOO_LARGE",
+                                               "object payload exceeds negotiated service limit", false);
+                }
+                if (!batch_ids.empty() && batch_bytes + sz > limits.max_pack_payload_bytes) break;
                 batch_bytes += sz;
                 batch_ids.push_back(missing_ids[pos]);
                 ++pos;
@@ -938,26 +1058,83 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
             throw_api_error(cresp, "POST upload:commit for " + rhex);
         }
         if (cresp.status == 202) {
-            // Poll GET /uploads/{upload_id} until async server verification finishes.
-            auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg_.io_timeout_ms);
+            // Poll GET /uploads/{upload_id} until async server verification reaches a terminal
+            // state, maintaining the upload lease independently of per-request HTTP I/O timeouts (§5.6).
+            auto parse_retry_after_ms = [](const RevHttpResponse& r) -> std::optional<int64_t> {
+                auto it = r.headers.find("retry-after");
+                if (it == r.headers.end()) return std::nullopt;
+                auto secs = rev_parse_u64_string(it->second);
+                if (!secs) return std::nullopt;
+                uint64_t clamped_secs = std::min<uint64_t>(*secs, 30ULL);
+                return static_cast<int64_t>(std::clamp<uint64_t>(clamped_secs * 1000ULL, 50ULL, 30000ULL));
+            };
+            bool renew_closed = false;
+            auto maybe_renew_during_verify = [&]() {
+                if (renew_closed || !upload_lease.should_renew()) return;
+                try {
+                    upload_lease.reset(renew_upload_with_expiry(upload_id), limits.default_lease_seconds);
+                } catch (const RevisionServiceError& e) {
+                    // Verification may have reached a terminal state between polls; suppress
+                    // further renews and let GET /uploads/{upload_id} observe the terminal state.
+                    if (e.code == "UPLOAD_CLOSED") {
+                        renew_closed = true;
+                        return;
+                    }
+                    throw;
+                }
+            };
+
+            constexpr int64_t kMaxVerifyTimeoutMs = 7LL * 86400LL * 1000LL;
+            int64_t budget_ms = (cfg_.verify_timeout_ms > 0)
+                                    ? std::min<int64_t>(cfg_.verify_timeout_ms, kMaxVerifyTimeoutMs)
+                                    : (limits.max_upload_lifetime_seconds * 1000LL);
+            auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+            int64_t backoff_ms = 100;
+            int64_t wait_ms = parse_retry_after_ms(cresp).value_or(backoff_ms);
             bool committed = false;
-            while (std::chrono::steady_clock::now() < poll_deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                maybe_renew_upload();
+            for (;;) {
+                maybe_renew_during_verify();
+                auto now = std::chrono::steady_clock::now();
+                auto wake_at = std::min(poll_deadline, now + std::chrono::milliseconds(wait_ms));
+                if (!renew_closed && upload_lease.next_renew > now && upload_lease.next_renew < wake_at) {
+                    wake_at = upload_lease.next_renew;
+                }
+                if (wake_at > now) {
+                    std::this_thread::sleep_for(wake_at - now);
+                }
+
                 auto gresp = do_request_with_retry(
                     "GET", repo_prefix() + "/uploads/" + rev_url_encode(upload_id), {}, {}, true);
                 if (!gresp.transport_error.empty() || gresp.status != 200) {
                     throw_api_error(gresp, "GET upload status " + upload_id);
                 }
                 RevJson gj = parse_json_response(gresp, "GET upload status");
-                std::string st = req_str_field(gj.as_object(), "state", "GET upload status");
+                const auto& go = gj.as_object();
+                std::string st = req_str_field(go, "state", "GET upload status");
                 if (st == "committed") {
                     committed = true;
                     break;
                 }
                 if (st == "failed" || st == "cancelled" || st == "expired") {
-                    throw RevisionServiceError(422, "UPLOAD_" + st,
-                                               "upload verification ended in state: " + st, false);
+                    std::string detail = "upload verification ended in state: " + st;
+                    if (auto eit = go.find("error"); eit != go.end() && eit->second.is_object()) {
+                        const auto& eo = eit->second.as_object();
+                        if (auto mit = eo.find("message"); mit != eo.end() && mit->second.is_string()) {
+                            detail += " (" + mit->second.as_string() + ")";
+                        }
+                    }
+                    throw RevisionServiceError(422, "UPLOAD_" + st, detail, false);
+                }
+                if (st != "verifying" && st != "open") {
+                    throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                               "unexpected upload state during verification: " + st, false);
+                }
+                if (std::chrono::steady_clock::now() >= poll_deadline) break;
+                if (auto ra = parse_retry_after_ms(gresp)) {
+                    wait_ms = *ra;
+                } else {
+                    backoff_ms = std::min<int64_t>(backoff_ms * 2, 2000);
+                    wait_ms = backoff_ms;
                 }
             }
             if (!committed) {
@@ -1003,6 +1180,9 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     if (opts.local_revision_name.empty()) {
         throw std::runtime_error("pull requires non-empty local_revision_name");
     }
+
+    // Negotiate service capabilities and limits before acquiring pins or fetching batches (§4.1).
+    const ServiceLimits limits = negotiate_capabilities();
 
     // 1. Resolve target revision_id
     ObjectId target_rev{};
@@ -1056,12 +1236,12 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     result.revision_id = target_rev;
     result.local_revision = opts.local_revision_name;
 
-    // 3. Hydrate in parent-first batches (acquiring remote read pins up to 64 revisions per pin).
+    // 3. Hydrate in parent-first batches (acquiring remote read pins up to negotiated max_pin_revisions).
     // Atomically import + re-check closure presence + acquire local publish_pin under Container::mutex_
     // so concurrent online GC can never sweep objects mid-pull.
     size_t idx = 0;
     while (idx < to_hydrate.size()) {
-        size_t end = std::min(idx + 64, to_hydrate.size());
+        size_t end = std::min(idx + limits.max_pin_revisions, to_hydrate.size());
         std::vector<ObjectId> pin_slice(to_hydrate.begin() + static_cast<std::ptrdiff_t>(idx),
                                         to_hydrate.begin() + static_cast<std::ptrdiff_t>(end));
 
@@ -1076,7 +1256,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
             try {
                 auto [pid, exp] = create_pin_with_expiry(remaining, "hydrate");
                 remote_pin = RemotePinGuard(*this, std::move(pid));
-                pin_lease.reset(exp);
+                pin_lease.reset(exp, limits.default_lease_seconds);
                 use_pin_scope = true;
             } catch (const RevisionServiceError& e) {
                 // Read-only revision service mounts reject pin mutations (no GC runs on read_only mounts);
@@ -1091,7 +1271,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
             auto maybe_renew_pin_for_walk = [&]() {
                 if (!use_pin_scope || !pin_lease.should_renew()) return;
                 try {
-                    pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id));
+                    pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id), limits.default_lease_seconds);
                 } catch (const RevisionServiceError& e) {
                     if (e.code == "PIN_EXPIRED") {
                         acquire_slice_pin(slice_pos);
@@ -1104,7 +1284,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
                 if (!use_pin_scope || !pin_lease.should_renew()) return;
                 // Let PIN_EXPIRED propagate out of batch_get_objects_stream so the retry loop
                 // re-acquires a fresh pin and recomputes scope_id / pack_context_hash cleanly.
-                pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id));
+                pin_lease.reset(renew_pin_with_expiry(remote_pin.pin_id), limits.default_lease_seconds);
             };
             maybe_renew_pin_for_walk();
 

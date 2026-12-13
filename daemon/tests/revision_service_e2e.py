@@ -178,6 +178,17 @@ class MockRevisionServiceState:
         self.fail_next_commit_422 = False
         self.short_lease_s = 0
         self.inject_pin_expired_once = False
+        self.async_commit_polls = 0
+        self.max_object_bytes = 262144
+        self.max_pack_records = 1024
+        self.max_pack_payload_bytes = 16 * 1024 * 1024
+        self.max_missing_query_ids = 4096
+        self.max_pin_revisions = 64
+        self.capabilities_calls = 0
+        self.missing_calls = 0
+        self.upload_pack_calls = 0
+        self.batch_get_calls = 0
+        self.async_status_polls = 0
         self.upload_renewals = 0
         self.pin_renewals = 0
         self.pins_created = 0
@@ -264,6 +275,78 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
             if st.inject_503_once:
                 st.inject_503_once = False
                 self._send_error_json(503, "TRANSIENT_OVERLOAD", "try again", retryable=True)
+                return
+
+            if rest == "capabilities":
+                st.capabilities_calls += 1
+                self._send_json(
+                    200,
+                    {
+                        "protocol": "forkfs.revision-service/1",
+                        "repository_id": repo,
+                        "profiles": ["revision-closure/1"],
+                        "codecs": {
+                            "revisions": ["FFREV001"],
+                            "manifests": ["FFTREE01"],
+                            "tree_nodes": ["FFTRNO01"],
+                            "inodes": ["FFINOD01", "FFINOD02", "FFINOD03", "FFINOD04", "FFINOD05"],
+                            "packs": ["FFPK0001"],
+                            "inventory": ["FFIN0001"],
+                        },
+                        "limits": {
+                            "max_object_bytes": str(st.max_object_bytes),
+                            "max_pack_records": str(st.max_pack_records),
+                            "max_pack_payload_bytes": str(st.max_pack_payload_bytes),
+                            "max_missing_query_ids": str(st.max_missing_query_ids),
+                            "max_pin_revisions": str(st.max_pin_revisions),
+                            "default_lease_seconds": str(st.short_lease_s if st.short_lease_s > 0 else 900),
+                            "max_lease_seconds": "3600",
+                            "max_upload_lifetime_seconds": "86400",
+                            "idempotency_ttl_seconds": "2592000",
+                        },
+                        "durability_class": "service-committed",
+                        "gc_mode": "dry-run-only",
+                        "storage": {
+                            "state": "ready",
+                            "mode": "read_only" if st.read_only else "read_write",
+                            "mount_generation": "1",
+                            "server_incarnation": "1",
+                        },
+                    },
+                )
+                return
+
+            if rest.startswith("uploads/") and "/" not in rest[len("uploads/") :]:
+                uid = urllib.parse.unquote(rest[len("uploads/") :])
+                upl = st.uploads.get((repo, uid))
+                if not upl:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                st.async_status_polls += 1
+                rem = upl.get("verifying_polls_left", 0)
+                if rem > 0:
+                    upl["verifying_polls_left"] = rem - 1
+                    self._send_json(
+                        200,
+                        {
+                            "upload_id": uid,
+                            "revision_id": upl["revision_id"],
+                            "state": "verifying",
+                            "expires_at": st.lease_expiry_iso(),
+                        },
+                    )
+                    return
+                upl["state"] = "committed"
+                meta = st.revisions[(repo, upl["revision_id"])]
+                self._send_json(
+                    200,
+                    {
+                        "upload_id": uid,
+                        "revision_id": upl["revision_id"],
+                        "state": "committed",
+                        "revision": meta,
+                    },
+                )
                 return
 
             if rest == "refs":
@@ -387,6 +470,10 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_error_json(404, "NOT_FOUND", "upload not found")
                     return
                 req = json.loads(body)
+                if len(req["object_ids"]) > st.max_missing_query_ids:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "too many object_ids for objects:missing")
+                    return
+                st.missing_calls += 1
                 repo_objs = st.objects.setdefault(repo, {})
                 staged = st.uploads[(repo, uid)]["staged"]
                 missing = [
@@ -412,6 +499,11 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     st.pack_idempotency[(repo, uid, ikey)] = body_hash
                 ctx = pack_context_hash(repo, "upload", uid)
                 recs = decode_and_verify_pack(body, ctx)
+                total_payload = sum(len(p) for _, p in recs)
+                if len(recs) > st.max_pack_records or total_payload > st.max_pack_payload_bytes:
+                    self._send_error_json(413, "LIMIT_EXCEEDED", "upload pack exceeds negotiated limits")
+                    return
+                st.upload_pack_calls += 1
                 for oid, payload in recs:
                     upl["staged"][oid.hex()] = payload
                 self._send_json(200, {"accepted": len(recs)})
@@ -486,6 +578,20 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     "verified_at": "2026-12-13T00:00:00Z",
                 }
                 st.revisions[(repo, rev_hex)] = meta
+                if st.async_commit_polls > 0:
+                    upl["state"] = "verifying"
+                    upl["verifying_polls_left"] = st.async_commit_polls
+                    self._send_json(
+                        202,
+                        {
+                            "upload_id": uid,
+                            "revision_id": rev_hex,
+                            "state": "verifying",
+                            "expires_at": st.lease_expiry_iso(),
+                        },
+                    )
+                    return
+                upl["state"] = "committed"
                 self._send_json(200, meta)
                 return
 
@@ -561,6 +667,9 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     return
                 pid = st.next_id("pin")
                 revs = [s["revision_id"] for s in req["selectors"]]
+                if len(revs) > st.max_pin_revisions:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "pin selector count exceeds negotiated limit")
+                    return
                 st.pins[(repo, pid)] = revs
                 st.pins_created += 1
                 self._send_json(201, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})
@@ -596,13 +705,22 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                         return
 
                 repo_objs = st.objects.get(repo, {})
+                if len(req["object_ids"]) > st.max_pack_records:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "batch-get record count exceeds negotiated limit")
+                    return
                 recs = []
+                total_payload = 0
                 for oid_hex in req["object_ids"]:
                     payload = repo_objs.get(oid_hex)
                     if payload is None:
                         self._send_error_json(404, "NOT_FOUND", f"object missing: {oid_hex}")
                         return
+                    total_payload += len(payload)
                     recs.append((bytes.fromhex(oid_hex), payload))
+                if total_payload > st.max_pack_payload_bytes:
+                    self._send_error_json(413, "LIMIT_EXCEEDED", "batch-get payload exceeds negotiated limit")
+                    return
+                st.batch_get_calls += 1
                 ctx = pack_context_hash(repo, scope_kind, scope_id)
                 self._send_binary(200, "application/vnd.forkfs.pack.v1", encode_pack(ctx, recs))
                 return
@@ -986,6 +1104,86 @@ def main():
         assert pull_lease["revision_id"] == b_v3_id, pull_lease
         assert state.pin_renewals >= 1, f"expected proactive pin lease renewal, got {state.pin_renewals}"
         assert run([forkfsd, "fs-cat", repo_d, "/lease.txt", "--world", "lease-work"]).stdout == f_lease.read_bytes()
+
+        # Verify capability negotiation with tight server limits (small packs, missing queries, and 1 rev/pin)
+        # AND async 202 Accepted commit verification with lease renewal!
+        f_tight1 = tmp / "tight1.bin"
+        f_tight2 = tmp / "tight2.bin"
+        f_tight1.write_bytes(bytes((i * 17) & 0xFF for i in range(180 * 1024)))
+        f_tight2.write_bytes(bytes((i * 29) & 0xFF for i in range(180 * 1024)))
+        run([forkfsd, "fs-write", repo_b, "/tight1.bin", str(f_tight1), "--world", "work"])
+        run([forkfsd, "fs-write", repo_b, "/tight2.bin", str(f_tight2), "--world", "work"])
+        b_v4_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v4", "--world", "work"]).stdout)["revision_id"]
+
+        state.max_pack_records = 2
+        state.max_pack_payload_bytes = 262144  # 256 KiB (< 360 KiB total data, forces payload-size split too)
+        state.max_missing_query_ids = 3
+        state.max_pin_revisions = 1
+        state.async_commit_polls = 3
+        state.short_lease_s = 1
+        prev_missing = state.missing_calls
+        prev_packs = state.upload_pack_calls
+        prev_polls = state.async_status_polls
+        prev_up_renew = state.upload_renewals
+        pub_tight = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v4",
+                    "tight-ref",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert pub_tight["ref"]["revision_id"] == b_v4_id, pub_tight
+        assert state.missing_calls - prev_missing >= 2, "expected chunked objects:missing under small limit"
+        assert state.upload_pack_calls - prev_packs >= 2, "expected multi-pack upload under small limits"
+        assert state.async_status_polls - prev_polls >= 3, "expected async 202 verification polling"
+        assert state.upload_renewals - prev_up_renew >= 1, "expected upload lease renewal during async verify"
+
+        repo_e = str(tmp / "machine_e")
+        run([forkfsd, "init", repo_e])
+        prev_pins = state.pins_created
+        prev_bg = state.batch_get_calls
+        pull_tight = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_e,
+                    "tight-ref",
+                    "pulled-tight",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--fork",
+                    "tight-work",
+                ]
+            ).stdout
+        )
+        assert pull_tight["revision_id"] == b_v4_id, pull_tight
+        assert state.pins_created - prev_pins >= 2, "expected pin slicing under max_pin_revisions=1"
+        assert state.batch_get_calls - prev_bg >= 4, "expected chunked batch-get under small limits"
+        assert run([forkfsd, "fs-cat", repo_e, "/tight1.bin", "--world", "tight-work"]).stdout == f_tight1.read_bytes()
+        assert run([forkfsd, "fs-cat", repo_e, "/tight2.bin", "--world", "tight-work"]).stdout == f_tight2.read_bytes()
+
+        # Restore default limits for subsequent tests
+        state.max_pack_records = 1024
+        state.max_pack_payload_bytes = 16 * 1024 * 1024
+        state.max_missing_query_ids = 4096
+        state.max_pin_revisions = 64
+        state.async_commit_polls = 0
+        state.short_lease_s = 0
 
         # 7. fs-hydrate by explicit revision ID against a READ-ONLY Revision Service + --token-env
         state.read_only = True

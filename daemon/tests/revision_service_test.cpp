@@ -459,6 +459,223 @@ void test_http_client_loopback() {
     check(bad_url_threw, "query string in endpoint URL rejected");
 }
 
+void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tmp) {
+    // Prepare a tiny valid local container + revision to publish.
+    auto cpath = tmp / "async_verify_container";
+    Container::create(cpath.string());
+    Container c(cpath.string());
+    Namespace ns(c);
+    ns.initialize();
+    ns.write("/a.txt", to_bytes("async-verify-test"));
+    std::string rev_hex = ns.snapshot("s1");
+    auto rev_id_opt = rev_hex_decode_32(rev_hex);
+    check(rev_id_opt.has_value(), "decode snapshot revision_id");
+    LocalRevisionProvider local(c);
+    ClosureSummary closure = local.collect_closure(*rev_id_opt);
+    RevDescriptor desc = *rev_decode_descriptor(local.get_object(*rev_id_opt));
+    std::string man_hex = rev_hex_encode(desc.manifest_id);
+    std::string repo_id = c.repository_id();
+
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(srv >= 0, "create caps/async test socket");
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    check(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind caps/async test");
+    socklen_t alen = sizeof(addr);
+    check(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0, "getsockname caps/async");
+    uint16_t port = ntohs(addr.sin_port);
+    check(::listen(srv, 16) == 0, "listen caps/async");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> drop_codec{false};
+    std::atomic<int> status_polls{0};
+    std::atomic<int> renew_calls{0};
+    auto verify_ready_at = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    std::mutex ready_mu;
+
+    std::thread server([&]() {
+        auto send_http = [](int cli, int status, const std::string& body) {
+            std::string status_text = (status == 200) ? "OK" : (status == 201 ? "Created" : (status == 202 ? "Accepted" : "Error"));
+            std::string reply = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+                                "\r\nContent-Type: application/json\r\nContent-Length: " +
+                                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            size_t off = 0;
+            while (off < reply.size()) {
+                ssize_t n = ::send(cli, reply.data() + off, reply.size() - off, 0);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+        };
+        while (!stop.load()) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli < 0) break;
+            if (stop.load()) {
+                ::close(cli);
+                break;
+            }
+            char buf[4096];
+            std::string req;
+            size_t hdr_end = std::string::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            if (hdr_end == std::string::npos) {
+                ::close(cli);
+                continue;
+            }
+            // Drain Content-Length body if present
+            size_t cl = 0;
+            std::string hdrs = req.substr(0, hdr_end);
+            for (size_t p = 0; p < hdrs.size(); ) {
+                size_t nl = hdrs.find("\r\n", p);
+                std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
+                    cl = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
+                }
+                if (nl == std::string::npos) break;
+                p = nl + 2;
+            }
+            size_t body_have = req.size() - (hdr_end + 4);
+            while (body_have < cl) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                body_have += static_cast<size_t>(n);
+            }
+
+            std::string first_line = hdrs.substr(0, hdrs.find("\r\n"));
+            if (first_line.find("GET /v1/repositories/" + repo_id + "/capabilities ") == 0) {
+                std::string packs_arr = drop_codec.load() ? "[]" : "[\"FFPK0001\"]";
+                send_http(cli, 200,
+                          "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
+                              "\",\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
+                              "\"tree_nodes\":[\"FFTRNO01\"],\"packs\":" + packs_arr +
+                              ",\"inventory\":[\"FFIN0001\"]},"
+                              "\"limits\":{\"max_object_bytes\":\"131072\",\"max_pack_records\":\"3\","
+                              "\"max_pack_payload_bytes\":\"999999999\",\"max_missing_query_ids\":\"5\","
+                              "\"max_pin_revisions\":\"2\",\"default_lease_seconds\":\"1\","
+                              "\"max_upload_lifetime_seconds\":\"3600\"}}");
+            } else if (first_line.find("GET /v1/repositories/" + repo_id + "/revisions/") == 0) {
+                send_http(cli, 404, "{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"missing\",\"retryable\":false}}");
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads ") == 0) {
+                send_http(cli, 201, "{\"upload_id\":\"upl_async\",\"state\":\"open\",\"expires_at\":\"2020-01-01T00:00:00Z\"}");
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads/upl_async/objects:missing ") == 0) {
+                send_http(cli, 200, "{\"missing_object_ids\":[]}");
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads/upl_async:commit ") == 0) {
+                {
+                    std::lock_guard<std::mutex> lk(ready_mu);
+                    // Stay verifying for 600ms (> 2x io_timeout_ms of 250ms).
+                    verify_ready_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+                }
+                send_http(cli, 202, "{\"upload_id\":\"upl_async\",\"state\":\"verifying\"}");
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads/upl_async/renew ") == 0) {
+                ++renew_calls;
+                if (status_polls.load() >= 2) {
+                    // Simulate race where upload commits just before renew arrives during verification!
+                    send_http(cli, 409, "{\"error\":{\"code\":\"UPLOAD_CLOSED\",\"message\":\"already closed\",\"retryable\":false}}");
+                } else {
+                    send_http(cli, 200, "{\"upload_id\":\"upl_async\",\"expires_at\":\"2020-01-01T00:00:00Z\"}");
+                }
+            } else if (first_line.find("GET /v1/repositories/" + repo_id + "/uploads/upl_async ") == 0) {
+                ++status_polls;
+                std::chrono::steady_clock::time_point ready;
+                {
+                    std::lock_guard<std::mutex> lk(ready_mu);
+                    ready = verify_ready_at;
+                }
+                if (std::chrono::steady_clock::now() < ready) {
+                    send_http(cli, 200, "{\"upload_id\":\"upl_async\",\"state\":\"verifying\"}");
+                } else {
+                    send_http(cli, 200, "{\"upload_id\":\"upl_async\",\"state\":\"committed\"}");
+                }
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/refs/async-ref:cas ") == 0) {
+                std::string zero64(64, '0');
+                send_http(cli, 200,
+                          "{\"ref\":{\"name\":\"async-ref\",\"revision_id\":\"" + rev_hex +
+                              "\",\"manifest_id\":\"" + man_hex + "\",\"generation\":\"1\"},"
+                              "\"receipt\":{\"receipt_id\":\"rc1\",\"request_id\":\"rq1\",\"repository_id\":\"" +
+                              repo_id + "\",\"ref\":\"async-ref\",\"revision_id\":\"" + rev_hex +
+                              "\",\"manifest_id\":\"" + man_hex + "\",\"inventory_root\":\"" + zero64 +
+                              "\",\"generation\":\"1\",\"durability\":\"service-committed\",\"committed_at\":\"2026-12-13T00:00:00Z\"}}");
+            } else {
+                send_http(cli, 404, "{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"unexpected\",\"retryable\":false}}");
+            }
+            ::close(cli);
+        }
+    });
+
+    // 1. Verify unsupported codec is rejected during capability negotiation
+    drop_codec.store(true);
+    {
+        RemoteServiceConfig bad_cfg;
+        bad_cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+        bad_cfg.repository_id = repo_id;
+        RemoteRevisionProvider bad_remote(bad_cfg);
+        bool codec_rejected = false;
+        try {
+            (void)bad_remote.negotiate_capabilities();
+        } catch (const RevisionServiceError& e) {
+            codec_rejected = (e.code == "UNSUPPORTED_CODEC");
+        }
+        check(codec_rejected, "missing required codec rejected with UNSUPPORTED_CODEC");
+    }
+
+    // 2. Verify negotiated limits clamp oversize values & preserve smaller server limits
+    drop_codec.store(false);
+    RemoteServiceConfig cfg;
+    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.repository_id = repo_id;
+    cfg.io_timeout_ms = 250;     // intentionally shorter than the 600ms async verification!
+    cfg.verify_timeout_ms = 0;   // default: poll until terminal state up to server upload lifetime
+    RemoteRevisionProvider remote(cfg);
+
+    ServiceLimits lim = remote.negotiate_capabilities();
+    check(lim.max_object_bytes == 131072, "negotiated max_object_bytes honored");
+    check(lim.max_pack_records == 3, "negotiated max_pack_records honored");
+    check(lim.max_pack_payload_bytes == kRevMaxPackPayloadBytes, "oversize max_pack_payload_bytes clamped to client cap");
+    check(lim.max_missing_query_ids == 5, "negotiated max_missing_query_ids honored");
+    check(lim.max_pin_revisions == 2, "negotiated max_pin_revisions honored");
+
+    // 3. Verify async 202 commit outlasting io_timeout_ms (600ms > 250ms) succeeds!
+    PublishOptions popts;
+    popts.revision_selector = "s1";
+    popts.ref_name = "async-ref";
+    PublishResult pres = remote.publish_revision(local, popts);
+    check(pres.ref.revision_id == *rev_id_opt, "async 202 commit outlasting io_timeout_ms succeeded");
+    check(status_polls.load() >= 2, "polled GET /uploads/{id} multiple times");
+    check(renew_calls.load() >= 1, "renewed upload lease during async verification");
+
+    // 4. Verify explicit short verify_timeout_ms triggers UPLOAD_VERIFY_TIMEOUT
+    {
+        status_polls.store(0);
+        RemoteServiceConfig short_cfg = cfg;
+        short_cfg.verify_timeout_ms = 120; // shorter than 600ms mock verification delay
+        RemoteRevisionProvider short_remote(short_cfg);
+        bool timed_out = false;
+        try {
+            (void)short_remote.publish_revision(local, popts);
+        } catch (const RevisionServiceError& e) {
+            timed_out = (e.code == "UPLOAD_VERIFY_TIMEOUT");
+        }
+        check(timed_out, "explicit verify_timeout_ms fires UPLOAD_VERIFY_TIMEOUT when exceeded");
+    }
+
+    // Wake accept() cleanly while srv is still open, then join before closing srv.
+    stop.store(true);
+    int wake = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (wake >= 0) {
+        (void)::connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(wake);
+    }
+    server.join();
+    ::close(srv);
+}
+
 } // namespace
 
 int main() {
@@ -473,6 +690,7 @@ int main() {
         test_publish_pin_gc_protection_and_local_provider(tmp);
         test_read_cache_singleflight_and_lru();
         test_http_client_loopback();
+        test_capabilities_and_async_verify_deadline(tmp);
     } catch (const std::exception& e) {
         std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
         std::filesystem::remove_all(tmp);
