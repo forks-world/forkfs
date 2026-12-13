@@ -29,28 +29,34 @@ secrets, or expanding the feature. Stop and ask before any such action.
 
 If the user only asks for PR status or analysis, remain read-only.
 
-## Model routing (Gemini & Antigravity subagents)
+## Model routing (Gemini Neon & Hydrogen in Antigravity / agy)
 
-Route work across Gemini model families through Antigravity (`agy`) subagent
-tiers (`invoke_subagent` `Model` parameter):
+Route work across the **Neon** and **Hydrogen** Gemini model families in
+Antigravity (`agy`), matching each phase to the right capability tier:
 
 - **Architectural decisions, complex rebase/conflict analysis, and root-cause
-  diagnosis**: **Gemini Pro** (`Model: "pro"`).
-- **Scoped implementation of fixes and regression tests**: **Gemini Pro**
-  (`Model: "pro"`, or `Model: "inherit"` when the active session is already
-  running Gemini Pro). Use **Gemini Flash** (`Model: "flash"`) only for tightly
-  bounded mechanical checks or lightweight read-only triage/log extraction, and
-  **Gemini Flash-Lite** (`Model: "flash_lite"`) only for trivial high-volume
-  parsing.
-- **Independent review of fixes**: a **separate Gemini Pro subagent**
-  (`invoke_subagent` with `Model: "pro"`, using `TypeName: "research"` for
-  read-only inspection or a fresh `self` subagent — never the implementing
-  worker). Provide the reviewer the actual diff and validation evidence.
+  diagnosis**: **Gemini Neon** (prefer the newest high-reasoning Neon model
+  from `agy models`, e.g., `gemini-4-neon-high` or `gemini-4-neon-xhigh` when
+  selecting explicit models via `agy --model` or a user-requested `/swarm`;
+  map to `Model: "pro"` — or `Model: "inherit"` when the active session is
+  already running Neon — when delegating via `invoke_subagent`).
+- **Scoped implementation of fixes and regression tests**: **Gemini Hydrogen**
+  (prefer the newest Hydrogen model from `agy models`, e.g.,
+  `gemini-4-hydrogen-high` or `gemini-4-hydrogen-medium` via `agy --model` or
+  a user-requested `/swarm`; map to `Model: "flash"` when delegating via
+  `invoke_subagent`). Use low-effort Hydrogen (`gemini-4-hydrogen-low` /
+  `Model: "flash_lite"`) only for trivial high-volume log or status parsing.
+- **Independent review of fixes**: a **separate Gemini Hydrogen subagent**
+  (never the implementing worker: `invoke_subagent` with `Model: "flash"`,
+  using `TypeName: "research"` for read-only inspection or a fresh `self`
+  subagent; or a separate `agy -p --model gemini-4-hydrogen-high` run when
+  invoking `agy` CLI explicitly). Provide the reviewer the actual diff and
+  validation evidence.
 
-Select from the Gemini model identifiers and `agy` model tiers (`pro`, `flash`,
-`flash_lite`, `inherit`) actually available in the current session, preferring
-the newest available Gemini version in each family; do not pin a hardcoded
-version number or assume an unlisted identifier exists.
+Discover available Neon and Hydrogen model identifiers in the current session
+(for example via `agy models`) and map `invoke_subagent` tiers (`pro`, `flash`,
+`flash_lite`, `inherit`) accordingly. Prefer the newest available version in
+each family; do not assume an unlisted identifier exists.
 
 Keep worker and reviewer strictly independent. Delegate bounded tasks with
 `invoke_subagent` (`TypeName: "self"` with `Workspace: "branch"` or `"share"`
@@ -60,11 +66,10 @@ duplicates. Never run concurrent subagent edits on the same files. Rely on
 Antigravity's reactive completion notifications instead of polling loops, and
 do not start a `/swarm` unprompted.
 
-A newer explicit user routing preference takes priority. If a requested Gemini
-model family/tier or subagent delegation is unavailable, report the limitation
-and continue with the active Gemini model without claiming an independent
-review occurred. Rebuild the PR snapshot after any remote update, commit, or
-push.
+A newer explicit user routing preference takes priority. If a requested Neon
+or Hydrogen model or subagent delegation is unavailable, report the limitation
+and continue with the active model without claiming an independent review
+occurred. Rebuild the PR snapshot after any remote update, commit, or push.
 
 ## Establish the watch
 
