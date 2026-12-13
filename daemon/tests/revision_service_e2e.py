@@ -543,10 +543,12 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 closure[man_id] = len(man_raw)
                 root_node = man_raw[8:40]
                 stack = [root_node] if root_node != ZERO32 else []
+                expanded_nodes = set()
                 while stack:
                     nid = stack.pop()
-                    if nid in closure:
+                    if nid in expanded_nodes:
                         continue
+                    expanded_nodes.add(nid)
                     nb = repo_objs[nid.hex()]
                     assert nb[:8] == b"FFTRNO01"
                     closure[nid] = len(nb)

@@ -248,6 +248,9 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
     std::memcpy(root_node.data(), man_bytes.data() + 8, 32);
     if (!is_zero_id(root_node)) {
         // Iterative DFS to avoid deep stack frames and retain zero object payloads across traversal.
+        // Track expanded FFTRNO01 nodes separately from out.objects so a file chunk whose arbitrary
+        // bytes happen to match a later metadata node cannot suppress expanding that node.
+        std::set<ObjectId> expanded_nodes;
         std::vector<std::pair<ObjectId, size_t>> stack;
         stack.emplace_back(root_node, 1);
         while (!stack.empty()) {
@@ -256,7 +259,7 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
             if (depth > kRevMaxTreeDepth) {
                 throw std::runtime_error("metadata tree depth exceeds 256");
             }
-            if (out.objects.contains(nid)) continue;
+            if (!expanded_nodes.insert(nid).second) continue;
 
             Bytes node_bytes = j.get_object(nid);
             if (node_bytes.size() < 108 || std::memcmp(node_bytes.data(), "FFTRNO01", 8) != 0) {
@@ -265,6 +268,9 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
             uint32_t klen = load_le32(node_bytes.data() + 8);
             if (node_bytes.size() != 108ULL + klen) {
                 throw std::runtime_error("invalid FFTRNO01 node length: " + rev_hex_encode(nid));
+            }
+            if (node_bytes.size() > kRevMaxObjectBytes) {
+                throw std::runtime_error("metadata node exceeds 256 KiB: " + rev_hex_encode(nid));
             }
             out.objects[nid] = static_cast<uint32_t>(node_bytes.size());
 

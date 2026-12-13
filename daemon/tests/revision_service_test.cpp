@@ -262,6 +262,48 @@ void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::pa
         check(fs_b_rev.get_xattr("/beta.txt", "user.tag") == to_bytes("v2tag"), "imported xattr matches");
         check(fs_b_rev.read("/big.bin") == big, "imported chunked file matches");
 
+        // Regression test: if a file's contents equal the serialized bytes of an untouched FFTRNO01
+        // metadata node visited later in DFS, collect_closure() must still expand that tree node
+        // and include all of its descendants.
+        fs.mkdir("/z_subtree");
+        fs.write("/z_subtree/deep1.txt", to_bytes("deep-payload-one"));
+        fs.write("/z_subtree/deep2.txt", to_bytes("deep-payload-two"));
+        std::string r_base_hex = fs.snapshot("overlap-base");
+        ObjectId r_base_id = *rev_hex_decode_32(r_base_hex);
+        auto base_closure = local.collect_closure(r_base_id);
+
+        // Mirror every FFTRNO01 node from overlap-base into regular file payloads ("content/..."
+        // sorts before "entry/..." and "inode/...", so left-first DFS visits these val_ids first).
+        fs.mkdir("/0_mirror");
+        int mirror_idx = 0;
+        for (const auto& [oid, _] : base_closure.objects) {
+            Bytes raw = local.get_object(oid);
+            if (raw.size() >= 108 && std::memcmp(raw.data(), "FFTRNO01", 8) == 0) {
+                fs.write("/0_mirror/node_" + std::to_string(mirror_idx++), raw);
+            }
+        }
+        check(mirror_idx > 0, "found FFTRNO01 metadata nodes to mirror into file payloads");
+        std::string r_ov_hex = fs.snapshot("overlap-tip");
+        ObjectId r_ov_id = *rev_hex_decode_32(r_ov_hex);
+        auto ov_closure = local.collect_closure(r_ov_id);
+
+        // Import ONLY ov_closure's objects into a brand-new empty container and verify full fidelity.
+        auto dir_ov = tmp / "container_overlap";
+        Container::create(dir_ov.string());
+        Container cov(dir_ov.string());
+        LocalRevisionProvider local_ov(cov);
+        std::vector<ObjectId> ov_ids;
+        ov_ids.reserve(ov_closure.objects.size());
+        for (const auto& [oid, _] : ov_closure.objects) ov_ids.push_back(oid);
+        local_ov.import_objects(local.read_objects_batch(ov_ids));
+        local_ov.bind_local_revision("ov", r_ov_id);
+        Namespace fs_ov(cov, "ov", true);
+        fs_ov.verify();
+        check(fs_ov.read("/z_subtree/deep1.txt") == to_bytes("deep-payload-one"),
+              "overlap closure preserved /z_subtree/deep1.txt");
+        check(fs_ov.read("/z_subtree/deep2.txt") == to_bytes("deep-payload-two"),
+              "overlap closure preserved /z_subtree/deep2.txt");
+
         // Now test publish_pin GC protection on a detached branch whose world and revision
         // labels are ALL dropped/forgotten so ONLY publish_pin keeps its 2-generation chain alive!
         fs.fork("v1", "ephemeral");
