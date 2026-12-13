@@ -584,9 +584,11 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                 p = nl + 2;
             }
             size_t body_have = req.size() - (hdr_end + 4);
+            std::string req_body = req.substr(hdr_end + 4);
             while (body_have < cl) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
+                req_body.append(buf, static_cast<size_t>(n));
                 body_have += static_cast<size_t>(n);
             }
 
@@ -616,6 +618,11 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                 }
                 send_http(cli, 202, "{\"upload_id\":\"upl_async\",\"state\":\"verifying\"}");
             } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads/upl_async/renew ") == 0) {
+                if (req_body.find("\"lease_seconds\":\"1\"") == std::string::npos) {
+                    send_http(cli, 400, "{\"error\":{\"code\":\"INVALID_ARGUMENT\",\"message\":\"missing lease_seconds\",\"retryable\":false}}");
+                    ::close(cli);
+                    continue;
+                }
                 ++renew_calls;
                 if (status_polls.load() >= 2) {
                     // Simulate race where upload commits just before renew arrives during verification!

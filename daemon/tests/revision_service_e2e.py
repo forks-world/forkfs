@@ -459,6 +459,11 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 if (repo, uid) not in st.uploads:
                     self._send_error_json(404, "NOT_FOUND", "upload not found")
                     return
+                req = json.loads(body) if body else {}
+                ls = req.get("lease_seconds")
+                if not isinstance(ls, str) or not ls.isdigit() or int(ls) <= 0 or int(ls) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string lease_seconds required")
+                    return
                 st.upload_renewals += 1
                 self._send_json(200, {"upload_id": uid, "expires_at": st.lease_expiry_iso()})
                 return
@@ -663,6 +668,10 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_error_json(503, "STORAGE_READ_ONLY", "mount is read-only", retryable=False)
                     return
                 req = json.loads(body)
+                ttl = req.get("ttl_seconds")
+                if not isinstance(ttl, str) or not ttl.isdigit() or int(ttl) <= 0 or int(ttl) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string ttl_seconds required")
+                    return
                 reason = req.get("reason", "mount_ro")
                 if reason not in ("mount_ro", "fork_lazy", "hydrate", "export"):
                     self._send_error_json(400, "INVALID_ARGUMENT", "unsupported pin reason")
@@ -682,6 +691,11 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 pid = urllib.parse.unquote(rest[len("pins/") : -len("/renew")])
                 if (repo, pid) not in st.pins:
                     self._send_error_json(404, "NOT_FOUND", "pin not found")
+                    return
+                req = json.loads(body) if body else {}
+                ttl = req.get("ttl_seconds")
+                if not isinstance(ttl, str) or not ttl.isdigit() or int(ttl) <= 0 or int(ttl) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string ttl_seconds required")
                     return
                 st.pin_renewals += 1
                 self._send_json(200, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})

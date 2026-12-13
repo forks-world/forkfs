@@ -208,6 +208,14 @@ std::string RemoteRevisionProvider::repo_prefix() const {
     return "/v1/repositories/" + cfg_.repository_id;
 }
 
+int64_t RemoteRevisionProvider::resolve_lease_seconds(int64_t requested) const {
+    std::lock_guard<std::mutex> lk(caps_mu_);
+    int64_t def_s = negotiated_limits_ ? negotiated_limits_->default_lease_seconds : 900;
+    int64_t max_s = negotiated_limits_ ? negotiated_limits_->max_lease_seconds : 3600;
+    int64_t chosen = (requested > 0) ? requested : def_s;
+    return std::clamp<int64_t>(chosen, 1, std::max<int64_t>(1, max_s));
+}
+
 ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
     {
         std::lock_guard<std::mutex> lk(caps_mu_);
@@ -291,6 +299,19 @@ ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
         }
         limits.default_lease_seconds = static_cast<int64_t>(std::min<uint64_t>(*v, 86400));
     }
+    if (auto xit = lo.find("max_lease_seconds"); xit != lo.end()) {
+        if (!xit->second.is_string()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities max_lease_seconds must be u64 string", false);
+        }
+        auto v = rev_parse_u64_string(xit->second.as_string());
+        if (!v || *v == 0) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                       "GET capabilities invalid max_lease_seconds", false);
+        }
+        limits.max_lease_seconds = static_cast<int64_t>(std::min<uint64_t>(*v, 86400));
+    }
+    limits.default_lease_seconds = std::min(limits.default_lease_seconds, limits.max_lease_seconds);
     if (auto mit = lo.find("max_upload_lifetime_seconds"); mit != lo.end()) {
         if (!mit->second.is_string()) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR",
@@ -825,7 +846,8 @@ std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
 
 std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pin_with_expiry(
     const std::vector<ObjectId>& revision_ids,
-    const std::string& reason) {
+    const std::string& reason,
+    int64_t ttl_seconds) {
     RevJson::Array sels;
     for (const auto& rev : revision_ids) {
         RevJson::Object s;
@@ -834,6 +856,7 @@ std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pi
     }
     RevJson::Object body;
     body["selectors"] = RevJson(std::move(sels));
+    body["ttl_seconds"] = std::to_string(resolve_lease_seconds(ttl_seconds));
     body["reason"] = reason;
 
     auto resp = do_request_with_retry("POST", repo_prefix() + "/pins",
@@ -854,10 +877,13 @@ std::string RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revi
     return create_pin_with_expiry(revision_ids, reason).first;
 }
 
-std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const std::string& pin_id) {
+std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const std::string& pin_id,
+                                                                     int64_t ttl_seconds) {
+    RevJson::Object body;
+    body["ttl_seconds"] = std::to_string(resolve_lease_seconds(ttl_seconds));
     auto resp = do_request_with_retry("POST", repo_prefix() + "/pins/" + rev_url_encode(pin_id) + "/renew",
                                       {{"Content-Type", "application/json"}},
-                                      str_to_bytes("{}"), true);
+                                      str_to_bytes(rev_serialize_json(RevJson(std::move(body)))), true);
     if (!resp.transport_error.empty() || resp.status != 200) {
         throw_api_error(resp, "POST pins/renew");
     }
@@ -872,10 +898,13 @@ void RemoteRevisionProvider::renew_pin(const std::string& pin_id) {
     (void)renew_pin_with_expiry(pin_id);
 }
 
-std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const std::string& upload_id) {
+std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const std::string& upload_id,
+                                                                        int64_t lease_seconds) {
+    RevJson::Object body;
+    body["lease_seconds"] = std::to_string(resolve_lease_seconds(lease_seconds));
     auto resp = do_request_with_retry("POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/renew",
                                       {{"Content-Type", "application/json"}},
-                                      str_to_bytes("{}"), true);
+                                      str_to_bytes(rev_serialize_json(RevJson(std::move(body)))), true);
     if (!resp.transport_error.empty() || resp.status != 200) {
         throw_api_error(resp, "POST uploads/renew");
     }

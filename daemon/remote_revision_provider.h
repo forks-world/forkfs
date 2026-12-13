@@ -28,6 +28,7 @@ struct ServiceLimits {
     size_t max_missing_query_ids = kRevMaxMissingQueryIds;
     size_t max_pin_revisions = 64;
     int64_t default_lease_seconds = 900;
+    int64_t max_lease_seconds = 3600;
     int64_t max_upload_lifetime_seconds = 86400;
 };
 
@@ -121,9 +122,10 @@ public:
     // Internal lease-aware renewal helpers (return optional RFC3339 UTC expiry epoch seconds).
     std::pair<std::string, std::optional<int64_t>> create_pin_with_expiry(
         const std::vector<ObjectId>& revision_ids,
-        const std::string& reason = "hydrate");
-    std::optional<int64_t> renew_pin_with_expiry(const std::string& pin_id);
-    std::optional<int64_t> renew_upload_with_expiry(const std::string& upload_id);
+        const std::string& reason = "hydrate",
+        int64_t ttl_seconds = 0);
+    std::optional<int64_t> renew_pin_with_expiry(const std::string& pin_id, int64_t ttl_seconds = 0);
+    std::optional<int64_t> renew_upload_with_expiry(const std::string& upload_id, int64_t lease_seconds = 0);
 
     // End-to-end parent-first publish (acquires local PublishPinGuard during transfer).
     PublishResult publish_revision(LocalRevisionProvider& local, const PublishOptions& opts);
@@ -147,6 +149,7 @@ private:
     static PublishReceipt parse_receipt_json(const RevJson& v);
 
     std::string repo_prefix() const;
+    int64_t resolve_lease_seconds(int64_t requested) const;
 
     RemoteServiceConfig cfg_;
     RepoIdBytes repo_bytes_{};
