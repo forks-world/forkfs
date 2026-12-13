@@ -24,7 +24,7 @@
 | 类型 | 规范格式 | 约束 |
 | --- | --- | --- |
 | `RepositoryId` | 32 位小写 hex（16 字节） | 匹配 `^[0-9a-f]{32}$` |
-| `ObjectId` / `RevisionId` / `ManifestId` | 64 位小写 hex（32 字节 SHA-256） | 匹配 `^[0-9a-f]{64}$`；原始规范对象字节的 SHA-256 |
+| `ObjectId` / `RevisionId` / `ManifestId` | 64 位小写 hex（32 字节 SHA-256） | 匹配 `^[0-9a-f]{64}$`；与 `forkfsd` 一致的域分离哈希 `SHA-256("forkfs.object.v0" \|\| LE16(4) \|\| LE16(0) \|\| LE64(len) \|\| payload)` |
 | `RefName` | UTF-8 字符串，1..128 字节 | 字符集 `[a-zA-Z0-9._/-]`；禁止前导/尾随 `/`、禁止 `//`、禁止 `.` 或 `..` 路径段 |
 | `Uint64String` | 十进制无符号整数字符串 | 匹配 `^(0\|[1-9][0-9]*)$` 且值 ≤ `2^64-1`；**所有 JSON u64 均用字符串表示**，避免跨语言精度丢失 |
 | `Timestamp` | RFC 3339 UTC | 例如 `2026-12-13T14:00:00Z` |
@@ -384,9 +384,11 @@ open ──(commit)──> verifying ──> committed   (revision 变为可引�
 
 **冲突响应 `409 REF_CONFLICT`**（错误体的 `details.current_ref` 返回服务端当前 `RefInfo`，客户端保留本地 revision 供用户处理，绝不静默覆盖）。
 
-### 6.2 `GET R/receipts/{receipt_id}` 与 `GET R/receipts?request_id={key}`
+### 6.2 `GET R/receipts/{receipt_id}` 与 `GET R/receipts?ref={ref}&request_id={key}`
 
-用于在 `refs:cas` 网络超时/响应丢失后按回执 ID 或原 `Idempotency-Key` 对账，返回持久化的 `PublishReceipt`；未找到返回 `404 NOT_FOUND`。
+用于在 `refs:cas` 网络超时/响应丢失后按回执 ID 或原 `(principal, ref, Idempotency-Key)` 对账，返回持久化的 `PublishReceipt`；未找到返回 `404 NOT_FOUND`。
+
+- 按 `request_id` 查询时**必须**同时传入目标 `ref`（如 `GET R/receipts?ref=main&request_id=K3`），与 §1.3 包含 `method_and_path` 的幂等作用域一一对应，避免同一主体对不同 ref 复用同一 `Idempotency-Key` 时产生歧义；缺少 `ref` 或 `request_id` 返回 `400 INVALID_ARGUMENT`。
 
 ---
 
@@ -422,7 +424,7 @@ open ──(commit)──> verifying ──> committed   (revision 变为可引�
 
 读取该 revision 闭包对应的 `FFIN0001` Merkle inventory 节点（`Accept: application/vnd.forkfs.inventory.v1`）。
 - 服务端校验 `node_hash` 确实属于 `revision_id` 的 inventory 树，防止跨仓库/越权读取任意节点；否则返回 `403 OBJECT_NOT_IN_SCOPE` 或 `404 NOT_FOUND`。
-- 响应：`200 OK`，`Content-Type: application/vnd.forkfs.inventory.v1`，`Cache-Control: public, max-age=31536000, immutable`。
+- 响应：`200 OK`，`Content-Type: application/vnd.forkfs.inventory.v1`，`Cache-Control: private, max-age=31536000, immutable`，`Vary: Authorization`（认证后的受保护元数据**禁止**设置 `Cache-Control: public`，防止共享 HTTP 缓存绕过鉴权向未授权调用方泄露对象哈希与闭包统计）。
 
 ### 7.4 `POST R/objects:batch-get`
 
@@ -737,7 +739,7 @@ sequenceDiagram
     S->>S: 完整闭包校验 (FFREV001 -> FFTREE01 -> FFTRNO01 -> FFINOD* -> leaves)
     S-->>C: 200 {state=committed, inventory_root}
     C->>S: POST R/refs/main:cas (Idempotency-Key=K3, expected_generation=42)
-    Note over C,S: 若响应丢失，客户端用同一 K3 重试或 GET R/receipts?request_id=K3
+    Note over C,S: 若响应丢失，客户端用同一 K3 重试或 GET R/receipts?ref=main&request_id=K3
     S-->>C: 200 {ref(gen=43), PublishReceipt}
     C->>C: 持久化 PublishReceipt，标记 REMOTE_PUBLISHED，释放本地 pin
 ```
