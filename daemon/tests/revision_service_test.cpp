@@ -725,6 +725,265 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
     ::close(srv);
 }
 
+void test_named_remotes_persistence_and_gc(const std::filesystem::path& tmp) {
+    auto cpath = tmp / "named_remotes_container";
+    Container::create(cpath.string());
+    std::string repo_id;
+    {
+        Container c(cpath.string());
+        repo_id = c.repository_id();
+        check(c.list_remotes().empty(), "fresh container has no remotes");
+
+        c.set_remote("origin", "http://127.0.0.1:8080/");
+        c.set_remote("backup", "http://10.0.0.5:9090/rev/", "0123456789abcdef0123456789abcdef");
+
+        auto o = c.get_remote("origin");
+        check(o.has_value() && o->endpoint == "http://127.0.0.1:8080" && o->repository_id == repo_id,
+              "origin remote normalized trailing slash and defaulted repo_id");
+        auto b = c.get_remote("backup");
+        check(b.has_value() && b->endpoint == "http://10.0.0.5:9090/rev" &&
+                  b->repository_id == "0123456789abcdef0123456789abcdef",
+              "backup remote stored custom repo_id");
+
+        // Reject invalid inputs
+        bool bad_name = false;
+        try { c.set_remote("../bad", "http://127.0.0.1:8080"); } catch (const std::runtime_error&) { bad_name = true; }
+        check(bad_name, "reject path traversal remote name");
+
+        bool bad_ep = false;
+        try { c.set_remote("x", "ftp://127.0.0.1:8080"); } catch (const std::runtime_error&) { bad_ep = true; }
+        check(bad_ep, "reject non-http remote endpoint");
+
+        bool bad_cred = false;
+        try { c.set_remote("x", "http://user:pass@127.0.0.1:8080"); } catch (const std::runtime_error&) { bad_cred = true; }
+        check(bad_cred, "reject embedded credentials in remote endpoint");
+
+        bool bad_repo = false;
+        try { c.set_remote("x", "http://127.0.0.1:8080", "nothex"); } catch (const std::runtime_error&) { bad_repo = true; }
+        check(bad_repo, "reject non-32-hex repo_id");
+
+        // Survives verify(), online gc_run(), and offline collect_garbage()
+        c.verify();
+        (void)c.gc_run();
+        (void)c.collect_garbage();
+        c.verify();
+    }
+
+    // Reopen and verify persistence + removal
+    {
+        Container c(cpath.string());
+        auto list = c.list_remotes();
+        check(list.size() == 2 && list[0].name == "backup" && list[1].name == "origin",
+              "named remotes persisted across reopen and GC");
+        c.remove_remote("backup");
+        check(!c.get_remote("backup").has_value() && c.list_remotes().size() == 1, "remove_remote deleted backup");
+        bool missing_threw = false;
+        try { c.remove_remote("backup"); } catch (const std::runtime_error&) { missing_threw = true; }
+        check(missing_threw, "removing missing remote throws");
+    }
+}
+
+void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::path& tmp) {
+    // Build a local revision containing an inline file, a symlink, and a chunked sparse file with a hole.
+    auto cpath = tmp / "tree_reader_src";
+    Container::create(cpath.string());
+    Container c(cpath.string());
+    Namespace ns(c);
+    ns.initialize();
+    ns.mkdir("/dir");
+    ns.write("/dir/inline.txt", to_bytes("hello-zero-hydration"));
+    ns.symlink("/dir/inline.txt", "/dir/link.txt");
+    // Create a 3-chunk (192 KiB) file, punch a full 64 KiB hole in chunk 1!
+    Bytes chunk_a(65536, 'A');
+    Bytes chunk_b(65536, 'B');
+    Bytes chunk_c(65536, 'C');
+    ns.write("/dir/sparse.bin", {});
+    ns.write_at("/dir/sparse.bin", 0, chunk_a);
+    ns.write_at("/dir/sparse.bin", 65536, chunk_b);
+    ns.write_at("/dir/sparse.bin", 131072, chunk_c);
+    ns.punch_hole("/dir/sparse.bin", 65536, 65536);
+    std::string rev_hex = ns.snapshot("v1");
+    ObjectId rev_id = *rev_hex_decode_32(rev_hex);
+    std::string repo_id = c.repository_id();
+    RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
+
+    // Extract the complete closure into an in-memory map served over loopback HTTP.
+    LocalRevisionProvider local(c);
+    ClosureSummary closure = local.collect_closure(rev_id);
+    std::map<ObjectId, Bytes> objs;
+    for (const auto& [oid, _] : closure.objects) {
+        objs.emplace(oid, local.get_object(oid));
+    }
+
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(srv >= 0, "create tree reader mock socket");
+    int yes = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    check(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind tree reader mock");
+    socklen_t alen = sizeof(addr);
+    check(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0, "getsockname tree reader mock");
+    uint16_t port = ntohs(addr.sin_port);
+    check(::listen(srv, 16) == 0, "listen tree reader mock");
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> batch_gets{0};
+    std::atomic<bool> fail_next_batch{false};
+
+    std::thread server([&]() {
+        auto send_raw = [](int cli, int status, const std::string& ctype, const Bytes& body) {
+            std::string st = (status == 200) ? "OK" : (status == 201 ? "Created" : "Error");
+            std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + st +
+                              "\r\nContent-Type: " + ctype +
+                              "\r\nContent-Length: " + std::to_string(body.size()) +
+                              "\r\nConnection: close\r\n\r\n";
+            Bytes wire(hdr.begin(), hdr.end());
+            wire.insert(wire.end(), body.begin(), body.end());
+            size_t off = 0;
+            while (off < wire.size()) {
+                ssize_t n = ::send(cli, wire.data() + off, wire.size() - off, 0);
+                if (n <= 0) break;
+                off += static_cast<size_t>(n);
+            }
+        };
+        while (!stop.load()) {
+            int cli = ::accept(srv, nullptr, nullptr);
+            if (cli < 0) break;
+            if (stop.load()) { ::close(cli); break; }
+            char buf[4096];
+            std::string req;
+            size_t hdr_end = std::string::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            if (hdr_end == std::string::npos) { ::close(cli); continue; }
+            size_t cl = 0;
+            std::string hdrs = req.substr(0, hdr_end);
+            for (size_t p = 0; p < hdrs.size();) {
+                size_t nl = hdrs.find("\r\n", p);
+                std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
+                    cl = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
+                }
+                if (nl == std::string::npos) break;
+                p = nl + 2;
+            }
+            std::string req_body = req.substr(hdr_end + 4);
+            while (req_body.size() < cl) {
+                ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req_body.append(buf, static_cast<size_t>(n));
+            }
+            std::string first_line = hdrs.substr(0, hdrs.find("\r\n"));
+            if (first_line.find("GET /v1/repositories/" + repo_id + "/capabilities ") == 0) {
+                std::string body = "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
+                    "\",\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
+                    "\"tree_nodes\":[\"FFTRNO01\"],\"packs\":[\"FFPK0001\"],\"inventory\":[\"FFIN0001\"]},"
+                    "\"limits\":{\"max_object_bytes\":\"262144\",\"max_pack_records\":\"1024\","
+                    "\"max_pack_payload_bytes\":\"16777216\",\"max_missing_query_ids\":\"4096\","
+                    "\"max_pin_revisions\":\"64\",\"default_lease_seconds\":\"900\",\"max_lease_seconds\":\"3600\"}}";
+                send_raw(cli, 200, "application/json", to_bytes(body));
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/pins ") == 0) {
+                send_raw(cli, 201, "application/json", to_bytes("{\"pin_id\":\"pin_ro_1\",\"expires_at\":\"2099-01-01T00:00:00Z\"}"));
+            } else if (first_line.find("DELETE /v1/repositories/" + repo_id + "/pins/") == 0) {
+                send_raw(cli, 200, "application/json", to_bytes("{\"released\":true}"));
+            } else if (first_line.find("POST /v1/repositories/" + repo_id + "/objects:batch-get ") == 0) {
+                if (fail_next_batch.load()) {
+                    send_raw(cli, 503, "application/json",
+                             to_bytes("{\"error\":{\"code\":\"STORAGE_OFFLINE\",\"message\":\"offline\",\"retryable\":false}}"));
+                } else {
+                    ++batch_gets;
+                    auto parsed = rev_parse_json_strict(req_body);
+                    const auto& o = parsed.value.as_object();
+                    const auto& scope = o.at("scope").as_object();
+                    std::string skind = scope.count("pin_id") ? "pin" : "revision";
+                    std::string sid = scope.count("pin_id") ? scope.at("pin_id").as_string()
+                                                            : scope.at("revision_id").as_string();
+                    std::vector<RevPackRecord> recs;
+                    for (const auto& item : o.at("object_ids").as_array()) {
+                        ObjectId oid = *rev_hex_decode_32(item.as_string());
+                        recs.push_back({oid, objs.at(oid)});
+                    }
+                    ObjectId ctx = rev_pack_context_hash(repo_bytes, skind, sid);
+                    Bytes pack = rev_encode_pack(ctx, recs);
+                    send_raw(cli, 200, "application/vnd.forkfs.pack.v1", pack);
+                }
+            } else {
+                send_raw(cli, 404, "application/json", to_bytes("{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"nope\"}}"));
+            }
+            ::close(cli);
+        }
+    });
+
+    RemoteServiceConfig cfg;
+    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.repository_id = repo_id;
+    cfg.max_retries = 0;
+    RemoteRevisionProvider remote(cfg);
+
+    // 1. Cold read: list, stat/lstat, inline file, symlink follow, sparse chunked file!
+    {
+        RemoteTreeReader reader(remote, rev_id);
+        auto entries = reader.list_dir("/dir");
+        check(entries.size() == 3 && entries[0] == "inline.txt" &&
+                  entries[1] == "link.txt" && entries[2] == "sparse.bin",
+              "zero-hydration list_dir returns sorted entries");
+        auto st_link = reader.stat("/dir/link.txt", false);
+        check(st_link.symlink && st_link.symlink_target == "/dir/inline.txt",
+              "zero-hydration lstat returns symlink target");
+        auto st_target = reader.stat("/dir/link.txt", true);
+        check(!st_target.symlink && st_target.size == 20, "zero-hydration stat follows symlink");
+        check(reader.read_file("/dir/link.txt") == to_bytes("hello-zero-hydration"),
+              "zero-hydration read_file follows symlink and decodes inline content");
+
+        // Read across chunk 0 ('A'), sparse hole chunk 1 (0x00), and chunk 2 ('C')
+        Bytes slice = reader.read_file("/dir/sparse.bin", 65530, 65548);
+        check(slice.size() == 65548, "sparse slice exact length");
+        for (size_t i = 0; i < 6; ++i) check(slice[i] == 'A', "chunk 0 tail matches A");
+        for (size_t i = 6; i < 6 + 65536; ++i) check(slice[i] == 0, "punched sparse hole reads as zero");
+        for (size_t i = 6 + 65536; i < slice.size(); ++i) check(slice[i] == 'C', "chunk 2 head matches C");
+        check(reader.stats().remote_fetches > 0, "cold read fetched objects from server");
+    }
+
+    // 2. Warm read on same RemoteRevisionProvider -> 100% ReadCache hit, ZERO batch-get HTTP calls!
+    int gets_before_warm = batch_gets.load();
+    {
+        RemoteTreeReader warm(remote, rev_id);
+        check(warm.read_file("/dir/inline.txt") == to_bytes("hello-zero-hydration"), "warm inline read");
+        check(warm.read_file("/dir/sparse.bin", 65530, 65548).size() == 65548, "warm sparse read");
+        check(batch_gets.load() == gets_before_warm, "warm read served 100% from ReadCache with 0 network fetches");
+        check(warm.stats().remote_fetches == 0 && warm.stats().cache_hits > 0, "warm stats reflect cache hits");
+    }
+
+    // 3. Offline / backend failure on uncached provider MUST throw RevisionServiceError, NEVER fake ENOENT or zero hole!
+    {
+        fail_next_batch.store(true);
+        RemoteRevisionProvider cold_remote(cfg);
+        bool got_service_err = false;
+        try {
+            RemoteTreeReader r(cold_remote, rev_id);
+            (void)r.read_file("/dir/sparse.bin", 0, 16);
+        } catch (const RevisionServiceError& e) {
+            got_service_err = (e.code == "STORAGE_OFFLINE");
+        }
+        check(got_service_err, "offline remote error propagates RevisionServiceError instead of ENOENT/zero hole");
+    }
+
+    stop.store(true);
+    int wake = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (wake >= 0) {
+        (void)::connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(wake);
+    }
+    server.join();
+    ::close(srv);
+}
+
 } // namespace
 
 int main() {
@@ -740,6 +999,8 @@ int main() {
         test_read_cache_singleflight_and_lru();
         test_http_client_loopback();
         test_capabilities_and_async_verify_deadline(tmp);
+        test_named_remotes_persistence_and_gc(tmp);
+        test_remote_tree_reader_cache_sparse_and_offline(tmp);
     } catch (const std::exception& e) {
         std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
         std::filesystem::remove_all(tmp);

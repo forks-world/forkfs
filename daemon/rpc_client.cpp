@@ -64,7 +64,7 @@ std::string request_rpc(const std::string& path,const std::vector<std::string>& 
 #endif
     const bool remote_op=!fields.empty() &&
         (fields[0]=="fs-publish" || fields[0]=="fs-pull" ||
-         fields[0]=="fs-hydrate" || fields[0]=="fs-remote-refs");
+         fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
     auto deadline=Clock::now()+std::chrono::seconds(remote_op?300:10);
     const sockaddr* address=reinterpret_cast<sockaddr*>(&addr);socklen_t address_size=sizeof(addr);
 #ifdef __APPLE__

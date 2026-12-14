@@ -2,12 +2,16 @@
 #include "namespace.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <set>
+#include <system_error>
 #include <thread>
 
 namespace forkfs {
@@ -216,17 +220,7 @@ int64_t RemoteRevisionProvider::resolve_lease_seconds(int64_t requested) const {
     return std::clamp<int64_t>(chosen, 1, std::max<int64_t>(1, max_s));
 }
 
-ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
-    {
-        std::lock_guard<std::mutex> lk(caps_mu_);
-        if (negotiated_limits_) return *negotiated_limits_;
-    }
-
-    auto resp = do_request_with_retry("GET", repo_prefix() + "/capabilities", {}, {}, true);
-    if (!resp.transport_error.empty() || resp.status != 200) {
-        throw_api_error(resp, "GET capabilities");
-    }
-    RevJson j = parse_json_response(resp, "GET capabilities");
+ServiceLimits RemoteRevisionProvider::parse_and_cache_capabilities(const RevJson& j) {
     const auto& o = j.as_object();
 
     std::string proto = req_str_field(o, "protocol", "GET capabilities");
@@ -330,6 +324,26 @@ ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
     return limits;
 }
 
+RevJson RemoteRevisionProvider::get_capabilities_json() {
+    auto resp = do_request_with_retry("GET", repo_prefix() + "/capabilities", {}, {}, true);
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET capabilities");
+    }
+    RevJson j = parse_json_response(resp, "GET capabilities");
+    (void)parse_and_cache_capabilities(j);
+    return j;
+}
+
+ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
+    {
+        std::lock_guard<std::mutex> lk(caps_mu_);
+        if (negotiated_limits_) return *negotiated_limits_;
+    }
+    RevJson j = get_capabilities_json();
+    std::lock_guard<std::mutex> lk(caps_mu_);
+    return *negotiated_limits_;
+}
+
 RevHttpResponse RemoteRevisionProvider::do_request_with_retry(
     const std::string& method,
     const std::string& path_and_query,
@@ -400,6 +414,19 @@ void RemoteRevisionProvider::throw_api_error(const RevHttpResponse& resp, const 
             }
             if (auto rit = eo.find("retryable"); rit != eo.end() && rit->second.is_bool()) {
                 retryable = rit->second.as_bool();
+            }
+            if (auto dit = eo.find("details"); dit != eo.end() && dit->second.is_object()) {
+                const auto& det = dit->second.as_object();
+                if (auto cr = det.find("current_ref"); cr != det.end() && cr->second.is_object()) {
+                    const auto& cro = cr->second.as_object();
+                    std::string gen_str = (cro.count("generation") && cro.at("generation").is_string())
+                                              ? cro.at("generation").as_string()
+                                              : "?";
+                    std::string rev_str = (cro.count("revision_id") && cro.at("revision_id").is_string())
+                                              ? cro.at("revision_id").as_string()
+                                              : "?";
+                    msg += " (current_ref generation=" + gen_str + ", revision_id=" + rev_str + ")";
+                }
             }
         }
     }
@@ -549,46 +576,108 @@ std::vector<ObjectId> RemoteRevisionProvider::get_ancestry_tip_first(const Objec
     std::vector<ObjectId> chain;
     std::set<ObjectId> seen;
     std::set<std::string> seen_cursors;
-    std::string rhex = rev_hex_encode(tip_revision);
     std::string cursor;
     constexpr size_t kMaxPages = 10000;
 
     for (size_t page = 0; page < kMaxPages; ++page) {
-        std::string path = repo_prefix() + "/revisions/" + rhex + "/ancestry?limit=256";
-        if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
-
-        auto resp = do_request_with_retry("GET", path, {}, {}, true);
-        if (!resp.transport_error.empty() || resp.status != 200) {
-            throw_api_error(resp, "GET ancestry " + rhex);
-        }
-        RevJson j = parse_json_response(resp, "GET ancestry");
-        const auto& o = j.as_object();
-        auto rit = o.find("items");
-        if (rit == o.end() || !rit->second.is_array()) {
-            throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET ancestry missing items array", false);
-        }
-        const auto& items = rit->second.as_array();
-        for (const auto& entry : items) {
-            if (!entry.is_object()) {
-                throw RevisionServiceError(502, "PROTOCOL_ERROR", "invalid ancestry entry", false);
-            }
-            ObjectId id = req_hex32_field(entry.as_object(), "revision_id", "ancestry");
-            if (!seen.insert(id).second) {
+        auto pg = get_ancestry_page(tip_revision, 256, cursor);
+        for (const auto& entry : pg.items) {
+            if (!seen.insert(entry.revision_id).second) {
                 throw RevisionServiceError(502, "PROTOCOL_ERROR", "cycle in remote ancestry response", false);
             }
-            chain.push_back(id);
+            chain.push_back(entry.revision_id);
         }
-        auto nit = o.find("next_cursor");
-        if (nit == o.end() || nit->second.is_null() || !nit->second.is_string() || nit->second.as_string().empty()) {
+        if (pg.next_cursor.empty()) {
             return chain;
         }
-        std::string next = nit->second.as_string();
-        if (items.empty() || !seen_cursors.insert(next).second) {
+        if (pg.items.empty() || !seen_cursors.insert(pg.next_cursor).second) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET ancestry pagination stalled or cycled", false);
         }
-        cursor = std::move(next);
+        cursor = std::move(pg.next_cursor);
     }
     throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET ancestry exceeded pagination limit", false);
+}
+
+RemoteAncestryPage RemoteRevisionProvider::get_ancestry_page(const ObjectId& tip_revision,
+                                                             size_t limit,
+                                                             const std::string& cursor) {
+    if (limit == 0 || limit > 256) {
+        throw std::runtime_error("ancestry limit must be 1..256");
+    }
+    std::string rhex = rev_hex_encode(tip_revision);
+    std::string path = repo_prefix() + "/revisions/" + rhex + "/ancestry?limit=" + std::to_string(limit);
+    if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
+
+    auto resp = do_request_with_retry("GET", path, {}, {}, true);
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET ancestry " + rhex);
+    }
+    RevJson j = parse_json_response(resp, "GET ancestry");
+    const auto& o = j.as_object();
+    auto rit = o.find("items");
+    if (rit == o.end() || !rit->second.is_array()) {
+        throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET ancestry missing items array", false);
+    }
+
+    RemoteAncestryPage page;
+    const auto& items = rit->second.as_array();
+    page.items.reserve(items.size());
+    for (const auto& entry : items) {
+        if (!entry.is_object()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR", "invalid ancestry entry", false);
+        }
+        const auto& eo = entry.as_object();
+        RemoteAncestryItem item;
+        item.revision_id = req_hex32_field(eo, "revision_id", "ancestry");
+        if (auto it = eo.find("manifest_id"); it != eo.end() && !it->second.is_null()) {
+            item.manifest_id = req_hex32_field(eo, "manifest_id", "ancestry");
+        }
+        if (auto it = eo.find("parent_revision_id"); it != eo.end() && !it->second.is_null()) {
+            item.parent_revision_id = req_hex32_field(eo, "parent_revision_id", "ancestry");
+        }
+        if (auto it = eo.find("source_sequence"); it != eo.end() && !it->second.is_null()) {
+            item.source_sequence = req_u64_str_field(eo, "source_sequence", "ancestry");
+        }
+        if (auto it = eo.find("object_count"); it != eo.end() && !it->second.is_null()) {
+            item.object_count = req_u64_str_field(eo, "object_count", "ancestry");
+        }
+        if (auto it = eo.find("payload_bytes"); it != eo.end() && !it->second.is_null()) {
+            item.payload_bytes = req_u64_str_field(eo, "payload_bytes", "ancestry");
+        }
+        if (auto it = eo.find("verified_at"); it != eo.end() && !it->second.is_null()) {
+            item.verified_at = req_str_field(eo, "verified_at", "ancestry");
+        }
+        page.items.push_back(std::move(item));
+    }
+    if (auto nit = o.find("next_cursor"); nit != o.end() && nit->second.is_string()) {
+        page.next_cursor = nit->second.as_string();
+    }
+    return page;
+}
+
+std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_id(const std::string& receipt_id) {
+    if (receipt_id.empty()) throw std::runtime_error("receipt_id must be non-empty");
+    auto resp = do_request_with_retry("GET", repo_prefix() + "/receipts/" + rev_url_encode(receipt_id), {}, {}, true);
+    if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET receipt " + receipt_id);
+    }
+    return parse_receipt_json(parse_json_response(resp, "GET receipt"));
+}
+
+std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_request(const std::string& ref_name,
+                                                                             const std::string& request_id) {
+    if (ref_name.empty() || request_id.empty()) {
+        throw std::runtime_error("receipt lookup requires non-empty ref and request_id");
+    }
+    std::string path = repo_prefix() + "/receipts?ref=" + rev_url_encode(ref_name) +
+                       "&request_id=" + rev_url_encode(request_id);
+    auto resp = do_request_with_retry("GET", path, {}, {}, true);
+    if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET receipt by request_id");
+    }
+    return parse_receipt_json(parse_json_response(resp, "GET receipt"));
 }
 
 std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const ObjectId& revision_id,
@@ -1426,9 +1515,649 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     return result;
 }
 
+namespace {
+
+const std::string kFsPrefix("\0forkfs/", 8);
+
+uint64_t load_le_u64(const unsigned char* p, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+bool valid_inode_id(std::string_view id) {
+    if (id.size() != 32) return false;
+    for (char c : id) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+std::string decode_inode_ref(const Bytes& b) {
+    std::string id(reinterpret_cast<const char*>(b.data()), b.size());
+    if (!valid_inode_id(id)) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote inode reference", false);
+    }
+    return id;
+}
+
+std::string remote_chunk_suffix(uint64_t index) {
+    if (index >= maximum_file_bytes / file_chunk_bytes) {
+        throw std::runtime_error("invalid file chunk index");
+    }
+    std::string digits = std::to_string(index);
+    if (index < legacy_file_bytes / file_chunk_bytes) {
+        return std::string(4 - digits.size(), '0') + digits;
+    }
+    return "x" + std::string(8 - digits.size(), '0') + digits;
+}
+
+void valid_remote_utf8(std::string_view value) {
+    for (size_t at = 0; at < value.size();) {
+        unsigned char lead = static_cast<unsigned char>(value[at++]);
+        uint32_t scalar = lead;
+        uint32_t minimum = 0;
+        size_t remaining = 0;
+        if (lead < 0x80) {
+        } else if (lead >= 0xc2 && lead <= 0xdf) {
+            scalar = lead & 0x1f;
+            remaining = 1;
+            minimum = 0x80;
+        } else if (lead >= 0xe0 && lead <= 0xef) {
+            scalar = lead & 0x0f;
+            remaining = 2;
+            minimum = 0x800;
+        } else if (lead >= 0xf0 && lead <= 0xf4) {
+            scalar = lead & 0x07;
+            remaining = 3;
+            minimum = 0x10000;
+        } else {
+            throw std::system_error(EINVAL, std::generic_category(), "invalid UTF-8 path");
+        }
+        if (remaining > value.size() - at) {
+            throw std::system_error(EINVAL, std::generic_category(), "invalid UTF-8 path");
+        }
+        for (size_t i = 0; i < remaining; ++i) {
+            unsigned char next = static_cast<unsigned char>(value[at++]);
+            if ((next & 0xc0) != 0x80) {
+                throw std::system_error(EINVAL, std::generic_category(), "invalid UTF-8 path");
+            }
+            scalar = (scalar << 6) | (next & 0x3f);
+        }
+        if (scalar < minimum || scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff) || scalar == 0) {
+            throw std::system_error(EINVAL, std::generic_category(), "invalid UTF-8 path");
+        }
+    }
+}
+
+std::vector<std::string> split_remote_path(const std::string& path) {
+    if (path.empty() || path[0] != '/') {
+        throw std::system_error(EINVAL, std::generic_category(), "path must be absolute");
+    }
+    if (path.size() > 4096) {
+        throw std::system_error(ENAMETOOLONG, std::generic_category(), "path exceeds 4096 bytes");
+    }
+    std::vector<std::string> parts;
+    if (path == "/") return parts;
+    bool trailing = (path.back() == '/');
+    size_t begin = 1;
+    while (begin < path.size()) {
+        size_t end = path.find('/', begin);
+        if (end == std::string::npos) end = path.size();
+        std::string name = path.substr(begin, end - begin);
+        if (!name.empty()) {
+            if (name.size() > 255) {
+                throw std::system_error(ENAMETOOLONG, std::generic_category(), "path component exceeds 255 bytes");
+            }
+            valid_remote_utf8(name);
+            parts.push_back(std::move(name));
+        }
+        if (end == path.size()) break;
+        begin = end + 1;
+    }
+    if (trailing && !parts.empty()) parts.emplace_back(".");
+    return parts;
+}
+
+std::vector<std::string> split_remote_symlink_target(const std::string& target) {
+    if (target.empty()) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "empty remote symlink target", false);
+    }
+    if (target.size() > 4096) {
+        throw std::system_error(ENAMETOOLONG, std::generic_category(), "symlink target exceeds 4096 bytes");
+    }
+    valid_remote_utf8(target);
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start < target.size()) {
+        size_t end = target.find('/', start);
+        if (end == std::string::npos) end = target.size();
+        std::string name = target.substr(start, end - start);
+        if (!name.empty()) {
+            if (name.size() > 255) {
+                throw std::system_error(ENAMETOOLONG, std::generic_category(), "symlink component exceeds 255 bytes");
+            }
+            parts.push_back(std::move(name));
+        }
+        if (end == target.size()) break;
+        start = end + 1;
+    }
+    if (target.back() == '/' && !parts.empty()) parts.emplace_back(".");
+    return parts;
+}
+
+RemoteStatInfo decode_remote_inode(const Bytes& b, const std::string& id) {
+    bool large = (b.size() == 64 && std::memcmp(b.data(), "FFINOD03", 8) == 0);
+    bool socket_format = (b.size() == 72 && std::memcmp(b.data(), "FFINOD05", 8) == 0);
+    bool flagged = (b.size() == 72 && std::memcmp(b.data(), "FFINOD04", 8) == 0) || socket_format;
+    bool extended = flagged || large || (b.size() == 64 && std::memcmp(b.data(), "FFINOD02", 8) == 0);
+    bool v1 = (b.size() == 48 && std::memcmp(b.data(), "FFINOD01", 8) == 0);
+    if (!extended && !v1) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote inode record", false);
+    }
+    uint64_t type = load_le_u64(b.data() + 8, 4);
+    uint64_t encoded_mode = load_le_u64(b.data() + 12, 4);
+    bool xattrs = (encoded_mode & 0x80000000U) != 0;
+    uint64_t mode = encoded_mode & ~uint64_t(0x80000000U);
+    if (!((type == 1 || type == 2 || type == 3 || type == 4 || type == 5 || (socket_format && type == 6)) &&
+          mode <= supported_mode_bits)) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "unsupported remote inode attributes", false);
+    }
+    RemoteStatInfo n;
+    n.inode_id = id;
+    n.directory = (type == 2);
+    n.symlink = (type == 3);
+    n.chunked = (type == 4);
+    n.fifo = (type == 5);
+    n.socket = (type == 6);
+    n.xattrs = xattrs;
+    n.mode = static_cast<uint32_t>(mode);
+    n.links = load_le_u64(b.data() + 16, 8);
+    n.size = load_le_u64(b.data() + 24, 8);
+    n.modified_ns = load_le_u64(b.data() + 32, 8);
+    n.changed_ns = load_le_u64(b.data() + 40, 8);
+    if (n.size > maximum_file_bytes ||
+        !(flagged ? (n.size <= legacy_file_bytes || n.chunked)
+                  : large ? (n.chunked && n.size > legacy_file_bytes)
+                          : (n.size <= legacy_file_bytes))) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote inode size/version", false);
+    }
+    if (flagged) {
+        n.flags = static_cast<uint32_t>(load_le_u64(b.data() + 64, 4));
+        if (load_le_u64(b.data() + 68, 4) != 0 || (n.flags & ~supported_file_flags) != 0) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "unsupported remote inode flags", false);
+        }
+    }
+    n.accessed_ns = extended ? load_le_u64(b.data() + 48, 8) : n.modified_ns;
+    n.birth_ns = extended ? load_le_u64(b.data() + 56, 8) : n.changed_ns;
+    if (n.accessed_ns > static_cast<uint64_t>(INT64_MAX) || n.birth_ns > static_cast<uint64_t>(INT64_MAX)) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote inode timestamp out of range", false);
+    }
+    if (n.links == 0 || (n.directory && (n.links < 2 || n.size != 0)) ||
+        (n.fifo && (n.directory || n.symlink || n.socket || n.chunked || n.size != 0)) ||
+        (n.socket && (n.directory || n.symlink || n.fifo || n.chunked || n.size != 0))) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote inode state", false);
+    }
+    return n;
+}
+
+struct ParsedTreeNode {
+    std::string key;
+    ObjectId value_id{};
+    ObjectId left_id{};
+    ObjectId right_id{};
+};
+
+ParsedTreeNode decode_tree_node(const Bytes& raw) {
+    if (raw.size() < 108 || std::memcmp(raw.data(), "FFTRNO01", 8) != 0) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote FFTRNO01 tree node header", false);
+    }
+    uint64_t key_len = load_le_u64(raw.data() + 8, 4);
+    if (key_len != raw.size() - 108 || key_len < kFsPrefix.size() || key_len > 1024) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote FFTRNO01 key length", false);
+    }
+    ParsedTreeNode node;
+    std::copy_n(raw.data() + 12, 32, node.value_id.begin());
+    if (node.value_id == ObjectId{}) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 tree node has zero value_id", false);
+    }
+    std::copy_n(raw.data() + 44, 32, node.left_id.begin());
+    std::copy_n(raw.data() + 76, 32, node.right_id.begin());
+    node.key.assign(reinterpret_cast<const char*>(raw.data() + 108), static_cast<size_t>(key_len));
+    if (!node.key.starts_with(kFsPrefix)) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 key outside namespace prefix", false);
+    }
+    return node;
+}
+
+std::optional<std::string> compute_prefix_upper_bound(std::string value) {
+    for (size_t i = value.size(); i > 0; --i) {
+        unsigned char c = static_cast<unsigned char>(value[i - 1]);
+        if (c != 255) {
+            value[i - 1] = static_cast<char>(c + 1);
+            value.resize(i);
+            return value;
+        }
+    }
+    return std::nullopt;
+}
+
+RevJson receipt_to_json_obj(const PublishReceipt& receipt) {
+    RevJson::Object rc;
+    rc["receipt_id"] = receipt.receipt_id;
+    rc["request_id"] = receipt.request_id;
+    rc["repository_id"] = receipt.repository_id;
+    rc["ref"] = receipt.ref;
+    rc["revision_id"] = rev_hex_encode(receipt.revision_id);
+    rc["manifest_id"] = rev_hex_encode(receipt.manifest_id);
+    rc["inventory_root"] = rev_hex_encode(receipt.inventory_root);
+    rc["generation"] = std::to_string(receipt.generation);
+    rc["durability"] = receipt.durability;
+    rc["committed_at"] = receipt.committed_at;
+    return RevJson(std::move(rc));
+}
+
+} // namespace
+
+RemoteTreeReader::RemoteTreeReader(RemoteRevisionProvider& remote, const ObjectId& revision_id)
+    : remote_(remote), revision_id_(revision_id) {
+    limits_ = remote_.negotiate_capabilities();
+    acquire_read_pin();
+    try {
+        Bytes rev_bytes = fetch_object(revision_id_);
+        if (rev_bytes.size() != 80 || std::memcmp(rev_bytes.data(), "FFREV001", 8) != 0) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote FFREV001 revision descriptor", false);
+        }
+        std::copy_n(rev_bytes.data() + 8, 32, manifest_id_.begin());
+        if (manifest_id_ == ObjectId{}) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote revision has empty manifest_id", false);
+        }
+        Bytes man_bytes = fetch_object(manifest_id_);
+        if (man_bytes.size() != 40 || std::memcmp(man_bytes.data(), "FFTREE01", 8) != 0) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote FFTREE01 tree manifest", false);
+        }
+        std::copy_n(man_bytes.data() + 8, 32, root_node_id_.begin());
+    } catch (...) {
+        if (!pin_id_.empty()) {
+            try {
+                remote_.release_pin(pin_id_);
+            } catch (...) {
+            }
+            pin_id_.clear();
+        }
+        throw;
+    }
+}
+
+RemoteTreeReader::~RemoteTreeReader() {
+    if (!pin_id_.empty()) {
+        try {
+            remote_.release_pin(pin_id_);
+        } catch (...) {
+        }
+        pin_id_.clear();
+    }
+}
+
+void RemoteTreeReader::acquire_read_pin() {
+    if (!pin_id_.empty()) {
+        try {
+            remote_.release_pin(pin_id_);
+        } catch (...) {
+        }
+        pin_id_.clear();
+    }
+    use_pin_scope_ = false;
+    next_renew_at_ = std::chrono::steady_clock::time_point::max();
+    try {
+        auto [pid, exp] = remote_.create_pin_with_expiry({revision_id_}, "mount_ro");
+        pin_id_ = std::move(pid);
+        use_pin_scope_ = true;
+        int64_t now_utc = static_cast<int64_t>(std::time(nullptr));
+        int64_t rem = exp ? (*exp - now_utc) : limits_.default_lease_seconds;
+        next_renew_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::max<int64_t>(1, rem / 2));
+    } catch (const RevisionServiceError& e) {
+        if (e.code != "STORAGE_READ_ONLY") throw;
+    }
+}
+
+void RemoteTreeReader::maybe_renew_pin() {
+    if (!use_pin_scope_ || pin_id_.empty()) return;
+    auto now_steady = std::chrono::steady_clock::now();
+    if (now_steady < next_renew_at_) return;
+    try {
+        auto exp = remote_.renew_pin_with_expiry(pin_id_);
+        int64_t now_utc = static_cast<int64_t>(std::time(nullptr));
+        int64_t rem = exp ? (*exp - now_utc) : limits_.default_lease_seconds;
+        next_renew_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::max<int64_t>(1, rem / 2));
+    } catch (const RevisionServiceError& e) {
+        if (e.code == "PIN_EXPIRED") {
+            acquire_read_pin();
+        } else {
+            throw;
+        }
+    }
+}
+
+Bytes RemoteTreeReader::fetch_object(const ObjectId& id) {
+    if (auto hit = remote_.read_cache().try_get(id)) {
+        ++stats_.cache_hits;
+        return *hit;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        maybe_renew_pin();
+        std::string scope_kind = use_pin_scope_ ? "pin" : "revision";
+        std::string scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
+        try {
+            Bytes data = remote_.get_object_scoped(scope_kind, scope_id, id);
+            ++stats_.remote_fetches;
+            return data;
+        } catch (const RevisionServiceError& e) {
+            if (use_pin_scope_ && e.code == "PIN_EXPIRED" && attempt == 0) {
+                acquire_read_pin();
+                continue;
+            }
+            throw;
+        }
+    }
+    throw RevisionServiceError(410, "PIN_EXPIRED", "remote read pin expired", true);
+}
+
+std::map<ObjectId, Bytes> RemoteTreeReader::fetch_objects_batch(const std::vector<ObjectId>& ids) {
+    std::map<ObjectId, Bytes> out;
+    std::vector<RevInventoryEntry> uncached;
+    std::set<ObjectId> seen;
+    for (const auto& id : ids) {
+        if (!seen.insert(id).second) continue;
+        if (auto hit = remote_.read_cache().try_get(id)) {
+            ++stats_.cache_hits;
+            out.emplace(id, std::move(*hit));
+        } else {
+            uncached.push_back({id, 0});
+        }
+    }
+    if (uncached.empty()) return out;
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        maybe_renew_pin();
+        std::string scope_kind = use_pin_scope_ ? "pin" : "revision";
+        std::string scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
+        try {
+            auto recs = remote_.batch_get_objects(scope_kind, scope_id, uncached, nullptr);
+            stats_.remote_fetches += recs.size();
+            for (auto& rec : recs) {
+                out.emplace(rec.object_id, std::move(rec.payload));
+            }
+            return out;
+        } catch (const RevisionServiceError& e) {
+            if (use_pin_scope_ && e.code == "PIN_EXPIRED" && attempt == 0) {
+                acquire_read_pin();
+                continue;
+            }
+            throw;
+        }
+    }
+    throw RevisionServiceError(410, "PIN_EXPIRED", "remote read pin expired during batch read", true);
+}
+
+std::optional<ObjectId> RemoteTreeReader::lookup_value_id(const std::string& key) {
+    constexpr size_t kMaxTreeDepth = 256;
+    ObjectId cur = root_node_id_;
+    std::optional<std::string> lower_bound;
+    std::optional<std::string> upper_bound;
+
+    for (size_t depth = 0; cur != ObjectId{}; ++depth) {
+        if (depth >= kMaxTreeDepth) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 tree depth exceeded limit", false);
+        }
+        ParsedTreeNode node = decode_tree_node(fetch_object(cur));
+        if ((lower_bound && node.key <= *lower_bound) || (upper_bound && node.key >= *upper_bound)) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 BST ordering violation", false);
+        }
+        if (key == node.key) return node.value_id;
+        if (key < node.key) {
+            upper_bound = std::move(node.key);
+            cur = node.left_id;
+        } else {
+            lower_bound = std::move(node.key);
+            cur = node.right_id;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<Bytes> RemoteTreeReader::lookup_bytes(const std::string& key) {
+    auto vid = lookup_value_id(key);
+    if (!vid) return std::nullopt;
+    return fetch_object(*vid);
+}
+
+std::vector<std::pair<std::string, ObjectId>> RemoteTreeReader::list_prefix(const std::string& prefix,
+                                                                            size_t max_entries) {
+    constexpr size_t kMaxTreeDepth = 256;
+    std::vector<std::pair<std::string, ObjectId>> results;
+    if (root_node_id_ == ObjectId{}) return results;
+    auto prefix_upper = compute_prefix_upper_bound(prefix);
+
+    struct Frame {
+        bool emit = false;
+        ObjectId node_id{};
+        size_t depth = 0;
+        std::optional<std::string> lower;
+        std::optional<std::string> upper;
+        std::string emit_key;
+        ObjectId emit_val{};
+    };
+    std::vector<Frame> stack;
+    stack.push_back(Frame{false, root_node_id_, 0, std::nullopt, std::nullopt, {}, {}});
+
+    while (!stack.empty()) {
+        Frame f = std::move(stack.back());
+        stack.pop_back();
+        if (f.emit) {
+            if (results.size() >= max_entries) {
+                throw std::runtime_error("remote prefix listing exceeded maximum entry limit");
+            }
+            results.emplace_back(std::move(f.emit_key), f.emit_val);
+            continue;
+        }
+        if (f.node_id == ObjectId{}) continue;
+        if (f.depth >= kMaxTreeDepth) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 tree depth exceeded limit", false);
+        }
+        ParsedTreeNode node = decode_tree_node(fetch_object(f.node_id));
+        if ((f.lower && node.key <= *f.lower) || (f.upper && node.key >= *f.upper)) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote FFTRNO01 BST ordering violation", false);
+        }
+        bool visit_right = (node.right_id != ObjectId{}) && (!prefix_upper || node.key < *prefix_upper);
+        bool in_range = (node.key >= prefix) && (!prefix_upper || node.key < *prefix_upper);
+        bool visit_left = (node.left_id != ObjectId{}) && (node.key > prefix);
+
+        // Push in reverse of in-order (right, self, left) so stack yields ascending lexicographical order.
+        if (visit_right) {
+            stack.push_back(Frame{false, node.right_id, f.depth + 1, node.key, f.upper, {}, {}});
+        }
+        if (in_range) {
+            stack.push_back(Frame{true, ObjectId{}, f.depth, std::nullopt, std::nullopt, node.key, node.value_id});
+        }
+        if (visit_left) {
+            stack.push_back(Frame{false, node.left_id, f.depth + 1, f.lower, node.key, {}, {}});
+        }
+    }
+    return results;
+}
+
+RemoteStatInfo RemoteTreeReader::read_inode(const std::string& inode_id) {
+    auto raw = lookup_bytes(kFsPrefix + "inode/" + inode_id);
+    if (!raw) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "missing remote inode object: " + inode_id, false);
+    }
+    return decode_remote_inode(*raw, inode_id);
+}
+
+std::string RemoteTreeReader::resolve_path(const std::string& path, bool follow_final) {
+    auto root_raw = lookup_bytes(kFsPrefix + "root");
+    if (!root_raw) {
+        throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote revision has uninitialized filesystem root", false);
+    }
+    std::vector<std::string> stack{decode_inode_ref(*root_raw)};
+    auto names = split_remote_path(path);
+    std::deque<std::string> pending(names.begin(), names.end());
+
+    unsigned follows = 0;
+    size_t expanded = 0;
+    while (!pending.empty()) {
+        std::string name = std::move(pending.front());
+        pending.pop_front();
+        const std::string& cur_dir = stack.back();
+        if (!read_inode(cur_dir).directory) {
+            throw std::system_error(ENOTDIR, std::generic_category(), "path component is not a directory");
+        }
+        if (name == ".") continue;
+        if (name == "..") {
+            if (stack.size() > 1) stack.pop_back();
+            continue;
+        }
+        auto child_raw = lookup_bytes(kFsPrefix + "entry/" + cur_dir + "/" + name);
+        if (!child_raw) {
+            throw std::system_error(ENOENT, std::generic_category(), "path not found: " + path);
+        }
+        std::string child_id = decode_inode_ref(*child_raw);
+        RemoteStatInfo n = read_inode(child_id);
+        if (n.symlink && (follow_final || !pending.empty())) {
+            if (++follows > 40) {
+                throw std::system_error(ELOOP, std::generic_category(), "too many symbolic links");
+            }
+            auto target_raw = lookup_bytes(kFsPrefix + "content/" + child_id);
+            if (!target_raw || target_raw->size() != n.size) {
+                throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote symlink target missing or size mismatch", false);
+            }
+            std::string target(reinterpret_cast<const char*>(target_raw->data()), target_raw->size());
+            auto parts = split_remote_symlink_target(target);
+            expanded += target.size();
+            if (expanded > 65536) {
+                throw std::runtime_error("symlink expansion limit");
+            }
+            if (target[0] == '/') stack.resize(1);
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+                pending.push_front(*it);
+            }
+        } else {
+            stack.push_back(std::move(child_id));
+        }
+    }
+    return stack.back();
+}
+
+std::vector<std::string> RemoteTreeReader::list_dir(const std::string& path) {
+    std::string dir_id = resolve_path(path, true);
+    RemoteStatInfo info = read_inode(dir_id);
+    if (!info.directory) {
+        throw std::system_error(ENOTDIR, std::generic_category(), "not a directory: " + path);
+    }
+    std::string entry_pfx = kFsPrefix + "entry/" + dir_id + "/";
+    auto entries = list_prefix(entry_pfx);
+    std::vector<std::string> names;
+    names.reserve(entries.size());
+    for (const auto& [k, _] : entries) {
+        names.push_back(k.substr(entry_pfx.size()));
+    }
+    return names;
+}
+
+RemoteStatInfo RemoteTreeReader::stat(const std::string& path, bool follow_final) {
+    std::string id = resolve_path(path, follow_final);
+    RemoteStatInfo info = read_inode(id);
+    if (info.symlink && !follow_final) {
+        auto target_raw = lookup_bytes(kFsPrefix + "content/" + id);
+        if (!target_raw || target_raw->size() != info.size) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote symlink target missing or size mismatch", false);
+        }
+        info.symlink_target.assign(reinterpret_cast<const char*>(target_raw->data()), target_raw->size());
+    }
+    return info;
+}
+
+Bytes RemoteTreeReader::read_file(const std::string& path,
+                                  uint64_t offset,
+                                  std::optional<uint64_t> length,
+                                  size_t max_bytes) {
+    std::string id = resolve_path(path, true);
+    RemoteStatInfo info = read_inode(id);
+    if (info.directory) {
+        throw std::system_error(EISDIR, std::generic_category(), "cannot read directory as file: " + path);
+    }
+    if (info.symlink || info.fifo || info.socket) {
+        throw std::system_error(EINVAL, std::generic_category(), "not a regular file: " + path);
+    }
+    if (offset >= info.size) return {};
+    uint64_t available = info.size - offset;
+    uint64_t to_read = length ? std::min(*length, available) : available;
+    if (to_read == 0) return {};
+    if (to_read > max_bytes) {
+        throw std::runtime_error("remote read size (" + std::to_string(to_read) +
+                                 " bytes) exceeds limit (" + std::to_string(max_bytes) +
+                                 " bytes); pass --offset and --length");
+    }
+
+    if (!info.chunked) {
+        auto data = lookup_bytes(kFsPrefix + "content/" + info.inode_id);
+        if (!data || data->size() != info.size) {
+            throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote inline file content missing or size mismatch", false);
+        }
+        return Bytes(data->begin() + static_cast<std::ptrdiff_t>(offset),
+                     data->begin() + static_cast<std::ptrdiff_t>(offset + to_read));
+    }
+
+    const uint64_t first_chunk = offset / file_chunk_bytes;
+    const uint64_t last_chunk = (offset + to_read - 1) / file_chunk_bytes;
+    const std::string chunk_pfx = kFsPrefix + "chunk/" + info.inode_id + "/";
+
+    std::map<uint64_t, ObjectId> chunk_oids;
+    std::vector<ObjectId> oids_to_fetch;
+    for (uint64_t idx = first_chunk; idx <= last_chunk; ++idx) {
+        auto vid = lookup_value_id(chunk_pfx + remote_chunk_suffix(idx));
+        if (vid) {
+            chunk_oids.emplace(idx, *vid);
+            oids_to_fetch.push_back(*vid);
+        }
+    }
+
+    std::map<ObjectId, Bytes> fetched;
+    if (!oids_to_fetch.empty()) {
+        fetched = fetch_objects_batch(oids_to_fetch);
+    }
+
+    Bytes result(static_cast<size_t>(to_read), 0);
+    for (uint64_t at = offset; at < offset + to_read;) {
+        uint64_t idx = at / file_chunk_bytes;
+        uint64_t start = at % file_chunk_bytes;
+        uint64_t part = std::min(file_chunk_bytes - start, offset + to_read - at);
+        if (auto it = chunk_oids.find(idx); it != chunk_oids.end()) {
+            const uint64_t max_chunk_len = std::min<uint64_t>(file_chunk_bytes, info.size - idx * file_chunk_bytes);
+            auto fit = fetched.find(it->second);
+            if (fit == fetched.end() || fit->second.empty() || fit->second.size() > max_chunk_len) {
+                throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid or missing remote file chunk", false);
+            }
+            const Bytes& chunk = fit->second;
+            if (start < chunk.size()) {
+                uint64_t copy_n = std::min<uint64_t>(part, chunk.size() - start);
+                std::copy_n(chunk.begin() + static_cast<std::ptrdiff_t>(start),
+                            static_cast<std::ptrdiff_t>(copy_n),
+                            result.begin() + static_cast<std::ptrdiff_t>(at - offset));
+            }
+        }
+        at += part;
+    }
+    return result;
+}
+
 bool is_remote_revision_command(const std::string& command) {
-    return command == "fs-publish" || command == "fs-pull" ||
-           command == "fs-hydrate" || command == "fs-remote-refs";
+    return command == "fs-publish" || command == "fs-pull" || command == "fs-hydrate" ||
+           command == "fs-remote-set" || command == "fs-remote-list" || command == "fs-remote-remove" ||
+           command == "fs-remote-status" || command == "fs-remote-refs" ||
+           command == "fs-remote-history" || command == "fs-remote-receipt" ||
+           command == "fs-remote-ls" || command == "fs-remote-stat" || command == "fs-remote-cat";
 }
 
 std::string run_remote_revision_command(Container& container,
@@ -1440,8 +2169,12 @@ std::string run_remote_revision_command(Container& container,
     const std::string& op = args[0];
 
     std::vector<std::string> positional;
+    std::string remote_name;
+    bool has_remote_flag = false;
     std::string endpoint;
+    bool has_endpoint_flag = false;
     std::string repo_id;
+    bool has_repo_id_flag = false;
     std::string token;
     bool has_token = false;
     bool has_token_env = false;
@@ -1450,6 +2183,15 @@ std::string run_remote_revision_command(Container& container,
     std::string idempotency_key;
     std::string fork_world;
     std::string prefix;
+    bool by_id = false;
+    bool lstat_mode = false;
+    std::optional<uint64_t> offset;
+    std::optional<uint64_t> length;
+    std::optional<uint64_t> limit;
+    std::string cursor;
+    std::string receipt_id;
+    std::string receipt_ref;
+    std::string receipt_request_id;
 
     auto next_val = [&](size_t& i, const std::string& flag) -> const std::string& {
         if (i + 1 >= args.size()) {
@@ -1458,19 +2200,35 @@ std::string run_remote_revision_command(Container& container,
         return args[++i];
     };
 
+    const bool is_local_remote_mgmt =
+        (op == "fs-remote-set" || op == "fs-remote-list" || op == "fs-remote-remove");
+
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
-        if (a == "--endpoint") {
-            if (!endpoint.empty()) throw std::runtime_error("duplicate --endpoint flag");
+        if (a == "--remote") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--remote is not valid for " + op);
+            if (has_remote_flag) throw std::runtime_error("duplicate --remote flag");
+            remote_name = next_val(i, a);
+            has_remote_flag = true;
+        } else if (a == "--endpoint") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--endpoint is not valid for " + op);
+            if (has_endpoint_flag) throw std::runtime_error("duplicate --endpoint flag");
             endpoint = next_val(i, a);
+            has_endpoint_flag = true;
         } else if (a == "--repo-id") {
-            if (!repo_id.empty()) throw std::runtime_error("duplicate --repo-id flag");
+            if (op == "fs-remote-list" || op == "fs-remote-remove") {
+                throw std::runtime_error("--repo-id is not valid for " + op);
+            }
+            if (has_repo_id_flag) throw std::runtime_error("duplicate --repo-id flag");
             repo_id = next_val(i, a);
+            has_repo_id_flag = true;
         } else if (a == "--token") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--token is not valid for " + op);
             if (has_token || has_token_env) throw std::runtime_error("duplicate token flag");
             token = next_val(i, a);
             has_token = true;
         } else if (a == "--token-env") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--token-env is not valid for " + op);
             if (!allow_token_env_flag) {
                 throw std::runtime_error("--token-env is not supported over RPC; use --token");
             }
@@ -1508,6 +2266,52 @@ std::string run_remote_revision_command(Container& container,
             if (op != "fs-remote-refs") throw std::runtime_error("--prefix is only valid for fs-remote-refs");
             if (!prefix.empty()) throw std::runtime_error("duplicate --prefix flag");
             prefix = next_val(i, a);
+        } else if (a == "--by-id") {
+            if (op != "fs-remote-history" && op != "fs-remote-ls" &&
+                op != "fs-remote-stat" && op != "fs-remote-cat") {
+                throw std::runtime_error("--by-id is not valid for " + op);
+            }
+            by_id = true;
+        } else if (a == "--lstat") {
+            if (op != "fs-remote-stat") throw std::runtime_error("--lstat is only valid for fs-remote-stat");
+            lstat_mode = true;
+        } else if (a == "--offset") {
+            if (op != "fs-remote-cat") throw std::runtime_error("--offset is only valid for fs-remote-cat");
+            if (offset) throw std::runtime_error("duplicate --offset flag");
+            const std::string& v = next_val(i, a);
+            auto parsed = rev_parse_u64_string(v);
+            if (!parsed) throw std::runtime_error("invalid --offset: " + v);
+            offset = *parsed;
+        } else if (a == "--length") {
+            if (op != "fs-remote-cat") throw std::runtime_error("--length is only valid for fs-remote-cat");
+            if (length) throw std::runtime_error("duplicate --length flag");
+            const std::string& v = next_val(i, a);
+            auto parsed = rev_parse_u64_string(v);
+            if (!parsed) throw std::runtime_error("invalid --length: " + v);
+            length = *parsed;
+        } else if (a == "--limit") {
+            if (op != "fs-remote-history") throw std::runtime_error("--limit is only valid for fs-remote-history");
+            if (limit) throw std::runtime_error("duplicate --limit flag");
+            const std::string& v = next_val(i, a);
+            auto parsed = rev_parse_u64_string(v);
+            if (!parsed || *parsed == 0 || *parsed > 256) throw std::runtime_error("invalid --limit (1..256): " + v);
+            limit = *parsed;
+        } else if (a == "--cursor") {
+            if (op != "fs-remote-history") throw std::runtime_error("--cursor is only valid for fs-remote-history");
+            if (!cursor.empty()) throw std::runtime_error("duplicate --cursor flag");
+            cursor = next_val(i, a);
+        } else if (a == "--receipt-id") {
+            if (op != "fs-remote-receipt") throw std::runtime_error("--receipt-id is only valid for fs-remote-receipt");
+            if (!receipt_id.empty()) throw std::runtime_error("duplicate --receipt-id flag");
+            receipt_id = next_val(i, a);
+        } else if (a == "--ref") {
+            if (op != "fs-remote-receipt") throw std::runtime_error("--ref is only valid for fs-remote-receipt");
+            if (!receipt_ref.empty()) throw std::runtime_error("duplicate --ref flag");
+            receipt_ref = next_val(i, a);
+        } else if (a == "--request-id") {
+            if (op != "fs-remote-receipt") throw std::runtime_error("--request-id is only valid for fs-remote-receipt");
+            if (!receipt_request_id.empty()) throw std::runtime_error("duplicate --request-id flag");
+            receipt_request_id = next_val(i, a);
         } else if (a.starts_with("--")) {
             throw std::runtime_error("unknown flag: " + a);
         } else {
@@ -1515,13 +2319,79 @@ std::string run_remote_revision_command(Container& container,
         }
     }
 
-    if (endpoint.empty()) {
-        throw std::runtime_error(op + " requires --endpoint URL");
-    }
-    if (allow_token_env_flag && !has_token && !has_token_env) {
-        if (const char* env_tok = std::getenv("FORKFS_REVISION_TOKEN"); env_tok && *env_tok != '\0') {
-            token = env_tok;
+    // Local named remote profile management (never stores bearer tokens).
+    if (op == "fs-remote-set") {
+        if (positional.size() != 2) {
+            throw std::runtime_error("fs-remote-set requires NAME and ENDPOINT");
         }
+        (void)rev_parse_http_endpoint(positional[1]);
+        RemoteProfile prof = container.set_remote(positional[0], positional[1], repo_id);
+        RevJson::Object out;
+        out["name"] = prof.name;
+        out["endpoint"] = prof.endpoint;
+        out["repository_id"] = prof.repository_id;
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+    if (op == "fs-remote-list") {
+        if (!positional.empty()) {
+            throw std::runtime_error("fs-remote-list takes no positional arguments");
+        }
+        auto remotes = container.list_remotes();
+        RevJson::Array arr;
+        arr.reserve(remotes.size());
+        for (const auto& r : remotes) {
+            RevJson::Object item;
+            item["name"] = r.name;
+            item["endpoint"] = r.endpoint;
+            item["repository_id"] = r.repository_id;
+            arr.emplace_back(std::move(item));
+        }
+        RevJson::Object out;
+        out["remotes"] = RevJson(std::move(arr));
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+    if (op == "fs-remote-remove") {
+        if (positional.size() != 1) {
+            throw std::runtime_error("fs-remote-remove requires NAME");
+        }
+        container.remove_remote(positional[0]);
+        RevJson::Object out;
+        out["removed"] = true;
+        out["name"] = positional[0];
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+
+    // Resolve remote profile -> explicit flags -> environment fallbacks -> container repository_id.
+    if (has_remote_flag && has_endpoint_flag) {
+        throw std::runtime_error(op + " accepts either --remote NAME or --endpoint URL, not both");
+    }
+    if (has_remote_flag) {
+        auto prof = container.get_remote(remote_name);
+        if (!prof) {
+            throw std::runtime_error("remote not found: " + remote_name);
+        }
+        endpoint = prof->endpoint;
+        if (!has_repo_id_flag) repo_id = prof->repository_id;
+    }
+    if (allow_token_env_flag) {
+        if (endpoint.empty()) {
+            if (const char* env_ep = std::getenv("FORKFS_REVISION_ENDPOINT"); env_ep && *env_ep != '\0') {
+                endpoint = env_ep;
+            }
+        }
+        if (repo_id.empty()) {
+            if (const char* env_repo = std::getenv("FORKFS_REVISION_REPO"); env_repo && *env_repo != '\0') {
+                repo_id = env_repo;
+            }
+        }
+        if (!has_token && !has_token_env) {
+            if (const char* env_tok = std::getenv("FORKFS_REVISION_TOKEN"); env_tok && *env_tok != '\0') {
+                token = env_tok;
+            }
+        }
+    }
+    if (endpoint.empty()) {
+        throw std::runtime_error(op + " requires --remote NAME or --endpoint URL");
     }
     if (repo_id.empty()) {
         repo_id = container.repository_id();
@@ -1533,6 +2403,26 @@ std::string run_remote_revision_command(Container& container,
     cfg.bearer_token = std::move(token);
 
     RemoteRevisionProvider remote(std::move(cfg));
+
+    auto resolve_selector = [&](const std::string& sel) -> ObjectId {
+        if (by_id) {
+            auto parsed = rev_hex_decode_32(sel);
+            if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + sel);
+            return *parsed;
+        }
+        auto head = remote.resolve_ref(sel);
+        if (!head) {
+            throw RevisionServiceError(404, "NOT_FOUND", "remote ref not found: " + sel, false);
+        }
+        return head->revision_id;
+    };
+
+    if (op == "fs-remote-status") {
+        if (!positional.empty()) {
+            throw std::runtime_error("fs-remote-status takes no positional arguments");
+        }
+        return rev_serialize_json(remote.get_capabilities_json()) + "\n";
+    }
 
     if (op == "fs-remote-refs") {
         if (!positional.empty()) {
@@ -1557,6 +2447,129 @@ std::string run_remote_revision_command(Container& container,
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
 
+    if (op == "fs-remote-history") {
+        if (positional.size() != 1) {
+            throw std::runtime_error("fs-remote-history requires REF (or REVISION_ID with --by-id)");
+        }
+        ObjectId tip = resolve_selector(positional[0]);
+        auto page = remote.get_ancestry_page(tip, static_cast<size_t>(limit.value_or(64)), cursor);
+        RevJson::Array arr;
+        arr.reserve(page.items.size());
+        for (const auto& item : page.items) {
+            RevJson::Object e;
+            e["revision_id"] = rev_hex_encode(item.revision_id);
+            if (item.manifest_id != ObjectId{}) e["manifest_id"] = rev_hex_encode(item.manifest_id);
+            if (item.parent_revision_id != ObjectId{}) {
+                e["parent_revision_id"] = rev_hex_encode(item.parent_revision_id);
+            } else {
+                e["parent_revision_id"] = RevJson(nullptr);
+            }
+            e["source_sequence"] = std::to_string(item.source_sequence);
+            e["object_count"] = std::to_string(item.object_count);
+            e["payload_bytes"] = std::to_string(item.payload_bytes);
+            if (!item.verified_at.empty()) e["verified_at"] = item.verified_at;
+            arr.emplace_back(std::move(e));
+        }
+        RevJson::Object out;
+        out["tip_revision_id"] = rev_hex_encode(tip);
+        out["items"] = RevJson(std::move(arr));
+        if (page.next_cursor.empty()) {
+            out["next_cursor"] = RevJson(nullptr);
+        } else {
+            out["next_cursor"] = page.next_cursor;
+        }
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+
+    if (op == "fs-remote-receipt") {
+        if (!positional.empty()) {
+            throw std::runtime_error("fs-remote-receipt takes no positional arguments");
+        }
+        bool by_rcpt = !receipt_id.empty();
+        bool by_req = !receipt_ref.empty() || !receipt_request_id.empty();
+        if (by_rcpt == by_req) {
+            throw std::runtime_error("fs-remote-receipt requires either --receipt-id ID or (--ref REF --request-id ID)");
+        }
+        std::optional<PublishReceipt> rc;
+        if (by_rcpt) {
+            rc = remote.get_receipt_by_id(receipt_id);
+        } else {
+            if (receipt_ref.empty() || receipt_request_id.empty()) {
+                throw std::runtime_error("fs-remote-receipt requires both --ref and --request-id");
+            }
+            rc = remote.get_receipt_by_request(receipt_ref, receipt_request_id);
+        }
+        if (!rc) {
+            throw RevisionServiceError(404, "NOT_FOUND", "remote publish receipt not found", false);
+        }
+        return rev_serialize_json(receipt_to_json_obj(*rc)) + "\n";
+    }
+
+    if (op == "fs-remote-ls") {
+        if (positional.size() != 2) {
+            throw std::runtime_error("fs-remote-ls requires REF_OR_REV and PATH");
+        }
+        ObjectId rev_id = resolve_selector(positional[0]);
+        RemoteTreeReader reader(remote, rev_id);
+        auto names = reader.list_dir(positional[1]);
+        std::string out;
+        const size_t max_out = allow_token_env_flag ? (16 * 1024 * 1024) : (768 * 1024);
+        for (const auto& name : names) {
+            if (out.size() + name.size() + 1 > max_out) {
+                throw std::runtime_error("remote directory listing exceeds maximum output size");
+            }
+            out += name;
+            out += '\n';
+        }
+        return out;
+    }
+
+    if (op == "fs-remote-stat") {
+        if (positional.size() != 2) {
+            throw std::runtime_error("fs-remote-stat requires REF_OR_REV and PATH");
+        }
+        ObjectId rev_id = resolve_selector(positional[0]);
+        RemoteTreeReader reader(remote, rev_id);
+        auto n = reader.stat(positional[1], !lstat_mode);
+        auto st = reader.stats();
+        RevJson::Object out;
+        out["revision_id"] = rev_hex_encode(rev_id);
+        out["inode_id"] = n.inode_id;
+        out["directory"] = n.directory;
+        out["symlink"] = n.symlink;
+        out["chunked"] = n.chunked;
+        out["fifo"] = n.fifo;
+        out["socket"] = n.socket;
+        out["mode"] = std::to_string(n.mode);
+        out["links"] = std::to_string(n.links);
+        out["size"] = std::to_string(n.size);
+        out["flags"] = std::to_string(n.flags);
+        out["modified_ns"] = std::to_string(n.modified_ns);
+        out["changed_ns"] = std::to_string(n.changed_ns);
+        out["accessed_ns"] = std::to_string(n.accessed_ns);
+        out["birth_ns"] = std::to_string(n.birth_ns);
+        if (n.symlink && lstat_mode) {
+            out["symlink_target"] = n.symlink_target;
+        }
+        RevJson::Object cache_obj;
+        cache_obj["remote_fetches"] = std::to_string(st.remote_fetches);
+        cache_obj["cache_hits"] = std::to_string(st.cache_hits);
+        out["cache_stats"] = RevJson(std::move(cache_obj));
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+
+    if (op == "fs-remote-cat") {
+        if (positional.size() != 2) {
+            throw std::runtime_error("fs-remote-cat requires REF_OR_REV and PATH");
+        }
+        ObjectId rev_id = resolve_selector(positional[0]);
+        RemoteTreeReader reader(remote, rev_id);
+        // Keep RPC responses strictly below the 1 MiB RPC frame cap; CLI allows up to 16 MiB per read.
+        const size_t max_bytes = allow_token_env_flag ? (16 * 1024 * 1024) : (512 * 1024);
+        Bytes data = reader.read_file(positional[1], offset.value_or(0), length, max_bytes);
+        return std::string(reinterpret_cast<const char*>(data.data()), data.size());
+    }
+
     if (op == "fs-publish") {
         if (positional.size() != 2) {
             throw std::runtime_error("fs-publish requires REVISION_NAME and REF");
@@ -1573,8 +2586,8 @@ std::string run_remote_revision_command(Container& container,
     // fs-pull or fs-hydrate
     if (positional.size() != 2) {
         throw std::runtime_error(op + " requires " +
-                                    (op == "fs-pull" ? "REF" : "REVISION_ID") +
-                                    " and LOCAL_REVISION_NAME");
+                                 (op == "fs-pull" ? "REF" : "REVISION_ID") +
+                                 " and LOCAL_REVISION_NAME");
     }
     LocalRevisionProvider local(container);
     PullOptions opts;

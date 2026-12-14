@@ -438,4 +438,93 @@ std::vector<std::pair<std::string,std::array<unsigned char,32>>> Container::list
     }
     return out;
 }
+
+namespace {
+void validate_remote_name(const std::string& name) {
+    require(!name.empty() && name.size() <= 64 && name != "." && name != ".." &&
+            std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            }),
+            "invalid remote name");
+}
+
+std::string normalize_remote_endpoint(std::string ep) {
+    while (!ep.empty() && ep.back() == '/') ep.pop_back();
+    require(!ep.empty() && ep.size() <= 1024, "invalid remote endpoint length");
+    require(ep.starts_with("http://") || ep.starts_with("https://"),
+            "remote endpoint must start with http:// or https://");
+    for (unsigned char c : ep) {
+        require(c > 0x20 && c < 0x7f && c != '?' && c != '#',
+                "remote endpoint contains invalid characters");
+    }
+    size_t scheme_end = ep.find("://") + 3;
+    require(scheme_end < ep.size() && ep[scheme_end] != '/', "remote endpoint missing host");
+    size_t path_pos = ep.find('/', scheme_end);
+    std::string authority = (path_pos == std::string::npos) ? ep.substr(scheme_end) : ep.substr(scheme_end, path_pos - scheme_end);
+    require(authority.find('@') == std::string::npos, "remote endpoint must not contain userinfo credentials");
+    return ep;
+}
+
+void validate_remote_repo_id(const std::string& repo_id) {
+    require(repo_id.size() == 32 &&
+            std::all_of(repo_id.begin(), repo_id.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }),
+            "remote repository_id must be 32 lowercase hex characters");
+}
+
+RemoteProfile decode_remote_profile(const std::string& name, const std::vector<unsigned char>& raw) {
+    std::string s(raw.begin(), raw.end());
+    require(s.size() >= 10 && s.starts_with("FFREM001\n"), "corrupt remote profile record");
+    size_t nl = s.find('\n', 9);
+    require(nl != std::string::npos, "corrupt remote profile record");
+    std::string ep = normalize_remote_endpoint(s.substr(9, nl - 9));
+    std::string rid = s.substr(nl + 1);
+    require(rid.find('\n') == std::string::npos, "corrupt remote profile record");
+    validate_remote_repo_id(rid);
+    return RemoteProfile{name, std::move(ep), std::move(rid)};
+}
+} // namespace
+
+RemoteProfile Container::set_remote(const std::string& name, const std::string& endpoint, const std::string& repository_id) {
+    validate_remote_name(name);
+    std::string ep = normalize_remote_endpoint(endpoint);
+    std::string rid = repository_id.empty() ? id_ : repository_id;
+    validate_remote_repo_id(rid);
+    std::string encoded = "FFREM001\n" + ep + "\n" + rid;
+    std::vector<unsigned char> payload(encoded.begin(), encoded.end());
+    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    std::lock_guard lock(mutex_);
+    journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
+    return RemoteProfile{name, std::move(ep), std::move(rid)};
+}
+
+void Container::remove_remote(const std::string& name) {
+    validate_remote_name(name);
+    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    std::lock_guard lock(mutex_);
+    require(journal_->contains(key), "remote not found");
+    journal_->transact(journal_->sequence(), {{key, std::nullopt}});
+}
+
+std::optional<RemoteProfile> Container::get_remote(const std::string& name) const {
+    validate_remote_name(name);
+    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    std::lock_guard lock(mutex_);
+    if (!journal_->contains(key)) return std::nullopt;
+    return decode_remote_profile(name, journal_->get(key));
+}
+
+std::vector<RemoteProfile> Container::list_remotes() const {
+    const std::string pfx = std::string("\0forkfs-history/", 16) + "remote/";
+    std::lock_guard lock(mutex_);
+    std::vector<RemoteProfile> out;
+    for (const auto& key : journal_->keys(pfx)) {
+        std::string name = key.substr(pfx.size());
+        validate_remote_name(name);
+        out.push_back(decode_remote_profile(name, journal_->get(key)));
+    }
+    return out;
+}
 }
