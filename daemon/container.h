@@ -7,6 +7,7 @@
 #include <set>
 #include <thread>
 #include <chrono>
+#include <optional>
 #include <tuple>
 #include "gc.h"
 #include "journal.h"
@@ -14,6 +15,12 @@
 namespace forkfs {
 class AllocationCache;
 class TreeHeightCache;
+struct RemoteProfile {
+    std::string name;
+    std::string endpoint;
+    std::string repository_id;
+};
+
 // Exclusive container owner; named-object journal is an experimental transaction profile.
 class Container {
 public:
@@ -56,6 +63,13 @@ public:
     std::string acquire_publish_pin(const std::array<unsigned char,32>& revision_id);
     void release_publish_pin(const std::string& pin_id);
     std::vector<std::pair<std::string,std::array<unsigned char,32>>> list_publish_pins() const;
+
+    // Named remote Revision Service profiles (`\0forkfs-history/remote/<name>`).
+    // Only non-secret routing metadata (endpoint URL + repository_id) is persisted; tokens are never stored.
+    RemoteProfile set_remote(const std::string& name, const std::string& endpoint, const std::string& repository_id = "");
+    void remove_remote(const std::string& name);
+    std::optional<RemoteProfile> get_remote(const std::string& name) const;
+    std::vector<RemoteProfile> list_remotes() const;
 private:
     uint64_t metadata_prepare_ns_=0;
     friend class Namespace;

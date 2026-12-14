@@ -167,6 +167,8 @@ class MockRevisionServiceState:
         self.revisions = {}  # (repo, rev_hex) -> dict
         self.inventory_nodes = {}  # (repo, rev_hex) -> {node_hex: bytes}
         self.refs = {}  # (repo, ref_name) -> dict
+        self.receipts_by_id = {}  # (repo, receipt_id) -> dict
+        self.receipts_by_req = {}  # (repo, ref_name, request_id) -> dict
         self.upload_idempotency = {}  # (repo, ikey) -> upload_id
         self.pack_idempotency = {}  # (repo, uid, ikey) -> body_sha256
         self.cas_idempotency = {}  # (repo, ref_name, ikey) -> response dict
@@ -226,11 +228,11 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_error_json(self, status: int, code: str, message: str, retryable: bool = False):
-        self._send_json(
-            status,
-            {"error": {"code": code, "message": message, "retryable": retryable}},
-        )
+    def _send_error_json(self, status: int, code: str, message: str, retryable: bool = False, details=None):
+        err = {"code": code, "message": message, "retryable": retryable}
+        if details is not None:
+            err["details"] = details
+        self._send_json(status, {"error": err})
 
     def _check_auth(self) -> bool:
         auth = self.headers.get("Authorization", "")
@@ -365,6 +367,25 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     self._send_error_json(404, "NOT_FOUND", "ref not found")
                     return
                 self._send_json(200, ref)
+                return
+
+            if rest == "receipts":
+                ref_name = qs.get("ref", [""])[0]
+                req_id = qs.get("request_id", [""])[0]
+                rc = st.receipts_by_req.get((repo, ref_name, req_id))
+                if not rc:
+                    self._send_error_json(404, "NOT_FOUND", "receipt not found")
+                    return
+                self._send_json(200, rc)
+                return
+
+            if rest.startswith("receipts/"):
+                rid = urllib.parse.unquote(rest[len("receipts/") :])
+                rc = st.receipts_by_id.get((repo, rid))
+                if not rc:
+                    self._send_error_json(404, "NOT_FOUND", "receipt not found")
+                    return
+                self._send_json(200, rc)
                 return
 
             if rest.startswith("revisions/"):
@@ -624,6 +645,7 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                         "REF_CONFLICT",
                         f"expected generation {exp_gen}, actual {cur_gen}",
                         retryable=False,
+                        details={"current_ref": cur} if cur else None,
                     )
                     return
 
@@ -656,6 +678,8 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     "committed_at": "2026-12-13T00:00:01Z",
                 }
                 st.refs[(repo, ref_name)] = ref_obj
+                st.receipts_by_id[(repo, receipt["receipt_id"])] = receipt
+                st.receipts_by_req[(repo, ref_name, receipt["request_id"])] = receipt
                 resp_obj = {"ref": ref_obj, "receipt": receipt}
                 if ikey:
                     st.cas_idempotency[(repo, ref_name, ikey)] = resp_obj
@@ -1353,10 +1377,173 @@ def main():
                 run([forkfsd, "request", sock_c, "fs-cat", "/docs/v4.txt", "--world", "rpc-work"]).stdout
                 == f_v4.read_bytes()
             )
+
+            # 9. Named remotes, inspection commands, and zero-hydration remote read (CLI + RPC)!
+            r_set = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_c,
+                        "fs-remote-set",
+                        "origin",
+                        endpoint,
+                        "--repo-id",
+                        shared_repo_id,
+                    ]
+                ).stdout
+            )
+            assert r_set["name"] == "origin" and r_set["repository_id"] == shared_repo_id, r_set
+            r_list = json.loads(run([forkfsd, "request", sock_c, "fs-remote-list"]).stdout)
+            assert len(r_list["remotes"]) == 1 and r_list["remotes"][0]["name"] == "origin", r_list
+
+            st_caps = json.loads(
+                run([forkfsd, "request", sock_c, "fs-remote-status", "--remote", "origin", "--token", TOKEN]).stdout
+            )
+            assert st_caps["protocol"] == "forkfs.revision-service/1" and st_caps["storage"]["state"] == "ready"
+
+            ls_rpc = run(
+                [forkfsd, "request", sock_c, "fs-remote-ls", "rpc-branch", "/docs", "--remote", "origin", "--token", TOKEN]
+            ).stdout.decode().splitlines()
+            assert "v4.txt" in ls_rpc, ls_rpc
+
+            cat_rpc = run(
+                [forkfsd, "request", sock_c, "fs-remote-cat", "rpc-branch", "/docs/v4.txt", "--remote", "origin", "--token", TOKEN]
+            ).stdout
+            assert cat_rpc == f_v4.read_bytes(), cat_rpc
+
+            rcpt_rpc = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_c,
+                        "fs-remote-receipt",
+                        "--receipt-id",
+                        rpc_pub["receipt"]["receipt_id"],
+                        "--remote",
+                        "origin",
+                        "--token",
+                        TOKEN,
+                    ]
+                ).stdout
+            )
+            assert rcpt_rpc["revision_id"] == v4_id, rcpt_rpc
         finally:
             for p in (proc_a, proc_c):
                 p.terminate()
                 p.wait(timeout=10)
+
+        # 10. Zero-hydration CLI inspection on a completely empty fresh container (0 local revisions!)
+        repo_zero = str(tmp / "repo_zero")
+        run([forkfsd, "init", repo_zero])
+        run([forkfsd, "fs-remote-set", repo_zero, "upstream", endpoint, "--repo-id", shared_repo_id])
+
+        env_tok2 = os.environ.copy()
+        env_tok2["FORKFS_REVISION_TOKEN"] = TOKEN
+
+        hist1 = json.loads(
+            run(
+                [forkfsd, "fs-remote-history", repo_zero, "main", "--remote", "upstream", "--limit", "1"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(hist1["items"]) == 1 and hist1["next_cursor"], hist1
+        hist2 = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-remote-history",
+                    repo_zero,
+                    "main",
+                    "--remote",
+                    "upstream",
+                    "--limit",
+                    "10",
+                    "--cursor",
+                    hist1["next_cursor"],
+                ],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(hist2["items"]) >= 1, hist2
+
+        # Zero-hydration ls / stat / cat (including --offset/--length and read-only fallback)
+        state.read_only = True
+        st_zero = json.loads(
+            run(
+                [forkfsd, "fs-remote-stat", repo_zero, "rpc-branch", "/docs/v4.txt", "--remote", "upstream"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert st_zero["size"] == str(len(f_v4.read_bytes())) and st_zero["directory"] is False, st_zero
+        cat_slice = run(
+            [
+                forkfsd,
+                "fs-remote-cat",
+                repo_zero,
+                "rpc-branch",
+                "/docs/v4.txt",
+                "--offset",
+                "4",
+                "--length",
+                "6",
+                "--remote",
+                "upstream",
+            ],
+            env=env_tok2,
+        ).stdout
+        assert cat_slice == b"online", cat_slice
+        state.read_only = False
+
+        # Verify repo_zero still has ZERO local revisions!
+        assert run([forkfsd, "fs-revisions", repo_zero]).stdout == b""
+
+        # Receipt lookup by --ref + --request-id
+        rcpt_by_req = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-remote-receipt",
+                    repo_zero,
+                    "--ref",
+                    "rpc-branch",
+                    "--request-id",
+                    rpc_pub["receipt"]["request_id"],
+                    "--remote",
+                    "upstream",
+                ],
+                env=env_tok2,
+            ).stdout
+        )
+        assert rcpt_by_req["receipt_id"] == rpc_pub["receipt"]["receipt_id"], rcpt_by_req
+
+        # Rich 409 REF_CONFLICT message reports current_ref generation + revision_id
+        conflict_res = run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v1",
+                "rpc-branch",
+                "--endpoint",
+                endpoint,
+                "--repo-id",
+                shared_repo_id,
+                "--expected-generation",
+                "999",
+            ],
+            env=env_tok2,
+            expect_ok=False,
+        )
+        assert b"REF_CONFLICT" in conflict_res.stderr and b"current_ref generation=1" in conflict_res.stderr, conflict_res.stderr
+
+        # Remove remote + verify check & gc cleanly
+        rm_out = json.loads(run([forkfsd, "fs-remote-remove", repo_zero, "upstream"]).stdout)
+        assert rm_out["removed"] is True
+        assert json.loads(run([forkfsd, "fs-remote-list", repo_zero]).stdout)["remotes"] == []
+        run([forkfsd, "check", repo_zero])
+        run([forkfsd, "gc", repo_zero])
 
         print("revision_service_e2e: ALL PASSED")
         return 0

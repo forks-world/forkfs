@@ -2,6 +2,7 @@
 #include "revision_http.h"
 #include "revision_service.h"
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -70,6 +71,45 @@ struct PullResult {
     std::string to_json() const;
 };
 
+struct RemoteAncestryItem {
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    ObjectId parent_revision_id{};
+    uint64_t source_sequence = 0;
+    uint64_t object_count = 0;
+    uint64_t payload_bytes = 0;
+    std::string verified_at;
+};
+
+struct RemoteAncestryPage {
+    std::vector<RemoteAncestryItem> items;
+    std::string next_cursor;
+};
+
+struct RemoteReadStats {
+    uint64_t remote_fetches = 0;
+    uint64_t cache_hits = 0;
+};
+
+struct RemoteStatInfo {
+    std::string inode_id;
+    bool directory = false;
+    bool symlink = false;
+    bool chunked = false;
+    bool fifo = false;
+    bool socket = false;
+    bool xattrs = false;
+    uint32_t mode = 0;
+    uint64_t links = 0;
+    uint64_t size = 0;
+    uint32_t flags = 0;
+    uint64_t modified_ns = 0;
+    uint64_t changed_ns = 0;
+    uint64_t accessed_ns = 0;
+    uint64_t birth_ns = 0;
+    std::string symlink_target;
+};
+
 // Phase 3 remote revision provider speaking the ForkFS Revision Service HTTP v1 API.
 class RemoteRevisionProvider : public RevisionProvider {
 public:
@@ -88,6 +128,19 @@ public:
 
     // Walks remote revision ancestry from tip -> oldest via GET /revisions/{rev}/ancestry.
     std::vector<ObjectId> get_ancestry_tip_first(const ObjectId& tip_revision);
+
+    // Fetches a single page of detailed remote ancestry records without downloading file trees.
+    RemoteAncestryPage get_ancestry_page(const ObjectId& tip_revision,
+                                         size_t limit = 64,
+                                         const std::string& cursor = "");
+
+    // Fetches full validated capabilities JSON from GET /capabilities.
+    RevJson get_capabilities_json();
+
+    // Receipt reconciliation via GET /receipts/{receipt_id} or GET /receipts?ref=...&request_id=...
+    std::optional<PublishReceipt> get_receipt_by_id(const std::string& receipt_id);
+    std::optional<PublishReceipt> get_receipt_by_request(const std::string& ref_name,
+                                                         const std::string& request_id);
 
     // Walks and cryptographically verifies the complete FFIN0001 Merkle inventory tree.
     std::vector<RevInventoryEntry> walk_inventory(const ObjectId& revision_id,
@@ -147,6 +200,7 @@ private:
     static RefHead parse_ref_json(const RevJson& v);
     static RevisionMeta parse_revision_meta_json(const RevJson& v);
     static PublishReceipt parse_receipt_json(const RevJson& v);
+    ServiceLimits parse_and_cache_capabilities(const RevJson& j);
 
     std::string repo_prefix() const;
     int64_t resolve_lease_seconds(int64_t requested) const;
@@ -159,7 +213,53 @@ private:
     mutable std::optional<ServiceLimits> negotiated_limits_;
 };
 
-// Shared CLI and RPC command dispatcher for fs-publish, fs-pull, fs-hydrate, and fs-remote-refs.
+// Zero-hydration on-demand reader for a remote committed revision.
+// Fetches only the exact FFTRNO01 BST nodes, inode records, and file chunks needed
+// through RemoteRevisionProvider's verified ReadCache under a remote mount_ro pin.
+class RemoteTreeReader {
+public:
+    RemoteTreeReader(RemoteRevisionProvider& remote, const ObjectId& revision_id);
+    ~RemoteTreeReader();
+    RemoteTreeReader(const RemoteTreeReader&) = delete;
+    RemoteTreeReader& operator=(const RemoteTreeReader&) = delete;
+
+    const ObjectId& revision_id() const { return revision_id_; }
+    const ObjectId& manifest_id() const { return manifest_id_; }
+    const ObjectId& root_node_id() const { return root_node_id_; }
+    RemoteReadStats stats() const { return stats_; }
+
+    std::optional<ObjectId> lookup_value_id(const std::string& key);
+    std::optional<Bytes> lookup_bytes(const std::string& key);
+    std::vector<std::pair<std::string, ObjectId>> list_prefix(const std::string& prefix,
+                                                              size_t max_entries = 100000);
+
+    std::vector<std::string> list_dir(const std::string& path);
+    RemoteStatInfo stat(const std::string& path, bool follow_final = true);
+    Bytes read_file(const std::string& path,
+                    uint64_t offset = 0,
+                    std::optional<uint64_t> length = std::nullopt,
+                    size_t max_bytes = 16 * 1024 * 1024);
+
+private:
+    void acquire_read_pin();
+    void maybe_renew_pin();
+    Bytes fetch_object(const ObjectId& id);
+    std::map<ObjectId, Bytes> fetch_objects_batch(const std::vector<ObjectId>& ids);
+    std::string resolve_path(const std::string& path, bool follow_final);
+    RemoteStatInfo read_inode(const std::string& inode_id);
+
+    RemoteRevisionProvider& remote_;
+    ObjectId revision_id_{};
+    ObjectId manifest_id_{};
+    ObjectId root_node_id_{};
+    ServiceLimits limits_{};
+    std::string pin_id_;
+    bool use_pin_scope_ = false;
+    std::chrono::steady_clock::time_point next_renew_at_ = std::chrono::steady_clock::time_point::max();
+    RemoteReadStats stats_{};
+};
+
+// Shared CLI and RPC command dispatcher for all remote revision commands.
 // `args` starts with the command name (e.g. "fs-publish") and excludes the container path.
 bool is_remote_revision_command(const std::string& command);
 std::string run_remote_revision_command(Container& container,

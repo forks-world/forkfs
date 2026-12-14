@@ -209,10 +209,19 @@ int main(int argc, char** argv) {
                          "forkfsd fs-revisions CONTAINER\n"
                          "forkfsd fs-drop-world CONTAINER WORLD_NAME (offline; main is protected)\n"
                          "forkfsd fs-forget-revision CONTAINER REVISION_NAME (offline; removes label only)\n"
-                         "forkfsd fs-publish CONTAINER REVISION_NAME REF --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--expected-generation N|null] [--idempotency-key KEY]\n"
-                         "forkfsd fs-pull CONTAINER REF LOCAL_REVISION_NAME --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
-                         "forkfsd fs-hydrate CONTAINER REVISION_ID LOCAL_REVISION_NAME --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
-                         "forkfsd fs-remote-refs CONTAINER --endpoint URL [--repo-id HEX32] [--token TOK|--token-env VAR] [--prefix PFX]\n"
+                         "forkfsd fs-remote-set CONTAINER NAME ENDPOINT [--repo-id HEX32]\n"
+                         "forkfsd fs-remote-list CONTAINER\n"
+                         "forkfsd fs-remote-remove CONTAINER NAME\n"
+                         "forkfsd fs-remote-status CONTAINER [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR]\n"
+                         "forkfsd fs-remote-refs CONTAINER [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--prefix PFX]\n"
+                         "forkfsd fs-remote-history CONTAINER REF_OR_REV [--by-id] [--limit N] [--cursor C] [--remote NAME | --endpoint URL] ...\n"
+                         "forkfsd fs-remote-receipt CONTAINER (--receipt-id ID | --ref REF --request-id ID) [--remote NAME | --endpoint URL] ...\n"
+                         "forkfsd fs-remote-ls CONTAINER REF_OR_REV PATH [--by-id] [--remote NAME | --endpoint URL] ...\n"
+                         "forkfsd fs-remote-stat CONTAINER REF_OR_REV PATH [--by-id] [--lstat] [--remote NAME | --endpoint URL] ...\n"
+                         "forkfsd fs-remote-cat CONTAINER REF_OR_REV PATH [--by-id] [--offset N] [--length N] [--remote NAME | --endpoint URL] ...\n"
+                         "forkfsd fs-publish CONTAINER REVISION_NAME REF [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--expected-generation N|null] [--idempotency-key KEY]\n"
+                         "forkfsd fs-pull CONTAINER REF LOCAL_REVISION_NAME [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
+                         "forkfsd fs-hydrate CONTAINER REVISION_ID LOCAL_REVISION_NAME [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
                          "fs-* read commands accept --world NAME or --revision NAME.\n"
                          "fs-* write commands accept --world NAME.\n"
                          "fs-diff/fs-history take explicit revisions and accept no view selector.\n"
@@ -241,7 +250,9 @@ int main(int argc, char** argv) {
             remote_args.reserve(static_cast<size_t>(argc - 2));
             remote_args.push_back(command);
             for (int i = 3; i < argc; ++i) remote_args.emplace_back(argv[i]);
-            std::cout << forkfs::run_remote_revision_command(container, remote_args, true);
+            auto result = forkfs::run_remote_revision_command(container, remote_args, true);
+            std::cout.write(result.data(), static_cast<std::streamsize>(result.size()));
+            if (!std::cout) throw std::runtime_error("cannot write remote revision output");
             return 0;
         }
         std::string view="main";bool revision_view=false;
