@@ -320,6 +320,10 @@ size_t Container::collect_garbage() {
         else if(key.starts_with(h+"orphan/") && key.ends_with("/tree"))trace(id,1);
         else if(key.starts_with(h+"revision/"))trace(id,0);
         else if(key.starts_with(h+"base/")){require(b.size()==32,"invalid GC base");trace(extract(b,0),0);}
+        else if(key.starts_with(h+"publish_pin/")){require(b.size()==32,"invalid GC publish pin");trace(extract(b,0),0);}
+    }
+    for(const auto& [_, oids]:hydration_pins_) {
+        for(const auto& oid:oids)if(oid!=Id{})mark(oid);
     }
     while(!pending.empty()) {
         auto [id,kind]=pending.back();pending.pop_back();
@@ -353,5 +357,85 @@ std::string Container::space_json() const {
     return "{\"block_size\":"+std::to_string(st.f_frsize)+",\"blocks\":"+std::to_string(st.f_blocks)+
         ",\"free_blocks\":"+std::to_string(st.f_bfree)+",\"available_blocks\":"+std::to_string(st.f_bavail)+
         ",\"files\":"+std::to_string(st.f_files)+",\"free_files\":"+std::to_string(st.f_ffree)+"}\n";
+}
+
+std::string Container::acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id) {
+    auto descriptor = journal_->get_object(revision_id);
+    require(descriptor.size() == 80 && !memcmp(descriptor.data(), "FFREV001", 8),
+            "cannot pin invalid or missing revision");
+    std::array<unsigned char, 16> raw_pin{};
+    Fd rnd{open("/dev/urandom", O_RDONLY | O_CLOEXEC)};
+    if (rnd.n < 0) fail("open /dev/urandom");
+    size_t got = 0;
+    while (got < raw_pin.size()) {
+        auto r = read(rnd.n, raw_pin.data() + got, raw_pin.size() - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) fail("read /dev/urandom");
+        got += static_cast<size_t>(r);
+    }
+    const char* hex = "0123456789abcdef";
+    std::string pin_id;
+    pin_id.reserve(32);
+    for (unsigned char c : raw_pin) {
+        pin_id.push_back(hex[c >> 4]);
+        pin_id.push_back(hex[c & 15]);
+    }
+    const std::string h("\0forkfs-history/", 16);
+    std::vector<unsigned char> payload(revision_id.begin(), revision_id.end());
+    journal_->transact(journal_->sequence(), {{h + "publish_pin/" + pin_id, std::move(payload)}});
+    return pin_id;
+}
+
+std::string Container::acquire_publish_pin(const std::array<unsigned char,32>& revision_id) {
+    std::lock_guard lock(mutex_);
+    return acquire_publish_pin_locked(revision_id);
+}
+
+uint64_t Container::begin_hydration_pin() {
+    std::lock_guard lock(mutex_);
+    uint64_t id = next_hydration_pin_id_++;
+    hydration_pins_.emplace(id, std::vector<std::array<unsigned char, 32>>{});
+    return id;
+}
+
+void Container::add_hydration_pin_objects_locked(
+    uint64_t pin_id, const std::vector<std::array<unsigned char, 32>>& objects) {
+    if (objects.empty()) return;
+    auto it = hydration_pins_.find(pin_id);
+    if (it != hydration_pins_.end()) {
+        it->second.insert(it->second.end(), objects.begin(), objects.end());
+    }
+    if (gc_) gc_->pin_objects_locked(objects);
+}
+
+void Container::end_hydration_pin(uint64_t pin_id) {
+    std::lock_guard lock(mutex_);
+    hydration_pins_.erase(pin_id);
+}
+
+void Container::release_publish_pin(const std::string& pin_id) {
+    require(!pin_id.empty() && pin_id.size() <= 64 &&
+            std::all_of(pin_id.begin(), pin_id.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }),
+            "invalid publish pin id");
+    std::lock_guard lock(mutex_);
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_pin/" + pin_id;
+    if (!journal_->contains(key)) return;
+    journal_->transact(journal_->sequence(), {{key, std::nullopt}});
+}
+
+std::vector<std::pair<std::string,std::array<unsigned char,32>>> Container::list_publish_pins() const {
+    std::lock_guard lock(mutex_);
+    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_pin/";
+    std::vector<std::pair<std::string, std::array<unsigned char,32>>> out;
+    for (const auto& key : journal_->keys(pfx)) {
+        auto b = journal_->get(key);
+        require(b.size() == 32, "invalid publish pin record");
+        std::array<unsigned char, 32> rev{};
+        std::copy_n(b.data(), 32, rev.begin());
+        out.emplace_back(key.substr(pfx.size()), rev);
+    }
+    return out;
 }
 }

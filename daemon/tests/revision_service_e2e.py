@@ -1,0 +1,1370 @@
+#!/usr/bin/env python3
+"""End-to-end tests for ForkFS Revision Service client (Phase 1 + Phase 3).
+
+Spins up an in-process spec-compliant Revision Service HTTP v1 mock server
+(including FFPK0001 pack verification, FFIN0001 Merkle inventory generation,
+CAS ref generations, idempotency replay, transient 503 retries, and read-only
+pin fallback) and exercises real `forkfsd` CLI and RPC workflows across
+multiple independent containers.
+"""
+
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+
+ZERO32 = b"\x00" * 32
+PACK_CTX_DOMAIN = b"forkfs.revision-service.pack-ctx.v1\x00"
+PACK_DIGEST_DOMAIN = b"forkfs.revision-service.pack.v1\x00"
+INV_NODE_DOMAIN = b"forkfs.revision-service.inventory.v1\x00"
+TOKEN = "test-secret-token-42"
+
+
+def sha256(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def forkfs_object_id(payload: bytes) -> bytes:
+    return sha256(b"forkfs.object.v0" + struct.pack("<HHQ", 4, 0, len(payload)) + payload)
+
+
+def pack_context_hash(repo_hex: str, scope_kind: str, scope_id: str) -> bytes:
+    repo_bytes = bytes.fromhex(repo_hex)
+    return sha256(
+        PACK_CTX_DOMAIN
+        + repo_bytes
+        + scope_kind.encode("utf-8")
+        + b"\x00"
+        + scope_id.encode("utf-8")
+    )
+
+
+def decode_and_verify_pack(body: bytes, expected_ctx: bytes):
+    if len(body) < 48 + 32:
+        raise ValueError("pack too short")
+    if body[:8] != b"FFPK0001":
+        raise ValueError("bad pack magic")
+    ctx = body[8:40]
+    if ctx != expected_ctx:
+        raise ValueError("pack context mismatch")
+    count, flags = struct.unpack_from("<II", body, 40)
+    if flags != 0:
+        raise ValueError("nonzero pack flags")
+    digest_expected = sha256(PACK_DIGEST_DOMAIN + body[:-32])
+    if body[-32:] != digest_expected:
+        raise ValueError("pack digest mismatch")
+
+    pos = 48
+    end = len(body) - 32
+    records = []
+    prev_oid = None
+    for _ in range(count):
+        if pos + 36 > end:
+            raise ValueError("truncated record header")
+        oid = body[pos : pos + 32]
+        plen = struct.unpack_from("<I", body, pos + 32)[0]
+        pos += 36
+        if pos + plen > end:
+            raise ValueError("truncated record payload")
+        payload = body[pos : pos + plen]
+        pos += plen
+        if forkfs_object_id(payload) != oid:
+            raise ValueError("record payload hash mismatch")
+        if prev_oid is not None and oid <= prev_oid:
+            raise ValueError("record object_ids not strictly sorted")
+        prev_oid = oid
+        records.append((oid, payload))
+    if pos != end:
+        raise ValueError("trailing pack bytes")
+    return records
+
+
+def encode_pack(ctx: bytes, records):
+    records = sorted(records, key=lambda r: r[0])
+    out = bytearray()
+    out += b"FFPK0001"
+    out += ctx
+    out += struct.pack("<II", len(records), 0)
+    for oid, payload in records:
+        out += oid
+        out += struct.pack("<I", len(payload))
+        out += payload
+    out += sha256(PACK_DIGEST_DOMAIN + bytes(out))
+    return bytes(out)
+
+
+def build_inventory_tree(objects_map, leaf_limit=8):
+    """Build verified FFIN0001 Merkle inventory nodes (using small leaf_limit to exercise branch nodes)."""
+    items = sorted(objects_map.items(), key=lambda kv: kv[0])
+    nodes = {}
+
+    def build(prefix: str, subset):
+        sub_count = len(subset)
+        sub_bytes = sum(plen for _, plen in subset)
+        if len(subset) <= leaf_limit or len(prefix) >= 64:
+            raw = bytearray()
+            raw += b"FFIN0001"
+            raw.append(0)  # leaf
+            raw.append(len(prefix))
+            raw += prefix.encode("ascii")
+            raw += struct.pack("<QQ", sub_count, sub_bytes)
+            raw += struct.pack("<I", len(subset))
+            for oid, plen in subset:
+                raw += oid
+                raw += struct.pack("<I", plen)
+            raw_b = bytes(raw)
+            h = sha256(INV_NODE_DOMAIN + raw_b)
+            nodes[h.hex()] = raw_b
+            return h
+
+        buckets = [[] for _ in range(16)]
+        depth = len(prefix)
+        for oid, plen in subset:
+            nibble = int(oid.hex()[depth], 16)
+            buckets[nibble].append((oid, plen))
+
+        bitmap = 0
+        child_hashes = []
+        for nib in range(16):
+            if buckets[nib]:
+                bitmap |= 1 << nib
+                child_hashes.append(build(prefix + f"{nib:x}", buckets[nib]))
+
+        raw = bytearray()
+        raw += b"FFIN0001"
+        raw.append(1)  # branch
+        raw.append(len(prefix))
+        raw += prefix.encode("ascii")
+        raw += struct.pack("<QQ", sub_count, sub_bytes)
+        raw += struct.pack("<H", bitmap)
+        for ch in child_hashes:
+            raw += ch
+        raw_b = bytes(raw)
+        h = sha256(INV_NODE_DOMAIN + raw_b)
+        nodes[h.hex()] = raw_b
+        return h
+
+    root_hash = build("", items)
+    return root_hash, nodes
+
+
+class MockRevisionServiceState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.objects = {}  # repo -> {oid_hex: bytes}
+        self.uploads = {}  # (repo, upload_id) -> dict
+        self.revisions = {}  # (repo, rev_hex) -> dict
+        self.inventory_nodes = {}  # (repo, rev_hex) -> {node_hex: bytes}
+        self.refs = {}  # (repo, ref_name) -> dict
+        self.upload_idempotency = {}  # (repo, ikey) -> upload_id
+        self.pack_idempotency = {}  # (repo, uid, ikey) -> body_sha256
+        self.cas_idempotency = {}  # (repo, ref_name, ikey) -> response dict
+        self.pins = {}  # (repo, pin_id) -> list[rev_hex]
+        self.counter = 0
+        self.read_only = False
+        self.inject_503_once = False
+        self.delay_next_refs_s = 0.0
+        self.fail_next_commit_422 = False
+        self.short_lease_s = 0
+        self.inject_pin_expired_once = False
+        self.async_commit_polls = 0
+        self.max_object_bytes = 262144
+        self.max_pack_records = 1024
+        self.max_pack_payload_bytes = 16 * 1024 * 1024
+        self.max_missing_query_ids = 4096
+        self.max_pin_revisions = 64
+        self.capabilities_calls = 0
+        self.missing_calls = 0
+        self.upload_pack_calls = 0
+        self.batch_get_calls = 0
+        self.async_status_polls = 0
+        self.upload_renewals = 0
+        self.pin_renewals = 0
+        self.pins_created = 0
+        self.pins_released = 0
+
+    def lease_expiry_iso(self) -> str:
+        ttl = self.short_lease_s if self.short_lease_s > 0 else 900
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ttl))
+
+    def next_id(self, prefix: str) -> str:
+        self.counter += 1
+        return f"{prefix}_{self.counter}"
+
+
+class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, status: int, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_binary(self, status: int, ctype: str, body: bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, status: int, code: str, message: str, retryable: bool = False):
+        self._send_json(
+            status,
+            {"error": {"code": code, "message": message, "retryable": retryable}},
+        )
+
+    def _check_auth(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if auth != f"Bearer {TOKEN}":
+            self._send_error_json(401, "UNAUTHORIZED", "invalid bearer token", False)
+            return False
+        return True
+
+    def _read_body(self) -> bytes:
+        cl = int(self.headers.get("Content-Length", "0"))
+        return self.rfile.read(cl) if cl > 0 else b""
+
+    def _parse_repo_path(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        parts = parsed.path.split("/")
+        # /v1/repositories/{repo}/...
+        if len(parts) < 5 or parts[1] != "v1" or parts[2] != "repositories":
+            return None, None, None
+        repo = parts[3]
+        rest = "/".join(parts[4:])
+        qs = urllib.parse.parse_qs(parsed.query)
+        return repo, rest, qs
+
+    def do_GET(self):
+        if not self._check_auth():
+            return
+        st: MockRevisionServiceState = self.server.state
+        repo, rest, qs = self._parse_repo_path()
+        if not repo:
+            self._send_error_json(404, "NOT_FOUND", "bad path")
+            return
+
+        delay_s = 0.0
+        with st.lock:
+            if rest == "refs" and st.delay_next_refs_s > 0.0:
+                delay_s = st.delay_next_refs_s
+                st.delay_next_refs_s = 0.0
+        if delay_s > 0.0:
+            time.sleep(delay_s)
+
+        with st.lock:
+            if st.inject_503_once:
+                st.inject_503_once = False
+                self._send_error_json(503, "TRANSIENT_OVERLOAD", "try again", retryable=True)
+                return
+
+            if rest == "capabilities":
+                st.capabilities_calls += 1
+                self._send_json(
+                    200,
+                    {
+                        "protocol": "forkfs.revision-service/1",
+                        "repository_id": repo,
+                        "profiles": ["revision-closure/1"],
+                        "codecs": {
+                            "revisions": ["FFREV001"],
+                            "manifests": ["FFTREE01"],
+                            "tree_nodes": ["FFTRNO01"],
+                            "inodes": ["FFINOD01", "FFINOD02", "FFINOD03", "FFINOD04", "FFINOD05"],
+                            "packs": ["FFPK0001"],
+                            "inventory": ["FFIN0001"],
+                        },
+                        "limits": {
+                            "max_object_bytes": str(st.max_object_bytes),
+                            "max_pack_records": str(st.max_pack_records),
+                            "max_pack_payload_bytes": str(st.max_pack_payload_bytes),
+                            "max_missing_query_ids": str(st.max_missing_query_ids),
+                            "max_pin_revisions": str(st.max_pin_revisions),
+                            "default_lease_seconds": str(st.short_lease_s if st.short_lease_s > 0 else 900),
+                            "max_lease_seconds": "3600",
+                            "max_upload_lifetime_seconds": "86400",
+                            "idempotency_ttl_seconds": "2592000",
+                        },
+                        "durability_class": "service-committed",
+                        "gc_mode": "dry-run-only",
+                        "storage": {
+                            "state": "ready",
+                            "mode": "read_only" if st.read_only else "read_write",
+                            "mount_generation": "1",
+                            "server_incarnation": "1",
+                        },
+                    },
+                )
+                return
+
+            if rest.startswith("uploads/") and "/" not in rest[len("uploads/") :]:
+                uid = urllib.parse.unquote(rest[len("uploads/") :])
+                upl = st.uploads.get((repo, uid))
+                if not upl:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                st.async_status_polls += 1
+                rem = upl.get("verifying_polls_left", 0)
+                if rem > 0:
+                    upl["verifying_polls_left"] = rem - 1
+                    self._send_json(
+                        200,
+                        {
+                            "upload_id": uid,
+                            "revision_id": upl["revision_id"],
+                            "state": "verifying",
+                            "expires_at": st.lease_expiry_iso(),
+                        },
+                    )
+                    return
+                upl["state"] = "committed"
+                meta = st.revisions[(repo, upl["revision_id"])]
+                self._send_json(
+                    200,
+                    {
+                        "upload_id": uid,
+                        "revision_id": upl["revision_id"],
+                        "state": "committed",
+                        "revision": meta,
+                    },
+                )
+                return
+
+            if rest == "refs":
+                prefix = qs.get("prefix", [""])[0]
+                out = []
+                for (r, name), ref in sorted(st.refs.items()):
+                    if r == repo and name.startswith(prefix):
+                        out.append(ref)
+                self._send_json(200, {"refs": out})
+                return
+
+            if rest.startswith("refs/"):
+                name = urllib.parse.unquote(rest[len("refs/") :])
+                ref = st.refs.get((repo, name))
+                if not ref:
+                    self._send_error_json(404, "NOT_FOUND", "ref not found")
+                    return
+                self._send_json(200, ref)
+                return
+
+            if rest.startswith("revisions/"):
+                sub = rest[len("revisions/") :]
+                if "/" not in sub:
+                    meta = st.revisions.get((repo, sub))
+                    if not meta:
+                        self._send_error_json(404, "NOT_FOUND", "revision not found")
+                        return
+                    self._send_json(200, meta)
+                    return
+
+                rev_hex, tail = sub.split("/", 1)
+                if tail == "ancestry":
+                    if (repo, rev_hex) not in st.revisions:
+                        self._send_error_json(404, "NOT_FOUND", "revision not found")
+                        return
+                    limit = int(qs.get("limit", ["100"])[0])
+                    cur = qs.get("cursor", [rev_hex])[0]
+                    items = []
+                    seen = set()
+                    while len(items) < limit and cur and cur != ZERO32.hex():
+                        if cur in seen:
+                            break
+                        seen.add(cur)
+                        meta = st.revisions.get((repo, cur))
+                        if not meta:
+                            break
+                        items.append(meta)
+                        cur = meta["parent_revision_id"] or ""
+                    next_cur = cur if (cur and cur != ZERO32.hex() and (repo, cur) in st.revisions) else None
+                    self._send_json(200, {"items": items, "next_cursor": next_cur})
+                    return
+
+                if tail.startswith("inventory/"):
+                    node_hex = tail[len("inventory/") :]
+                    nodes = st.inventory_nodes.get((repo, rev_hex), {})
+                    raw = nodes.get(node_hex)
+                    if raw is None:
+                        self._send_error_json(404, "NOT_FOUND", "inventory node not found")
+                        return
+                    self._send_binary(200, "application/vnd.forkfs.inventory.v1", raw)
+                    return
+
+        self._send_error_json(404, "NOT_FOUND", f"unknown GET route: {rest}")
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        st: MockRevisionServiceState = self.server.state
+        repo, rest, _ = self._parse_repo_path()
+        if not repo:
+            self._send_error_json(404, "NOT_FOUND", "bad path")
+            return
+        body = self._read_body()
+
+        delay_s = 0.0
+        with st.lock:
+            if rest == "refs" and st.delay_next_refs_s > 0.0:
+                delay_s = st.delay_next_refs_s
+                st.delay_next_refs_s = 0.0
+        if delay_s > 0.0:
+            time.sleep(delay_s)
+
+        with st.lock:
+            if st.inject_503_once:
+                st.inject_503_once = False
+                self._send_error_json(503, "TRANSIENT_OVERLOAD", "try again", retryable=True)
+                return
+
+            # POST /uploads
+            if rest == "uploads":
+                if st.read_only:
+                    self._send_error_json(503, "STORAGE_READ_ONLY", "read only", retryable=False)
+                    return
+                req = json.loads(body)
+                ikey = self.headers.get("Idempotency-Key", "")
+                if ikey and (repo, ikey) in st.upload_idempotency:
+                    uid = st.upload_idempotency[(repo, ikey)]
+                    self._send_json(201, {"upload_id": uid})
+                    return
+                uid = st.next_id("upl")
+                st.uploads[(repo, uid)] = {"revision_id": req["revision_id"], "staged": {}}
+                if ikey:
+                    st.upload_idempotency[(repo, ikey)] = uid
+                self._send_json(201, {"upload_id": uid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /uploads/{id}/renew
+            if rest.startswith("uploads/") and rest.endswith("/renew"):
+                uid = urllib.parse.unquote(rest[len("uploads/") : -len("/renew")])
+                if (repo, uid) not in st.uploads:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                req = json.loads(body) if body else {}
+                ls = req.get("lease_seconds")
+                if not isinstance(ls, str) or not ls.isdigit() or int(ls) <= 0 or int(ls) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string lease_seconds required")
+                    return
+                st.upload_renewals += 1
+                self._send_json(200, {"upload_id": uid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /uploads/{id}/objects:missing
+            if rest.startswith("uploads/") and rest.endswith("/objects:missing"):
+                uid = urllib.parse.unquote(rest[len("uploads/") : -len("/objects:missing")])
+                if (repo, uid) not in st.uploads:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                req = json.loads(body)
+                if len(req["object_ids"]) > st.max_missing_query_ids:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "too many object_ids for objects:missing")
+                    return
+                st.missing_calls += 1
+                repo_objs = st.objects.setdefault(repo, {})
+                staged = st.uploads[(repo, uid)]["staged"]
+                missing = [
+                    oid for oid in req["object_ids"] if oid not in repo_objs and oid not in staged
+                ]
+                self._send_json(200, {"missing_object_ids": missing})
+                return
+
+            # POST /uploads/{id}/packs
+            if rest.startswith("uploads/") and rest.endswith("/packs"):
+                uid = urllib.parse.unquote(rest[len("uploads/") : -len("/packs")])
+                upl = st.uploads.get((repo, uid))
+                if not upl:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                ikey = self.headers.get("Idempotency-Key", "")
+                body_hash = sha256(body)
+                if ikey:
+                    prev_hash = st.pack_idempotency.get((repo, uid, ikey))
+                    if prev_hash is not None and prev_hash != body_hash:
+                        self._send_error_json(409, "IDEMPOTENCY_CONFLICT", "same pack key with different body")
+                        return
+                    st.pack_idempotency[(repo, uid, ikey)] = body_hash
+                ctx = pack_context_hash(repo, "upload", uid)
+                recs = decode_and_verify_pack(body, ctx)
+                total_payload = sum(len(p) for _, p in recs)
+                if len(recs) > st.max_pack_records or total_payload > st.max_pack_payload_bytes:
+                    self._send_error_json(413, "LIMIT_EXCEEDED", "upload pack exceeds negotiated limits")
+                    return
+                st.upload_pack_calls += 1
+                for oid, payload in recs:
+                    upl["staged"][oid.hex()] = payload
+                self._send_json(200, {"accepted": len(recs)})
+                return
+
+            # POST /uploads/{id}:commit
+            if rest.startswith("uploads/") and rest.endswith(":commit"):
+                if st.fail_next_commit_422:
+                    st.fail_next_commit_422 = False
+                    self._send_error_json(422, "SIMULATED_COMMIT_FAIL", "injected failure before retry", retryable=False)
+                    return
+                uid = urllib.parse.unquote(rest[len("uploads/") : -len(":commit")])
+                upl = st.uploads.get((repo, uid))
+                if not upl:
+                    self._send_error_json(404, "NOT_FOUND", "upload not found")
+                    return
+                req = json.loads(body)
+                repo_objs = st.objects.setdefault(repo, {})
+                repo_objs.update(upl["staged"])
+
+                rev_hex = upl["revision_id"]
+                rev_raw = repo_objs.get(rev_hex)
+                if not rev_raw or len(rev_raw) != 80 or rev_raw[:8] != b"FFREV001":
+                    self._send_error_json(422, "INVALID_REVISION", "bad FFREV001")
+                    return
+                man_id = rev_raw[8:40]
+                par_id = rev_raw[40:72]
+                src_seq = struct.unpack_from("<Q", rev_raw, 72)[0]
+                if par_id != ZERO32 and (repo, par_id.hex()) not in st.revisions:
+                    self._send_error_json(409, "MISSING_PARENT", "parent revision must be uploaded first")
+                    return
+
+                # Walk closure
+                closure = {bytes.fromhex(rev_hex): len(rev_raw)}
+                man_raw = repo_objs[man_id.hex()]
+                assert len(man_raw) == 40 and man_raw[:8] == b"FFTREE01"
+                closure[man_id] = len(man_raw)
+                root_node = man_raw[8:40]
+                stack = [root_node] if root_node != ZERO32 else []
+                expanded_nodes = set()
+                while stack:
+                    nid = stack.pop()
+                    if nid in expanded_nodes:
+                        continue
+                    expanded_nodes.add(nid)
+                    nb = repo_objs[nid.hex()]
+                    assert nb[:8] == b"FFTRNO01"
+                    closure[nid] = len(nb)
+                    val_id = nb[12:44]
+                    left_id = nb[44:76]
+                    right_id = nb[76:108]
+                    if val_id != ZERO32 and val_id not in closure:
+                        closure[val_id] = len(repo_objs[val_id.hex()])
+                    if right_id != ZERO32:
+                        stack.append(right_id)
+                    if left_id != ZERO32:
+                        stack.append(left_id)
+
+                total_bytes = sum(closure.values())
+                if str(len(closure)) != req["expected_object_count"] or str(total_bytes) != req["expected_payload_bytes"]:
+                    self._send_error_json(422, "CLOSURE_MISMATCH", "closure summary mismatch")
+                    return
+
+                inv_root, inv_nodes = build_inventory_tree(closure, leaf_limit=8)
+                st.inventory_nodes[(repo, rev_hex)] = inv_nodes
+                meta = {
+                    "revision_id": rev_hex,
+                    "manifest_id": man_id.hex(),
+                    "parent_revision_id": None if par_id == ZERO32 else par_id.hex(),
+                    "source_sequence": str(src_seq),
+                    "object_count": str(len(closure)),
+                    "payload_bytes": str(total_bytes),
+                    "inventory_root": inv_root.hex(),
+                    "verified_at": "2026-12-13T00:00:00Z",
+                }
+                st.revisions[(repo, rev_hex)] = meta
+                if st.async_commit_polls > 0:
+                    upl["state"] = "verifying"
+                    upl["verifying_polls_left"] = st.async_commit_polls
+                    self._send_json(
+                        202,
+                        {
+                            "upload_id": uid,
+                            "revision_id": rev_hex,
+                            "state": "verifying",
+                            "expires_at": st.lease_expiry_iso(),
+                        },
+                    )
+                    return
+                upl["state"] = "committed"
+                self._send_json(200, meta)
+                return
+
+            # POST /refs/{ref}:cas
+            if rest.startswith("refs/") and rest.endswith(":cas"):
+                if st.read_only:
+                    self._send_error_json(503, "STORAGE_READ_ONLY", "read only", retryable=False)
+                    return
+                ref_name = urllib.parse.unquote(rest[len("refs/") : -len(":cas")])
+                req = json.loads(body)
+                ikey = self.headers.get("Idempotency-Key", "")
+                if ikey and (repo, ref_name, ikey) in st.cas_idempotency:
+                    self._send_json(200, st.cas_idempotency[(repo, ref_name, ikey)])
+                    return
+
+                cur = st.refs.get((repo, ref_name))
+                cur_gen = int(cur["generation"]) if cur else None
+                exp = req.get("expected_generation")
+                exp_gen = None if exp is None else int(exp)
+                if cur_gen != exp_gen:
+                    self._send_error_json(
+                        409,
+                        "REF_CONFLICT",
+                        f"expected generation {exp_gen}, actual {cur_gen}",
+                        retryable=False,
+                    )
+                    return
+
+                rev_hex = req["revision_id"]
+                meta = st.revisions.get((repo, rev_hex))
+                if not meta:
+                    self._send_error_json(404, "NOT_FOUND", "revision not uploaded")
+                    return
+
+                new_gen = 1 if cur_gen is None else cur_gen + 1
+                ref_obj = {
+                    "name": ref_name,
+                    "revision_id": rev_hex,
+                    "manifest_id": meta["manifest_id"],
+                    "generation": str(new_gen),
+                    "updated_at": "2026-12-13T00:00:01Z",
+                    "publisher": "mock-client",
+                    "durability": "durable_replicated",
+                }
+                receipt = {
+                    "receipt_id": st.next_id("rcpt"),
+                    "request_id": st.next_id("req"),
+                    "repository_id": repo,
+                    "ref": ref_name,
+                    "revision_id": rev_hex,
+                    "manifest_id": meta["manifest_id"],
+                    "inventory_root": meta["inventory_root"],
+                    "generation": str(new_gen),
+                    "durability": "durable_replicated",
+                    "committed_at": "2026-12-13T00:00:01Z",
+                }
+                st.refs[(repo, ref_name)] = ref_obj
+                resp_obj = {"ref": ref_obj, "receipt": receipt}
+                if ikey:
+                    st.cas_idempotency[(repo, ref_name, ikey)] = resp_obj
+                self._send_json(200, resp_obj)
+                return
+
+            # POST /pins
+            if rest == "pins":
+                if st.read_only:
+                    self._send_error_json(503, "STORAGE_READ_ONLY", "mount is read-only", retryable=False)
+                    return
+                req = json.loads(body)
+                ttl = req.get("ttl_seconds")
+                if not isinstance(ttl, str) or not ttl.isdigit() or int(ttl) <= 0 or int(ttl) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string ttl_seconds required")
+                    return
+                reason = req.get("reason", "mount_ro")
+                if reason not in ("mount_ro", "fork_lazy", "hydrate", "export"):
+                    self._send_error_json(400, "INVALID_ARGUMENT", "unsupported pin reason")
+                    return
+                pid = st.next_id("pin")
+                revs = [s["revision_id"] for s in req["selectors"]]
+                if len(revs) > st.max_pin_revisions:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "pin selector count exceeds negotiated limit")
+                    return
+                st.pins[(repo, pid)] = revs
+                st.pins_created += 1
+                self._send_json(201, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /pins/{id}/renew
+            if rest.startswith("pins/") and rest.endswith("/renew"):
+                pid = urllib.parse.unquote(rest[len("pins/") : -len("/renew")])
+                if (repo, pid) not in st.pins:
+                    self._send_error_json(404, "NOT_FOUND", "pin not found")
+                    return
+                req = json.loads(body) if body else {}
+                ttl = req.get("ttl_seconds")
+                if not isinstance(ttl, str) or not ttl.isdigit() or int(ttl) <= 0 or int(ttl) > 3600:
+                    self._send_error_json(400, "INVALID_ARGUMENT", "valid u64 string ttl_seconds required")
+                    return
+                st.pin_renewals += 1
+                self._send_json(200, {"pin_id": pid, "expires_at": st.lease_expiry_iso()})
+                return
+
+            # POST /objects:batch-get
+            if rest == "objects:batch-get":
+                req = json.loads(body)
+                scope = req["scope"]
+                if "pin_id" in scope:
+                    scope_kind, scope_id = "pin", scope["pin_id"]
+                    if st.inject_pin_expired_once:
+                        st.inject_pin_expired_once = False
+                        self._send_error_json(410, "PIN_EXPIRED", "simulated pin expiry", retryable=False)
+                        return
+                    if (repo, scope_id) not in st.pins:
+                        self._send_error_json(404, "NOT_FOUND", "pin not found")
+                        return
+                else:
+                    scope_kind, scope_id = "revision", scope["revision_id"]
+                    if (repo, scope_id) not in st.revisions:
+                        self._send_error_json(404, "NOT_FOUND", "revision not found")
+                        return
+
+                repo_objs = st.objects.get(repo, {})
+                if len(req["object_ids"]) > st.max_pack_records:
+                    self._send_error_json(400, "LIMIT_EXCEEDED", "batch-get record count exceeds negotiated limit")
+                    return
+                recs = []
+                total_payload = 0
+                for oid_hex in req["object_ids"]:
+                    payload = repo_objs.get(oid_hex)
+                    if payload is None:
+                        self._send_error_json(404, "NOT_FOUND", f"object missing: {oid_hex}")
+                        return
+                    total_payload += len(payload)
+                    recs.append((bytes.fromhex(oid_hex), payload))
+                if total_payload > st.max_pack_payload_bytes:
+                    self._send_error_json(413, "LIMIT_EXCEEDED", "batch-get payload exceeds negotiated limit")
+                    return
+                st.batch_get_calls += 1
+                ctx = pack_context_hash(repo, scope_kind, scope_id)
+                self._send_binary(200, "application/vnd.forkfs.pack.v1", encode_pack(ctx, recs))
+                return
+
+        self._send_error_json(404, "NOT_FOUND", f"unknown POST route: {rest}")
+
+    def do_DELETE(self):
+        if not self._check_auth():
+            return
+        st: MockRevisionServiceState = self.server.state
+        repo, rest, _ = self._parse_repo_path()
+        if not repo:
+            self._send_error_json(404, "NOT_FOUND", "bad path")
+            return
+        with st.lock:
+            if rest.startswith("pins/"):
+                pid = urllib.parse.unquote(rest[len("pins/") :])
+                st.pins.pop((repo, pid), None)
+                st.pins_released += 1
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+        self._send_error_json(404, "NOT_FOUND", f"unknown DELETE route: {rest}")
+
+
+class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def run(cmd, env=None, expect_ok=True):
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    if expect_ok and res.returncode != 0:
+        raise AssertionError(
+            f"command failed ({res.returncode}): {cmd}\nstdout: {res.stdout!r}\nstderr: {res.stderr!r}"
+        )
+    if not expect_ok and res.returncode == 0:
+        raise AssertionError(f"command unexpectedly succeeded: {cmd}\nstdout: {res.stdout!r}")
+    return res
+
+
+def main():
+    if len(sys.argv) != 2:
+        print(f"usage: {sys.argv[0]} /path/to/forkfsd", file=sys.stderr)
+        return 2
+    forkfsd = sys.argv[1]
+
+    state = MockRevisionServiceState()
+    server = ReusableTCPServer(("127.0.0.1", 0), MockRevisionHandler)
+    server.state = state
+    port = server.server_address[1]
+    endpoint = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    tmp = Path(tempfile.mkdtemp(prefix="forkfs_rev_e2e_"))
+    try:
+        repo_a = str(tmp / "machine_a")
+        repo_b = str(tmp / "machine_b")
+        repo_c = str(tmp / "machine_c")
+        shared_repo_id = "0123456789abcdef0123456789abcdef"
+
+        # 1. Initialize Container A and build rich multi-generation history
+        run([forkfsd, "init", repo_a])
+        run([forkfsd, "fs-init", repo_a])
+        run([forkfsd, "fs-mkdir", repo_a, "/docs"])
+
+        f_hello = tmp / "hello.txt"
+        f_hello.write_bytes(b"hello revision service v1\n")
+        run([forkfsd, "fs-write", repo_a, "/docs/hello.txt", str(f_hello)])
+
+        f_chunked = tmp / "chunked.bin"
+        chunked_data = bytes((i * 31) & 0xFF for i in range(180 * 1024))
+        f_chunked.write_bytes(chunked_data)
+        run([forkfsd, "fs-write", repo_a, "/chunked.bin", str(f_chunked)])
+
+        # Sparse / hole-punched file
+        run([forkfsd, "fs-punch-hole", repo_a, "/chunked.bin", "65536", "4096"])
+        expected_chunked = run([forkfsd, "fs-cat", repo_a, "/chunked.bin"]).stdout
+
+        # Symlink, hardlink, xattr
+        run([forkfsd, "fs-symlink", repo_a, "/docs/hello.txt", "/docs/hello.link"])
+        run([forkfsd, "fs-link", repo_a, "/docs/hello.txt", "/docs/hello.hard"])
+        f_xattr = tmp / "xattr.bin"
+        f_xattr.write_bytes(b"meta-value-v1")
+        run([forkfsd, "fs-xattr-set", repo_a, "/docs/hello.txt", "user.origin", "upsert", str(f_xattr)])
+
+        v1_id = json.loads(run([forkfsd, "fs-snapshot", repo_a, "v1"]).stdout)["revision_id"]
+
+        # Modify for v2
+        f_hello2 = tmp / "hello2.txt"
+        f_hello2.write_bytes(b"hello revision service v2 updated\n")
+        run([forkfsd, "fs-write", repo_a, "/docs/hello.txt", str(f_hello2)])
+        run([forkfsd, "fs-write", repo_a, "/docs/added.txt", str(f_hello)])
+        v2_id = json.loads(run([forkfsd, "fs-snapshot", repo_a, "v2"]).stdout)["revision_id"]
+
+        # 2. Publish v2 from Machine A (with transient 503 injection to test retry!)
+        state.inject_503_once = True
+        pub_out = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_a,
+                    "v2",
+                    "main",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert pub_out["uploaded_revisions"] == "2", pub_out
+        assert pub_out["skipped_revisions"] == "0", pub_out
+        assert pub_out["ref"]["generation"] == "1", pub_out
+        assert pub_out["ref"]["revision_id"] == v2_id, pub_out
+        assert pub_out["receipt"]["generation"] == "1", pub_out
+
+        # 3. Verify 409 REF_CONFLICT on stale expected_generation
+        conflict = run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v2",
+                "main",
+                "--endpoint",
+                endpoint,
+                "--repo-id",
+                shared_repo_id,
+                "--token",
+                TOKEN,
+                "--expected-generation",
+                "99",
+            ],
+            expect_ok=False,
+        )
+        assert b"REF_CONFLICT" in conflict.stderr, conflict.stderr
+
+        # 4. Snapshot v3, publish with expected_generation=1 and fixed idempotency key
+        f_v3 = tmp / "v3.txt"
+        f_v3.write_bytes(b"generation three payload\n")
+        run([forkfsd, "fs-write", repo_a, "/docs/v3.txt", str(f_v3)])
+        v3_id = json.loads(run([forkfsd, "fs-snapshot", repo_a, "v3"]).stdout)["revision_id"]
+
+        pub3_cmd = [
+            forkfsd,
+            "fs-publish",
+            repo_a,
+            "v3",
+            "main",
+            "--endpoint",
+            endpoint,
+            "--repo-id",
+            shared_repo_id,
+            "--token",
+            TOKEN,
+            "--expected-generation",
+            "1",
+            "--idempotency-key",
+            "fixed-key-gen2",
+        ]
+        pub3 = json.loads(run(pub3_cmd).stdout)
+        assert pub3["uploaded_revisions"] == "1", pub3
+        assert pub3["skipped_revisions"] == "2", pub3
+        assert pub3["ref"]["generation"] == "2", pub3
+
+        # Idempotent replay of exact same publish succeeds and returns identical receipt!
+        pub3_replay = json.loads(run(pub3_cmd).stdout)
+        assert pub3_replay["receipt"]["receipt_id"] == pub3["receipt"]["receipt_id"], pub3_replay
+
+        # 5. fs-remote-refs
+        refs_out = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-remote-refs",
+                    repo_a,
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--prefix",
+                    "ma",
+                ]
+            ).stdout
+        )
+        assert len(refs_out["refs"]) == 1 and refs_out["refs"][0]["name"] == "main", refs_out
+        assert refs_out["refs"][0]["revision_id"] == v3_id, refs_out
+
+        # 6. Cross-machine pull into brand-new empty Container B (not even fs-init'd!)
+        run([forkfsd, "init", repo_b])
+        pull_out = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_b,
+                    "main",
+                    "remote-v3",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--fork",
+                    "work",
+                ]
+            ).stdout
+        )
+        assert pull_out["revision_id"] == v3_id, pull_out
+        assert pull_out["ancestors_hydrated"] == "2", pull_out
+        assert pull_out["forked_world"] == "work", pull_out
+        assert state.pins_created == 1 and state.pins_released == 1, (
+            state.pins_created,
+            state.pins_released,
+        )
+
+        # Verify Machine B filesystem fidelity byte-for-byte
+        run([forkfsd, "fs-check", repo_b, "--world", "work"])
+        assert run([forkfsd, "fs-cat", repo_b, "/docs/hello.txt", "--world", "work"]).stdout == f_hello2.read_bytes()
+        assert run([forkfsd, "fs-cat", repo_b, "/docs/v3.txt", "--world", "work"]).stdout == f_v3.read_bytes()
+        assert run([forkfsd, "fs-cat", repo_b, "/chunked.bin", "--world", "work"]).stdout == expected_chunked
+        assert run([forkfsd, "fs-readlink", repo_b, "/docs/hello.link", "--world", "work"]).stdout == b"/docs/hello.txt"
+        assert (
+            run([forkfsd, "fs-xattr-get", repo_b, "/docs/hello.txt", "user.origin", "--world", "work"]).stdout
+            == b"meta-value-v1"
+        )
+        st_hard = json.loads(run([forkfsd, "fs-stat", repo_b, "/docs/hello.hard", "--world", "work"]).stdout)
+        assert st_hard["links"] == 2, st_hard
+
+        # Verify complete ancestry history and diff work locally on Machine B!
+        hist_b = json.loads(run([forkfsd, "fs-history", repo_b, "remote-v3"]).stdout)
+        hist_ids = [item["revision_id"] for item in hist_b["entries"]]
+        assert hist_ids == [v3_id, v2_id, v1_id], hist_ids
+
+        # Hydrating ancestor v1 on Machine B should reuse 100% of objects locally!
+        hyd_b_v1 = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-hydrate",
+                    repo_b,
+                    v1_id,
+                    "remote-v1",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert hyd_b_v1["hydrated_objects"] == "0", hyd_b_v1
+        assert int(hyd_b_v1["reused_local_objects"]) > 0, hyd_b_v1
+
+        diff_b = json.loads(run([forkfsd, "fs-diff", repo_b, "remote-v1", "remote-v3"]).stdout)
+        diff_paths = {entry["path"] for entry in diff_b["changes"]}
+        assert "/docs/v3.txt" in diff_paths and "/docs/added.txt" in diff_paths, diff_paths
+
+        # Confirm forked world is writable on Machine B, AND verify cross-repository
+        # pull -> fork -> snapshot (with smaller local source_sequence) -> publish back works!
+        run([forkfsd, "fs-write", repo_b, "/local_edit.txt", str(f_v3), "--world", "work"])
+        assert run([forkfsd, "fs-cat", repo_b, "/local_edit.txt", "--world", "work"]).stdout == f_v3.read_bytes()
+        b_v1_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v1", "--world", "work"]).stdout)["revision_id"]
+        hist_b_local = json.loads(run([forkfsd, "fs-history", repo_b, "b-v1"]).stdout)
+        assert [e["revision_id"] for e in hist_b_local["entries"]] == [b_v1_id, v3_id, v2_id, v1_id], hist_b_local
+        pub_b = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v1",
+                    "main",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--expected-generation",
+                    "2",
+                ]
+            ).stdout
+        )
+        assert pub_b["ref"]["revision_id"] == b_v1_id and pub_b["ref"]["generation"] == "3", pub_b
+
+        # Verify interrupted multi-pack publish retry with same --idempotency-key does NOT hit
+        # 409 IDEMPOTENCY_CONFLICT (pack keys are content-derived, not pack_idx-derived).
+        f_extra = tmp / "extra.txt"
+        f_extra.write_bytes(b"pack retry test payload\n")
+        run([forkfsd, "fs-write", repo_b, "/retry_pack.txt", str(f_extra), "--world", "work"])
+        b_v2_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v2", "--world", "work"]).stdout)["revision_id"]
+        # Pre-stage one object into a resumed upload session and simulate retry with same key:
+        pub_b2_cmd = [
+            forkfsd,
+            "fs-publish",
+            repo_b,
+            "b-v2",
+            "retry-ref",
+            "--endpoint",
+            endpoint,
+            "--repo-id",
+            shared_repo_id,
+            "--token",
+            TOKEN,
+            "--idempotency-key",
+            "stable-pack-retry-key",
+        ]
+        # Fail first commit with 422, then add a tiny missing object removal simulation by clearing 1 staged obj
+        # so the retry uploads a DIFFERENT subset of objects under the exact same upload_id & --idempotency-key!
+        state.fail_next_commit_422 = True
+        run(pub_b2_cmd, expect_ok=False)
+        with state.lock:
+            uid_retry = next(u for (r, u), d in state.uploads.items() if r == shared_repo_id and d["revision_id"] == b_v2_id)
+            # Drop one staged object so the retry fetches a smaller, different missing subset into the same upload_id!
+            first_key = next(iter(state.uploads[(shared_repo_id, uid_retry)]["staged"]))
+            del state.uploads[(shared_repo_id, uid_retry)]["staged"][first_key]
+        pub_b2_ok = json.loads(run(pub_b2_cmd).stdout)
+        assert pub_b2_ok["ref"]["revision_id"] == b_v2_id, pub_b2_ok
+
+        # Verify proactive upload lease renewal, proactive pin lease renewal, and 410 PIN_EXPIRED recovery!
+        f_lease = tmp / "lease.txt"
+        f_lease.write_bytes(b"lease renewal verification payload\n")
+        run([forkfsd, "fs-write", repo_b, "/lease.txt", str(f_lease), "--world", "work"])
+        b_v3_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v3", "--world", "work"]).stdout)["revision_id"]
+        state.short_lease_s = 1  # triggers immediate proactive renewal during upload & pull
+        pub_lease = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v3",
+                    "lease-ref",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert pub_lease["ref"]["revision_id"] == b_v3_id, pub_lease
+        assert state.upload_renewals >= 1, f"expected proactive upload lease renewal, got {state.upload_renewals}"
+
+        repo_d = str(tmp / "machine_d")
+        run([forkfsd, "init", repo_d])
+        state.inject_pin_expired_once = True
+        pull_lease = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_d,
+                    "lease-ref",
+                    "pulled-lease",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--fork",
+                    "lease-work",
+                ]
+            ).stdout
+        )
+        state.short_lease_s = 0
+        assert pull_lease["revision_id"] == b_v3_id, pull_lease
+        assert state.pin_renewals >= 1, f"expected proactive pin lease renewal, got {state.pin_renewals}"
+        assert run([forkfsd, "fs-cat", repo_d, "/lease.txt", "--world", "lease-work"]).stdout == f_lease.read_bytes()
+
+        # Verify capability negotiation with tight server limits (small packs, missing queries, and 1 rev/pin)
+        # AND async 202 Accepted commit verification with lease renewal!
+        f_tight1 = tmp / "tight1.bin"
+        f_tight2 = tmp / "tight2.bin"
+        f_tight1.write_bytes(bytes((i * 17) & 0xFF for i in range(180 * 1024)))
+        f_tight2.write_bytes(bytes((i * 29) & 0xFF for i in range(180 * 1024)))
+        run([forkfsd, "fs-write", repo_b, "/tight1.bin", str(f_tight1), "--world", "work"])
+        run([forkfsd, "fs-write", repo_b, "/tight2.bin", str(f_tight2), "--world", "work"])
+        b_v4_id = json.loads(run([forkfsd, "fs-snapshot", repo_b, "b-v4", "--world", "work"]).stdout)["revision_id"]
+
+        state.max_pack_records = 2
+        state.max_pack_payload_bytes = 262144  # 256 KiB (< 360 KiB total data, forces payload-size split too)
+        state.max_missing_query_ids = 3
+        state.max_pin_revisions = 1
+        state.async_commit_polls = 3
+        state.short_lease_s = 1
+        prev_missing = state.missing_calls
+        prev_packs = state.upload_pack_calls
+        prev_polls = state.async_status_polls
+        prev_up_renew = state.upload_renewals
+        pub_tight = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish",
+                    repo_b,
+                    "b-v4",
+                    "tight-ref",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                ]
+            ).stdout
+        )
+        assert pub_tight["ref"]["revision_id"] == b_v4_id, pub_tight
+        assert state.missing_calls - prev_missing >= 2, "expected chunked objects:missing under small limit"
+        assert state.upload_pack_calls - prev_packs >= 2, "expected multi-pack upload under small limits"
+        assert state.async_status_polls - prev_polls >= 3, "expected async 202 verification polling"
+        assert state.upload_renewals - prev_up_renew >= 1, "expected upload lease renewal during async verify"
+
+        repo_e = str(tmp / "machine_e")
+        run([forkfsd, "init", repo_e])
+        prev_pins = state.pins_created
+        prev_bg = state.batch_get_calls
+        pull_tight = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_e,
+                    "tight-ref",
+                    "pulled-tight",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token",
+                    TOKEN,
+                    "--fork",
+                    "tight-work",
+                ]
+            ).stdout
+        )
+        assert pull_tight["revision_id"] == b_v4_id, pull_tight
+        assert state.pins_created - prev_pins >= 2, "expected pin slicing under max_pin_revisions=1"
+        assert state.batch_get_calls - prev_bg >= 4, "expected chunked batch-get under small limits"
+        assert run([forkfsd, "fs-cat", repo_e, "/tight1.bin", "--world", "tight-work"]).stdout == f_tight1.read_bytes()
+        assert run([forkfsd, "fs-cat", repo_e, "/tight2.bin", "--world", "tight-work"]).stdout == f_tight2.read_bytes()
+
+        # Restore default limits for subsequent tests
+        state.max_pack_records = 1024
+        state.max_pack_payload_bytes = 16 * 1024 * 1024
+        state.max_missing_query_ids = 4096
+        state.max_pin_revisions = 64
+        state.async_commit_polls = 0
+        state.short_lease_s = 0
+
+        # 7. fs-hydrate by explicit revision ID against a READ-ONLY Revision Service + --token-env
+        state.read_only = True
+        run([forkfsd, "init", repo_c])
+        env_tok = os.environ.copy()
+        env_tok["MY_REV_SECRET"] = TOKEN
+        hyd_out = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-hydrate",
+                    repo_c,
+                    v1_id,
+                    "hydrated-v1",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token-env",
+                    "MY_REV_SECRET",
+                    "--fork",
+                    "ro-work",
+                ],
+                env=env_tok,
+            ).stdout
+        )
+        assert hyd_out["revision_id"] == v1_id, hyd_out
+        assert hyd_out["ancestors_hydrated"] == "0", hyd_out
+        assert run([forkfsd, "fs-cat", repo_c, "/docs/hello.txt", "--world", "ro-work"]).stdout == f_hello.read_bytes()
+        state.read_only = False
+
+        # 8. Online RPC publish & pull (`forkfsd serve --rpc` + `forkfsd request`) alongside GC
+        sock_dir = tmp / "run"
+        sock_dir.mkdir(mode=0o700)
+        sock_a = str(sock_dir / "a.sock")
+        sock_c = str(sock_dir / "c.sock")
+
+        proc_a = subprocess.Popen(
+            [forkfsd, "serve", repo_a, "--socket", sock_a, "--rpc"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        proc_c = subprocess.Popen(
+            [forkfsd, "serve", repo_c, "--socket", sock_c, "--rpc"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            for p, sp in ((proc_a, sock_a), (proc_c, sock_c)):
+                greeting = p.stdout.readline()
+                assert greeting, f"forkfsd serve failed to start for {sp}: {p.stderr.read()!r}"
+
+            # Reject --token-env over RPC
+            bad_env = run(
+                [
+                    forkfsd,
+                    "request",
+                    sock_a,
+                    "fs-remote-refs",
+                    "--endpoint",
+                    endpoint,
+                    "--repo-id",
+                    shared_repo_id,
+                    "--token-env",
+                    "HOME",
+                ],
+                expect_ok=False,
+            )
+            assert b"--token-env" in bad_env.stderr, bad_env.stderr
+
+            # Verify async RPC dispatch: while a slow remote fs-remote-refs (1.5s) is in flight,
+            # ordinary local RPCs (status) must complete immediately (< 0.5s) without blocking!
+            state.delay_next_refs_s = 1.5
+            slow_res = {}
+            def run_slow():
+                slow_res["out"] = run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_a,
+                        "fs-remote-refs",
+                        "--endpoint",
+                        endpoint,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                    ]
+                ).stdout
+            t_slow = threading.Thread(target=run_slow)
+            t_slow.start()
+            time.sleep(0.2)
+            t0 = time.monotonic()
+            st_fast = json.loads(run([forkfsd, "request", sock_a, "status"]).stdout)
+            dt_fast = time.monotonic() - t0
+            assert st_fast["state"] == "leveldb" and dt_fast < 0.6, f"RPC loop blocked during remote call: {dt_fast:.2f}s"
+            t_slow.join(timeout=10)
+            assert not t_slow.is_alive() and "refs" in json.loads(slow_res["out"]), slow_res
+
+            # Create v4 over RPC and publish over RPC
+            f_v4 = tmp / "v4.txt"
+            f_v4.write_bytes(b"rpc online publish v4\n")
+            run([forkfsd, "request", sock_a, "fs-write", "/docs/v4.txt", str(f_v4)])
+            v4_id = json.loads(run([forkfsd, "request", sock_a, "fs-snapshot", "v4"]).stdout)["revision_id"]
+            rpc_pub = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_a,
+                        "fs-publish",
+                        "v4",
+                        "rpc-branch",
+                        "--endpoint",
+                        endpoint,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                    ]
+                ).stdout
+            )
+            assert rpc_pub["ref"]["revision_id"] == v4_id, rpc_pub
+
+            # Pull over RPC into Machine C while running online GC!
+            rpc_pull = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "request",
+                        sock_c,
+                        "fs-pull",
+                        "rpc-branch",
+                        "rpc-v4",
+                        "--endpoint",
+                        endpoint,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                        "--fork",
+                        "rpc-work",
+                    ]
+                ).stdout
+            )
+            assert rpc_pull["revision_id"] == v4_id, rpc_pull
+            assert int(rpc_pull["reused_local_objects"]) > 0, rpc_pull
+            run([forkfsd, "request", sock_c, "gc-run"])
+            run([forkfsd, "request", sock_c, "fs-check", "--world", "rpc-work"])
+            assert (
+                run([forkfsd, "request", sock_c, "fs-cat", "/docs/v4.txt", "--world", "rpc-work"]).stdout
+                == f_v4.read_bytes()
+            )
+        finally:
+            for p in (proc_a, proc_c):
+                p.terminate()
+                p.wait(timeout=10)
+
+        print("revision_service_e2e: ALL PASSED")
+        return 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

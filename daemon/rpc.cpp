@@ -1,6 +1,8 @@
 #include "rpc.h"
 #include "namespace.h"
+#include "remote_revision_provider.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <charconv>
 #include <cstring>
@@ -12,6 +14,7 @@
 #include <system_error>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <thread>
 #include <unistd.h>
 
 namespace forkfs {
@@ -560,8 +563,24 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     else throw std::runtime_error("unsupported RPC command");
     return store.status();
 }
+struct AsyncRemoteJob {
+    std::atomic<bool> finished{false};
+    std::string reply;
+    std::thread worker;
+};
+struct WakePipe {
+    int fds[2]{-1,-1};
+    WakePipe(){
+        need(pipe(fds)==0,"RPC wake pipe failed");
+        for(int fd:fds)need(fcntl(fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0,"RPC wake pipe flags failed");
+    }
+    ~WakePipe(){for(int fd:fds)if(fd>=0)close(fd);}
+    void signal() const {char b=1;while(write(fds[1],&b,1)<0 && errno==EINTR){}}
+    void drain() const {char buf[64];while(read(fds[0],buf,sizeof(buf))>0){}}
+};
 struct Peer {
     int fd;std::string in,out;size_t sent=0;bool done=false;
+    std::shared_ptr<AsyncRemoteJob> async_job;
     Clock::time_point deadline=Clock::now()+std::chrono::seconds(5);
     explicit Peer(int n):fd(n){}
     ~Peer(){if(fd>=0)close(fd);}
@@ -577,16 +596,47 @@ bool owner(int fd){
 
 }
 void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& stopping){
-    std::vector<std::unique_ptr<Peer>> peers;Sessions sessions(container);
+    constexpr size_t kMaxConcurrentRemoteJobs=4;
+    WakePipe wake;
+    std::vector<std::unique_ptr<Peer>> peers;
+    std::vector<std::shared_ptr<AsyncRemoteJob>> active_jobs;
+    struct JobJoiner {
+        std::vector<std::shared_ptr<AsyncRemoteJob>>& jobs;
+        ~JobJoiner() {
+            for (auto& job : jobs) {
+                if (job && job->worker.joinable()) job->worker.join();
+            }
+        }
+    } join_guard{active_jobs};
+    Sessions sessions(container);
     while(!stopping){
         sessions.expire();
-        std::vector<pollfd> polls{{listener,POLLIN,0}};
-        for(const auto& p:peers)polls.push_back({p->fd,static_cast<short>(p->out.empty()?POLLIN:POLLOUT),0});
+        std::vector<pollfd> polls{{listener,POLLIN,0},{wake.fds[0],POLLIN,0}};
+        for(const auto& p:peers){
+            short ev=p->async_job?static_cast<short>(0):static_cast<short>(p->out.empty()?POLLIN:POLLOUT);
+            polls.push_back({p->fd,ev,0});
+        }
         int n=poll(polls.data(),polls.size(),100);
         if(n<0 && errno==EINTR)continue;need(n>=0,"RPC listener poll failed");
         need(!(polls[0].revents&(POLLERR|POLLHUP|POLLNVAL)),"RPC listener failed");
-        for(size_t i=0;i<peers.size();++i){auto& p=*peers[i];auto events=polls[i+1].revents;
-            if(Clock::now()>=p.deadline || (events&(POLLERR|POLLNVAL))){p.done=true;continue;}
+        if(polls[1].revents&POLLIN)wake.drain();
+        // Collect completed async remote revision jobs before handling peer I/O.
+        for(auto& p:peers){
+            if(p->async_job && p->async_job->finished.load(std::memory_order_acquire)){
+                if(p->async_job->worker.joinable())p->async_job->worker.join();
+                p->out=std::move(p->async_job->reply);
+                p->async_job.reset();
+                p->deadline=Clock::now()+std::chrono::seconds(5);
+            }
+        }
+        active_jobs.erase(std::remove_if(active_jobs.begin(),active_jobs.end(),[](const auto& job){
+            if(!job->finished.load(std::memory_order_acquire))return false;
+            if(job->worker.joinable())job->worker.join();
+            return true;
+        }),active_jobs.end());
+        for(size_t i=0;i<peers.size();++i){auto& p=*peers[i];auto events=polls[i+2].revents;
+            if((!p.async_job && Clock::now()>=p.deadline) || (events&(POLLERR|POLLNVAL))){p.done=true;continue;}
+            if(p.async_job){continue;}
             if(p.out.empty() && (events&(POLLIN|POLLHUP))){
                 char buf[16384];auto got=recv(p.fd,buf,sizeof(buf),0);
                 if(got<0){if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)p.done=true;}
@@ -599,15 +649,49 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                             auto length=u32(p.in,8);need(length>=4 && length<=limit,"invalid RPC request length");
                             need(p.in.size()<=header+length,"trailing RPC frame");
                             if(p.in.size()==header+length) {
-                                auto fields=decode(p.in);bool inode_request=fields[0].starts_with("inode-");
-                                try {p.out=response(0,dispatch(container,sessions,fields));}
-                                catch(const RpcError&){throw;}
-                                catch(const std::system_error& e){throw RpcError(e.code().value(),e.what());}
-                                catch(const std::exception& e){if(inode_request)throw RpcError(rpc_posix_error(e.what()),e.what());throw;}
+                                auto fields=decode(p.in);
+                                if(is_remote_revision_command(fields[0])){
+                                    for(const auto& a:fields){
+                                        if(a.find('\0')!=std::string::npos)throw RpcError(EINVAL,"NUL in RPC argument");
+                                    }
+                                    if(active_jobs.size()>=kMaxConcurrentRemoteJobs){
+                                        throw RpcError(EBUSY,"too many concurrent remote revision operations");
+                                    }
+                                    auto job=std::make_shared<AsyncRemoteJob>();
+                                    active_jobs.push_back(job);
+                                    const WakePipe* wake_ptr=&wake;
+                                    auto safe_err=[](uint32_t code,const char* what){
+                                        std::string msg=what?what:"error";
+                                        if(msg.size()>4096)msg.resize(4096);
+                                        return response(code,msg);
+                                    };
+                                    try{
+                                        job->worker=std::thread([job,&container,fields=std::move(fields),wake_ptr,safe_err]() mutable {
+                                            try{job->reply=response(0,run_remote_revision_command(container,fields,false));}
+                                            catch(const RpcError& e){job->reply=safe_err(static_cast<uint32_t>(e.code)+1,e.what());}
+                                            catch(const std::system_error& e){job->reply=safe_err(static_cast<uint32_t>(e.code().value())+1,e.what());}
+                                            catch(const std::exception& e){job->reply=safe_err(1,e.what());}
+                                            catch(...){job->reply=safe_err(1,"unknown remote revision error");}
+                                            job->finished.store(true,std::memory_order_release);
+                                            wake_ptr->signal();
+                                        });
+                                    }catch(...){
+                                        active_jobs.pop_back();
+                                        throw;
+                                    }
+                                    p.async_job=job;
+                                } else {
+                                    bool inode_request=fields[0].starts_with("inode-");
+                                    try {p.out=response(0,dispatch(container,sessions,fields));}
+                                    catch(const RpcError&){throw;}
+                                    catch(const std::system_error& e){throw RpcError(e.code().value(),e.what());}
+                                    catch(const std::exception& e){if(inode_request)throw RpcError(rpc_posix_error(e.what()),e.what());throw;}
+                                }
                             }
                         }
                     }catch(const RpcError& e){p.out=response(static_cast<uint32_t>(e.code)+1,e.what());}
                     catch(const std::exception& e){p.out=response(1,e.what());}
+                    if(!p.out.empty())p.deadline=Clock::now()+std::chrono::seconds(5);
                 }
             }
             if(!p.out.empty() && (events&POLLOUT)){

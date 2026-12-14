@@ -62,7 +62,10 @@ std::string request_rpc(const std::string& path,const std::vector<std::string>& 
 #ifdef __APPLE__
     int yes=1;need(setsockopt(peer.fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes))==0,"RPC socket SIGPIPE option failed");
 #endif
-    auto deadline=Clock::now()+std::chrono::seconds(10);
+    const bool remote_op=!fields.empty() &&
+        (fields[0]=="fs-publish" || fields[0]=="fs-pull" ||
+         fields[0]=="fs-hydrate" || fields[0]=="fs-remote-refs");
+    auto deadline=Clock::now()+std::chrono::seconds(remote_op?300:10);
     const sockaddr* address=reinterpret_cast<sockaddr*>(&addr);socklen_t address_size=sizeof(addr);
 #ifdef __APPLE__
     sockaddr_in internet{};
