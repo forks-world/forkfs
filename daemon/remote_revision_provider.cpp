@@ -1865,7 +1865,7 @@ Bytes RemoteTreeReader::fetch_object(const ObjectId& id) {
 
 std::map<ObjectId, Bytes> RemoteTreeReader::fetch_objects_batch(const std::vector<ObjectId>& ids) {
     std::map<ObjectId, Bytes> out;
-    std::vector<RevInventoryEntry> uncached;
+    std::vector<RevInventoryEntry> remaining;
     std::set<ObjectId> seen;
     for (const auto& id : ids) {
         if (!seen.insert(id).second) continue;
@@ -1873,31 +1873,66 @@ std::map<ObjectId, Bytes> RemoteTreeReader::fetch_objects_batch(const std::vecto
             ++stats_.cache_hits;
             out.emplace(id, std::move(*hit));
         } else {
-            uncached.push_back({id, 0});
+            remaining.push_back({id, 0});
         }
     }
-    if (uncached.empty()) return out;
+    if (remaining.empty()) return out;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    auto renew_in_stream = [&]() {
+        if (!use_pin_scope_ || pin_id_.empty()) return;
+        if (std::chrono::steady_clock::now() < next_renew_at_) return;
+        // Let PIN_EXPIRED propagate out of batch_get_objects_stream so we re-acquire
+        // a fresh pin and recompute scope_id / pack_context_hash cleanly.
+        auto exp = remote_.renew_pin_with_expiry(pin_id_);
+        int64_t now_utc = static_cast<int64_t>(std::time(nullptr));
+        int64_t rem = exp ? (*exp - now_utc) : limits_.default_lease_seconds;
+        next_renew_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(std::max<int64_t>(1, rem / 2));
+    };
+
+    int stalled_retries = 0;
+    while (!remaining.empty()) {
         maybe_renew_pin();
         std::string scope_kind = use_pin_scope_ ? "pin" : "revision";
         std::string scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
+        const size_t before_count = out.size();
+        uint64_t stream_cache_hits = 0;
         try {
-            auto recs = remote_.batch_get_objects(scope_kind, scope_id, uncached, nullptr);
-            stats_.remote_fetches += recs.size();
-            for (auto& rec : recs) {
-                out.emplace(rec.object_id, std::move(rec.payload));
-            }
+            remote_.batch_get_objects_stream(
+                scope_kind, scope_id, remaining,
+                [&](std::vector<RevPackRecord>&& batch) {
+                    for (auto& rec : batch) {
+                        out.emplace(rec.object_id, std::move(rec.payload));
+                    }
+                },
+                &stream_cache_hits,
+                renew_in_stream);
+            const uint64_t added = static_cast<uint64_t>(out.size() - before_count);
+            stats_.cache_hits += stream_cache_hits;
+            if (added > stream_cache_hits) stats_.remote_fetches += (added - stream_cache_hits);
             return out;
         } catch (const RevisionServiceError& e) {
-            if (use_pin_scope_ && e.code == "PIN_EXPIRED" && attempt == 0) {
+            const uint64_t added = static_cast<uint64_t>(out.size() - before_count);
+            stats_.cache_hits += stream_cache_hits;
+            if (added > stream_cache_hits) stats_.remote_fetches += (added - stream_cache_hits);
+            if (use_pin_scope_ && e.code == "PIN_EXPIRED") {
+                if (out.size() > before_count) {
+                    stalled_retries = 0;
+                } else if (++stalled_retries > 2) {
+                    throw;
+                }
+                std::vector<RevInventoryEntry> next_remaining;
+                next_remaining.reserve(remaining.size());
+                for (const auto& entry : remaining) {
+                    if (!out.contains(entry.object_id)) next_remaining.push_back(entry);
+                }
+                remaining = std::move(next_remaining);
                 acquire_read_pin();
                 continue;
             }
             throw;
         }
     }
-    throw RevisionServiceError(410, "PIN_EXPIRED", "remote read pin expired during batch read", true);
+    return out;
 }
 
 std::optional<ObjectId> RemoteTreeReader::lookup_value_id(const std::string& key) {
