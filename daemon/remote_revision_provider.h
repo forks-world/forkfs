@@ -54,6 +54,7 @@ struct PublishResult {
 struct PullOptions {
     std::string ref_or_revision;   // remote ref name (if !by_id) or 64-hex revision_id (if by_id)
     bool by_id = false;
+    std::string at_timestamp;      // optional RFC3339 UTC timestamp for point-in-time ref resolution
     std::string local_revision_name;
     std::string fork_world_name;   // optional: fork a writable World immediately after hydration
 };
@@ -83,6 +84,24 @@ struct RemoteAncestryItem {
 
 struct RemoteAncestryPage {
     std::vector<RemoteAncestryItem> items;
+    std::string next_cursor;
+};
+
+struct RemoteReflogEntry {
+    uint64_t generation = 0;
+    std::string action; // "cas" or "delete"
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    ObjectId previous_revision_id{};
+    std::string publisher;
+    std::string timestamp;
+    std::string receipt_id;
+    bool available = false;
+};
+
+struct RemoteReflogPage {
+    std::string ref;
+    std::vector<RemoteReflogEntry> items;
     std::string next_cursor;
 };
 
@@ -117,6 +136,12 @@ public:
 
     bool is_remote() const override { return true; }
     std::optional<RefHead> resolve_ref(const std::string& ref_name) override;
+    std::optional<RefHead> resolve_ref_at(const std::string& ref_name, const std::string& at_rfc3339);
+    RemoteReflogPage get_reflog_page(const std::string& ref_name,
+                                     size_t limit = 64,
+                                     const std::string& cursor = "",
+                                     const std::string& since_rfc3339 = "",
+                                     const std::string& until_rfc3339 = "");
     std::vector<RefHead> list_refs(const std::string& prefix = "") override;
     std::optional<RevisionMeta> get_revision_meta(const ObjectId& revision_id) override;
     Bytes get_object(const ObjectId& id) override;
