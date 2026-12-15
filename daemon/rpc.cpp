@@ -56,6 +56,12 @@ std::string quoted(const std::string& value){
     std::string out="\"";static constexpr char hex[]="0123456789abcdef";
     for(unsigned char c:value){if(c=='\"' || c=='\\')out+='\\';if(c<0x20){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=static_cast<char>(c);}return out+"\"";
 }
+std::string hex_encode(const std::string& value){
+    static constexpr char hex[]="0123456789abcdef";
+    std::string out;out.reserve(value.size()*2);
+    for(unsigned char c:value){out+=hex[c>>4];out+=hex[c&15];}
+    return out;
+}
 std::string inode_json(const InodeInfo& n){
     std::ostringstream out;out<<"{\"inode_id\":\""<<n.id<<"\",\"directory\":"<<(n.directory?"true":"false")
         <<",\"symlink\":"<<(n.symlink?"true":"false")<<",\"fifo\":"<<(n.fifo?"true":"false")<<",\"socket\":"<<(n.socket?"true":"false")<<",\"mode\":"<<n.mode<<",\"links\":"<<n.links<<",\"size\":"<<n.size
@@ -178,26 +184,28 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="gc-run")count=args.size()==5?5:1;
     if(op=="gc-start" || op=="gc-begin")count=args.size()==6?6:1;
     if(op=="fs-write" || op=="fs-save" || op=="fs-clone-file" || op=="fs-rename" || op=="fs-rename-excl" || op=="fs-exchange" || op=="fs-link" || op=="fs-fork" || op=="fs-restore" || op=="fs-append" || op=="fs-truncate" || op=="fs-open" || op=="fs-happend" || op=="fs-htruncate" || op=="fs-hread-next" || op=="fs-hwrite-next" || op=="fs-symlink" || op=="fs-chmod" || op=="fs-lchmod" || op=="fs-setmtime" || op=="fs-hchmod" || op=="fs-hsetmtime" || op=="fs-dir-page" || op=="fs-dir-entries" || op=="fs-hlock")count=3;
-    if(op=="fs-read-at" || op=="fs-write-at" || op=="fs-hread" || op=="fs-hwrite" || op=="fs-hwriteback" || op=="fs-hseek" || op=="fs-hrange-lock" || op=="fs-punch-hole" || op=="fs-hpunch-hole")count=4;
-    if(op=="fs-hmkdir")count=4;
+    if(op=="fs-read-at" || op=="fs-write-at" || op=="fs-hread" || op=="fs-hwrite" || op=="fs-hwriteback" || op=="inode-hwriteback-stat" || op=="fs-hseek" || op=="fs-hrange-lock" || op=="fs-punch-hole" || op=="fs-hpunch-hole")count=4;
+    if(op=="fs-hmkdir" || op=="fs-hmkdir-attrs")count=4;
     if(op=="fs-history")count=4;
     if(op=="fs-discard" || op=="fs-forget-revision")count=3;
     if(op=="fs-forget-revision-plan")count=2;
     if(op=="fs-merge-plan")count=4;
     if(op=="fs-merge")count=5;
     if(op=="inode-root" || op=="inode-sync" || op=="inode-space" || op=="fs-sync")count=1;
-    if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink")count=2;
+    if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink" || op=="inode-readlink-attrs")count=2;
     if(op=="inode-lookup" || op=="inode-open")count=3;
-    if(op=="inode-create" || op=="inode-mkdir" || op=="inode-symlink" || op=="inode-link")count=4;
-    if(op=="inode-mkfifo")count=4;
-    if(op=="inode-mksocket")count=4;
+    if(op=="inode-create" || op=="inode-create-file" || op=="inode-mkdir" || op=="inode-mkdir-attrs" || op=="inode-symlink" || op=="inode-symlink-attrs" || op=="inode-link" || op=="inode-link-attrs")count=4;
+    if(op=="inode-mkfifo" || op=="inode-mkfifo-attrs")count=4;
+    if(op=="inode-mksocket" || op=="inode-mksocket-attrs")count=4;
     if(op=="inode-remove" || op=="fs-diff")count=5;
+    if(op=="inode-remove-attrs")count=6;
     if(op=="inode-setattr")count=6;
     if(op=="inode-setattr-times")count=8;
     if(op=="fs-settimes" || op=="fs-lsettimes" || op=="fs-hsettimes")count=5;
     if(op=="inode-rename")count=7;
-    if(op=="fs-xattr-get" || op=="fs-xattr-remove" || op=="fs-hxattr-get" || op=="fs-hxattr-remove" || op=="inode-xattr-get" || op=="inode-xattr-remove")count=3;
-    if(op=="fs-xattr-set" || op=="fs-hxattr-set" || op=="inode-xattr-set")count=5;
+    if(op=="inode-rename-attrs")count=8;
+    if(op=="fs-xattr-get" || op=="fs-xattr-remove" || op=="fs-hxattr-get" || op=="fs-hxattr-remove" || op=="fs-hxattr-remove-attrs" || op=="inode-xattr-get" || op=="inode-xattr-remove" || op=="inode-xattr-remove-attrs")count=3;
+    if(op=="fs-xattr-set" || op=="fs-hxattr-set" || op=="fs-hxattr-set-attrs" || op=="inode-xattr-set" || op=="inode-xattr-set-attrs")count=5;
     if(op=="inode-setattr-flags")count=9;
     if(op=="fs-setflags" || op=="fs-lsetflags" || op=="fs-hsetflags")count=3;
     if(op=="inode-seek-region")count=5;
@@ -219,9 +227,9 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-set-volume-name" && args[1].find('\0')!=args[1].npos)throw RpcError(EINVAL,"NUL in volume name");
     need((op!="fs-diff" && op!="fs-history") || !selected_view,"invalid view selector for revision query");
     for(size_t i=0;i<args.size();++i) {
-        const bool binary=((op=="fs-xattr-set" || op=="fs-hxattr-set" || op=="inode-xattr-set") && i==4) ||
+        const bool binary=((op=="fs-xattr-set" || op=="fs-hxattr-set" || op=="fs-hxattr-set-attrs" || op=="inode-xattr-set" || op=="inode-xattr-set-attrs") && i==4) ||
                           ((op=="fs-write" || op=="fs-save" || op=="fs-append" || op=="fs-happend" || op=="fs-hwrite-next") && i==2) ||
-                          ((op=="fs-write-at" || op=="fs-hwrite" || op=="fs-hwriteback") && i==3);
+                          ((op=="fs-write-at" || op=="fs-hwrite" || op=="fs-hwriteback" || op=="inode-hwriteback-stat") && i==3);
         if(!binary && args[i].find('\0')!=std::string::npos)throw RpcError(EINVAL,"NUL in RPC argument");
     }
     if(op=="session-open") {
@@ -298,7 +306,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         return store.gc_start(opts).to_json();
     }
-    bool handle_op=op=="fs-open" || op=="fs-close" || op=="fs-dup" || (op.starts_with("fs-h") && op!="fs-history");
+    bool handle_op=op=="fs-open" || op=="fs-close" || op=="fs-dup" || op=="inode-hwriteback-stat" || (op.starts_with("fs-h") && op!="fs-history");
     bool dir_op=op.starts_with("fs-dir-");
     need(!(handle_op || dir_op || op.starts_with("inode-")) || !session_token.empty(),"handle operations require --session TOKEN");
     Activity activity{session_token.empty()?nullptr:&sessions.acquire(session_token)};
@@ -312,13 +320,22 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     }
     if(op=="status")return store.status();
     if(op=="storage-profile")return store.storage_profile();
-    static const std::set<std::string> reads{"fs-volume-name","fs-seek-region","fs-hseek-region","inode-seek-region","fs-xattr-get","fs-xattr-list","fs-hxattr-get","fs-hxattr-list","inode-xattr-get","inode-xattr-list","fs-history","fs-diff","fs-cat","fs-read-at","fs-ls","fs-stat","fs-lstat","fs-readlink","fs-check","fs-worlds","fs-revisions","fs-snapshot","fs-fork",
+    static const std::set<std::string> reads{"fs-volume-name","fs-seek-region","fs-hseek-region","inode-seek-region","inode-readlink-attrs","fs-xattr-get","fs-xattr-list","fs-hxattr-get","fs-hxattr-list","inode-xattr-get","inode-xattr-list","fs-history","fs-diff","fs-cat","fs-read-at","fs-ls","fs-stat","fs-lstat","fs-readlink","fs-check","fs-worlds","fs-revisions","fs-snapshot","fs-fork",
         "fs-hstat","fs-hread","fs-hread-next","fs-hseek","fs-close","fs-dup","fs-hlock","fs-hrange-lock","fs-dir-open","fs-dir-page","fs-dir-entries","fs-dir-rewind","fs-dir-close"};
     sessions.authorize(session_token,view,revision,!reads.contains(op));
     if(op.starts_with("inode-") && op!="inode-root")sessions.mount_require(session_token,view,revision);
     Namespace fs(store,view,revision);
     if(op=="fs-hmkdir") {
         return inode_json(fs.handle_mkdir(args[1],args[2],number(args[3])))+"\n";
+    }
+    if(op=="fs-hmkdir-attrs") {
+        auto created=fs.handle_mkdir(args[1],args[2],number(args[3]));
+        auto parent=fs.handle_stat(args[1]);
+        return "{\"inode\":"+inode_json(created)+",\"parent\":"+inode_json(parent)+"}\n";
+    }
+    if(op=="inode-hwriteback-stat") {
+        fs.handle_writeback(args[1],number(args[2]),std::vector<unsigned char>(args[3].begin(),args[3].end()));
+        return inode_json(fs.handle_stat(args[1]))+"\n";
     }
     // RPC dispatch is serial. Resolve inode identities and mutate under the same
     // dispatch turn; another RPC cannot retarget the path between these steps.
@@ -332,6 +349,25 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         auto root_info=fs.lstat("/");auto cursor=fs.open_directory("/");(void)fs.read_directory(cursor,1);sessions.mount_acquire(session_token,view,revision);
         return "{\"inode\":"+inode_json(root_info)+",\"repository\":"+quoted(store.repository_id())+
             ",\"uid\":"+std::to_string(geteuid())+",\"gid\":"+std::to_string(getegid())+"}\n";
+    }
+    if(op=="inode-xattr-set-attrs" || op=="inode-xattr-remove-attrs") {
+        auto path=fs.path_for_inode(args[1]);
+        if(op=="inode-xattr-set-attrs"){
+            auto policy=Namespace::xattr_policy(args[3]);std::vector<unsigned char> value(args[4].begin(),args[4].end());
+            fs.set_xattr(path,args[2],value,policy);
+        } else {
+            fs.remove_xattr(path,args[2]);
+        }
+        return inode_json(fs.lstat(path))+"\n";
+    }
+    if(op=="fs-hxattr-set-attrs" || op=="fs-hxattr-remove-attrs") {
+        if(op=="fs-hxattr-set-attrs"){
+            auto policy=Namespace::xattr_policy(args[3]);std::vector<unsigned char> value(args[4].begin(),args[4].end());
+            fs.handle_set_xattr(args[1],args[2],value,policy);
+        } else {
+            fs.handle_remove_xattr(args[1],args[2]);
+        }
+        return inode_json(fs.handle_stat(args[1]))+"\n";
     }
     if(op.starts_with("inode-xattr-")){args[1]=fs.path_for_inode(args[1]);op="fs-xattr-"+op.substr(12);args[0]=op;}
     if(op=="inode-seek-region" || op=="fs-seek-region" || op=="fs-hseek-region") {
@@ -350,6 +386,98 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         if(store.requires_reopen())throw RpcError(EIO,"storage requires reopen after write failure");
         store.sync();
         return store.status();
+    }
+    if(op=="inode-readlink-attrs") {
+        auto path=fs.path_for_inode(args[1]);
+        auto target=fs.readlink(path);
+        auto info=fs.lstat(path);
+        return "{\"target_hex\":\""+hex_encode(target)+"\",\"inode\":"+inode_json(info)+"}\n";
+    }
+    if(op=="inode-create-file") {
+        auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
+        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
+        auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
+        auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
+        Namespace::OpenOptions opts;opts.mode=static_cast<uint32_t>(mode);opts.create=true;opts.exclusive=true;opts.nofollow=true;
+        auto handle=fs.open(path,Namespace::Access::ReadWrite,opts);
+        InodeInfo created{};
+        try{created=fs.handle_stat(handle);}catch(...){fs.close(handle);throw;}
+        fs.close(handle);
+        auto parent=fs.lstat(parent_path);
+        return "{\"inode\":"+inode_json(created)+",\"parent\":"+inode_json(parent)+"}\n";
+    }
+    if(op=="inode-mkdir-attrs" || op=="inode-mkfifo-attrs" || op=="inode-mksocket-attrs") {
+        auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
+        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
+        auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
+        auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
+        if(op=="inode-mkdir-attrs")fs.mkdir(path,static_cast<uint32_t>(mode));
+        else if(op=="inode-mkfifo-attrs")fs.mkfifo(path,static_cast<uint32_t>(mode));
+        else fs.mksocket(path,static_cast<uint32_t>(mode));
+        return "{\"inode\":"+inode_json(fs.lstat(path))+",\"parent\":"+inode_json(fs.lstat(parent_path))+"}\n";
+    }
+    if(op=="inode-symlink-attrs") {
+        auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
+        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
+        auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
+        fs.symlink(args[3],path);
+        return "{\"inode\":"+inode_json(fs.lstat(path))+",\"parent\":"+inode_json(fs.lstat(parent_path))+"}\n";
+    }
+    if(op=="inode-link-attrs") {
+        auto source=fs.path_for_inode(args[1]);
+        auto parent_path=fs.path_for_inode(args[2]);need(fs.lstat(parent_path).directory,"parent is not a directory");
+        need(!args[3].empty() && args[3]!="." && args[3]!=".." && args[3].find('/')==args[3].npos,"invalid mount name");
+        auto target=parent_path=="/"?parent_path+args[3]:parent_path+"/"+args[3];
+        fs.link(source,target);
+        return "{\"inode\":"+inode_json(fs.lstat(target))+",\"parent\":"+inode_json(fs.lstat(parent_path))+"}\n";
+    }
+    if(op=="inode-remove-attrs") {
+        auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
+        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
+        auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
+        auto pre=fs.lstat(path);need(pre.id==args[3],"invalid stale directory entry");
+        need(args[4]=="file" || args[4]=="directory","invalid removal type");
+        if(args[5]!="-"){require_owned_handle(args[5]);need(fs.handle_stat(args[5]).id==args[3],"invalid inode/handle pairing");}
+        fs.remove(path,args[4]=="directory");
+        InodeInfo post{};
+        if(args[5]!="-"){post=fs.handle_stat(args[5]);}
+        else {
+            bool live=false;
+            try{auto other=fs.path_for_inode(args[3]);post=fs.lstat(other);live=true;}catch(...){}
+            if(!live){post=pre;post.links=pre.directory?0:(pre.links>0?pre.links-1:0);}
+        }
+        return "{\"item\":"+inode_json(post)+",\"parent\":"+inode_json(fs.lstat(parent_path))+"}\n";
+    }
+    if(op=="inode-rename-attrs") {
+        auto src_parent=fs.path_for_inode(args[1]);need(fs.lstat(src_parent).directory,"parent is not a directory");
+        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
+        auto source=src_parent=="/"?src_parent+args[2]:src_parent+"/"+args[2];
+        auto dst_parent=fs.path_for_inode(args[3]);need(fs.lstat(dst_parent).directory,"parent is not a directory");
+        need(!args[4].empty() && args[4]!="." && args[4]!=".." && args[4].find('/')==args[4].npos,"invalid mount name");
+        auto target=dst_parent=="/"?dst_parent+args[4]:dst_parent+"/"+args[4];
+        need(fs.lstat(source).id==args[5],"invalid stale source entry");
+        std::optional<InodeInfo> over_pre;
+        if(args[6]!="-"){over_pre=fs.lstat(target);need(over_pre->id==args[6],"invalid stale target entry");}
+        else {bool missing=false;try{(void)fs.lstat(target);}catch(const std::system_error& e){if(e.code()==std::error_code(ENOENT,std::generic_category()))missing=true;else throw;}
+            catch(const std::runtime_error& e){if(std::string_view(e.what())=="path not found")missing=true;else throw;}
+            need(missing,"target already exists");}
+        if(args[7]!="-"){require_owned_handle(args[7]);need(args[6]!="-" && fs.handle_stat(args[7]).id==args[6],"invalid inode/handle pairing");}
+        fs.rename(source,target);
+        auto moved=fs.lstat(target);
+        auto src_info=fs.lstat(src_parent);
+        auto dst_info=dst_parent==src_parent?src_info:fs.lstat(dst_parent);
+        std::string over_json="null";
+        if(over_pre && args[6]!=args[5]){
+            InodeInfo over_post{};
+            if(args[7]!="-"){over_post=fs.handle_stat(args[7]);}
+            else {
+                bool live=false;
+                try{auto other=fs.path_for_inode(args[6]);over_post=fs.lstat(other);live=true;}catch(...){}
+                if(!live){over_post=*over_pre;over_post.links=over_pre->directory?0:(over_pre->links>0?over_pre->links-1:0);}
+            }
+            over_json=inode_json(over_post);
+        }
+        return "{\"item\":"+inode_json(moved)+",\"source_parent\":"+inode_json(src_info)+",\"destination_parent\":"+inode_json(dst_info)+",\"over\":"+over_json+"}\n";
     }
     if(op=="inode-lookup"){auto path=child(args[1],args[2]);op="fs-lstat";args={op,path};}
     else if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink" || op=="inode-open") {
@@ -580,12 +708,19 @@ struct WakePipe {
     void drain() const {char buf[64];while(read(fds[0],buf,sizeof(buf))>0){}}
 };
 struct Peer {
-    int fd;std::string in,out;size_t sent=0;bool done=false;
+    int fd;std::string in,out;size_t sent=0;bool done=false,close_after_reply=false;
     std::shared_ptr<AsyncRemoteJob> async_job;
-    Clock::time_point deadline=Clock::now()+std::chrono::seconds(5);
+    Clock::time_point deadline=Clock::now()+std::chrono::seconds(30);
     explicit Peer(int n):fd(n){}
     ~Peer(){if(fd>=0)close(fd);}
 };
+ssize_t send_nosigpipe(int fd,const char* data,size_t size){
+#ifdef __APPLE__
+    return send(fd,data,size,0);
+#else
+    return send(fd,data,size,MSG_NOSIGNAL);
+#endif
+}
 bool owner(int fd){
 #ifdef __APPLE__
     uid_t uid;gid_t gid;return getpeereid(fd,&uid,&gid)==0 && uid==geteuid();
@@ -641,16 +776,23 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
             if(p.out.empty() && (events&(POLLIN|POLLHUP))){
                 char buf[16384];auto got=recv(p.fd,buf,sizeof(buf),0);
                 if(got<0){if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)p.done=true;}
-                else if(got==0){p.out=response(1,"truncated RPC request");}
-                else {
+                else if(got==0){
+                    if(p.in.empty()){p.done=true;}
+                    else {p.out=response(1,"truncated RPC request");p.close_after_reply=true;}
+                } else {
+                    if(p.in.empty())p.deadline=Clock::now()+std::chrono::seconds(5);
                     p.in.append(buf,got);
+                    bool frame_parsed=false;
                     try{
                         if(p.in.size()>=header){
-                            need(!memcmp(p.in.data(),"FFRPC001",8),"unsupported RPC protocol");
+                            const bool keepalive=!memcmp(p.in.data(),"FFRPC002",8);
+                            need(keepalive || !memcmp(p.in.data(),"FFRPC001",8),"unsupported RPC protocol");
+                            if(!keepalive)p.close_after_reply=true;
                             auto length=u32(p.in,8);need(length>=4 && length<=limit,"invalid RPC request length");
                             need(p.in.size()<=header+length,"trailing RPC frame");
                             if(p.in.size()==header+length) {
                                 auto fields=decode(p.in);
+                                frame_parsed=true;
                                 if(is_remote_revision_command(fields[0])){
                                     for(const auto& a:fields){
                                         if(a.find('\0')!=std::string::npos)throw RpcError(EINVAL,"NUL in RPC argument");
@@ -668,7 +810,12 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                     };
                                     try{
                                         job->worker=std::thread([job,&container,fields=std::move(fields),wake_ptr,safe_err]() mutable {
-                                            try{job->reply=response(0,run_remote_revision_command(container,fields,false));}
+                                            try{
+                                                if(!container.requires_reopen())container.sync();
+                                                auto reply_data=run_remote_revision_command(container,fields,false);
+                                                if(!container.requires_reopen())container.sync();
+                                                job->reply=response(0,std::move(reply_data));
+                                            }
                                             catch(const RpcError& e){job->reply=safe_err(static_cast<uint32_t>(e.code)+1,e.what());}
                                             catch(const std::system_error& e){job->reply=safe_err(static_cast<uint32_t>(e.code().value())+1,e.what());}
                                             catch(const std::exception& e){job->reply=safe_err(1,e.what());}
@@ -690,24 +837,44 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                 }
                             }
                         }
-                    }catch(const RpcError& e){p.out=response(static_cast<uint32_t>(e.code)+1,e.what());}
-                    catch(const std::exception& e){p.out=response(1,e.what());}
-                    if(!p.out.empty())p.deadline=Clock::now()+std::chrono::seconds(5);
+                    }catch(const RpcError& e){p.out=response(static_cast<uint32_t>(e.code)+1,e.what());if(!frame_parsed)p.close_after_reply=true;}
+                    catch(const std::exception& e){p.out=response(1,e.what());if(!frame_parsed)p.close_after_reply=true;}
+                    if(!p.out.empty()){
+                        p.deadline=Clock::now()+std::chrono::seconds(5);
+                        auto sent=send_nosigpipe(p.fd,p.out.data()+p.sent,p.out.size()-p.sent);
+                        if(sent>0){
+                            p.sent+=sent;
+                            if(p.sent==p.out.size()){
+                                if(p.close_after_reply){p.done=true;}
+                                else{p.in.clear();p.out.clear();p.sent=0;p.deadline=Clock::now()+std::chrono::seconds(30);}
+                            }
+                        } else if(sent==0 || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)){
+                            p.done=true;
+                        }
+                    }
                 }
             }
-            if(!p.out.empty() && (events&POLLOUT)){
-                auto sent=send(p.fd,p.out.data()+p.sent,p.out.size()-p.sent,0);
-                if(sent>0){p.sent+=sent;if(p.sent==p.out.size())p.done=true;}
+            if(!p.done && !p.out.empty() && (events&POLLOUT)){
+                auto sent=send_nosigpipe(p.fd,p.out.data()+p.sent,p.out.size()-p.sent);
+                if(sent>0){
+                    p.sent+=sent;
+                    if(p.sent==p.out.size()){
+                        if(p.close_after_reply){p.done=true;}
+                        else{p.in.clear();p.out.clear();p.sent=0;p.deadline=Clock::now()+std::chrono::seconds(30);}
+                    }
+                }
                 else if(sent==0 || (errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR))p.done=true;
             }
         }
         peers.erase(std::remove_if(peers.begin(),peers.end(),[](const auto& p){return p->done;}),peers.end());
         if(polls[0].revents&POLLIN){int fd=accept(listener,nullptr,nullptr);
             if(fd>=0){auto p=std::make_unique<Peer>(fd);
-                if(peers.size()<16 && owner(fd) && fcntl(fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0)peers.push_back(std::move(p));
+                if(peers.size()<32 && owner(fd) && fcntl(fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0)peers.push_back(std::move(p));
             }else need(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR,"RPC accept failed");
         }
     }
+    if(!container.requires_reopen()){try{container.sync();}catch(...){}}
     sessions.shutdown();
+    if(!container.requires_reopen()){try{container.sync();}catch(...){}}
 }
 }

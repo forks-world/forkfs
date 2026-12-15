@@ -12,6 +12,7 @@
 #include <os/log.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <cstdlib>
 #endif
 namespace forkfs { namespace {
@@ -51,21 +52,26 @@ void authenticate(int fd,const LoopbackEndpoint& endpoint,Clock::time_point dead
     transfer(digest,sizeof digest,true);
 }
 #endif
-}
-std::string request_rpc(const std::string& path,const std::vector<std::string>& fields,const LoopbackEndpoint* loopback){
+std::string encode_request(const std::vector<std::string>& fields,bool keepalive=false){
     need(!fields.empty() && fields.size()<=16,"RPC requires 1..16 fields");std::string payload;put32(payload,fields.size());
     for(const auto& field:fields){need(field.size()<=limit,"oversized RPC field");put32(payload,field.size());payload+=field;}
-    auto request=frame("FFRPC001",payload);sockaddr_un addr{};
+    return frame(keepalive?"FFRPC002":"FFRPC001",payload);
+}
+Clock::time_point deadline_for(const std::vector<std::string>& fields){
+    const bool remote_op=!fields.empty() &&
+        (fields[0]=="fs-publish" || fields[0]=="fs-pull" ||
+         fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
+    return Clock::now()+std::chrono::seconds(remote_op?300:10);
+}
+int open_rpc_socket(const std::string& path,const LoopbackEndpoint* loopback,Clock::time_point deadline){
+    sockaddr_un addr{};
     if(!loopback){need(path.size()<sizeof(addr.sun_path),"socket path too long");addr.sun_family=AF_UNIX;memcpy(addr.sun_path,path.c_str(),path.size()+1);}
     Peer peer(socket(loopback?AF_INET:AF_UNIX,SOCK_STREAM,0));need(peer.fd>=0,"RPC socket failed");
     need(fcntl(peer.fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(peer.fd,F_SETFL,O_NONBLOCK)==0,"RPC socket flags failed");
 #ifdef __APPLE__
     int yes=1;need(setsockopt(peer.fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes))==0,"RPC socket SIGPIPE option failed");
+    if(loopback)(void)setsockopt(peer.fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof(yes));
 #endif
-    const bool remote_op=!fields.empty() &&
-        (fields[0]=="fs-publish" || fields[0]=="fs-pull" ||
-         fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
-    auto deadline=Clock::now()+std::chrono::seconds(remote_op?300:10);
     const sockaddr* address=reinterpret_cast<sockaddr*>(&addr);socklen_t address_size=sizeof(addr);
 #ifdef __APPLE__
     sockaddr_in internet{};
@@ -77,7 +83,10 @@ std::string request_rpc(const std::string& path,const std::vector<std::string>& 
 #ifdef __APPLE__
         if(errno!=EINPROGRESS){
             const int error=errno;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-attributes"
             os_log_error(OS_LOG_DEFAULT,"ForkFS RPC connect failed: errno=%d (%{public}s), socket=%{public}s",error,strerror(error),path.c_str());
+#pragma clang diagnostic pop
             errno=error;
         }
 #endif
@@ -91,20 +100,23 @@ std::string request_rpc(const std::string& path,const std::vector<std::string>& 
     struct ucred credentials{};socklen_t credential_size=sizeof(credentials);
     need(getsockopt(peer.fd,SOL_SOCKET,SO_PEERCRED,&credentials,&credential_size)==0 && credentials.uid==geteuid(),"RPC server identity mismatch");
 #endif
+    int fd=peer.fd;peer.fd=-1;return fd;
+}
+std::pair<uint32_t,std::string> exchange_frame(int fd,const std::string& request,Clock::time_point deadline){
     size_t sent=0;
     while(sent<request.size()){
-        wait_fd(peer.fd,POLLOUT,deadline);
+        wait_fd(fd,POLLOUT,deadline);
 #ifdef __APPLE__
-        auto n=send(peer.fd,request.data()+sent,request.size()-sent,0);
+        auto n=send(fd,request.data()+sent,request.size()-sent,0);
 #else
-        auto n=send(peer.fd,request.data()+sent,request.size()-sent,MSG_NOSIGNAL);
+        auto n=send(fd,request.data()+sent,request.size()-sent,MSG_NOSIGNAL);
 #endif
         if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
         need(n>0,"RPC send failed");sent+=n;
     }
     std::string reply;size_t target=header;
-    while(reply.size()<target){wait_fd(peer.fd,POLLIN,deadline);char buf[16384];
-        auto n=recv(peer.fd,buf,std::min(sizeof(buf),target-reply.size()),0);
+    while(reply.size()<target){wait_fd(fd,POLLIN,deadline);char buf[16384];
+        auto n=recv(fd,buf,std::min(sizeof(buf),target-reply.size()),0);
         if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
         need(n>0,"truncated RPC reply");reply.append(buf,n);
         if(reply.size()==header){need(!memcmp(reply.data(),"FFRSP001",8),"unsupported RPC reply");auto length=u32(reply,8);
@@ -112,7 +124,79 @@ std::string request_rpc(const std::string& path,const std::vector<std::string>& 
     }
     auto code=u32(reply,header);auto value=reply.substr(header+4);
     need(code<=4096,"invalid RPC result code");
+    return {code,std::move(value)};
+}
+}
+std::string request_rpc(const std::string& path,const std::vector<std::string>& fields,const LoopbackEndpoint* loopback){
+    auto request=encode_request(fields);
+    auto deadline=deadline_for(fields);
+    Peer peer(open_rpc_socket(path,loopback,deadline));
+    auto [code,value]=exchange_frame(peer.fd,request,deadline);
     if(code>1)throw RpcError(static_cast<int>(code-1),value);
     if(code)throw std::runtime_error(value);return value;
+}
+
+RpcConnection::RpcConnection(std::string socket,std::optional<LoopbackEndpoint> loopback)
+    : socket_(std::move(socket)), loopback_(std::move(loopback)) {}
+RpcConnection::~RpcConnection(){close();}
+void RpcConnection::close() noexcept {
+    if(fd_>=0){::close(fd_);fd_=-1;}
+}
+bool RpcConnection::peer_closed() const {
+    if(fd_<0)return true;
+    pollfd p{fd_,POLLIN,0};
+    int r=poll(&p,1,0);
+    if(r<0)return true;
+    if(r==0)return false;
+    if(p.revents&(POLLERR|POLLHUP|POLLNVAL))return true;
+    if(p.revents&POLLIN){
+        char byte=0;
+        auto n=recv(fd_,&byte,1,MSG_PEEK);
+        if(n==0)return true;
+        if(n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)return true;
+    }
+    return false;
+}
+void RpcConnection::connect_locked(Clock::time_point deadline){
+    close();
+    fd_=open_rpc_socket(socket_,loopback_?&*loopback_:nullptr,deadline);
+}
+std::string RpcConnection::request(const std::vector<std::string>& fields){
+    auto encoded=encode_request(fields,true);
+    auto deadline=deadline_for(fields);
+    bool reused=false;
+    if(fd_<0 || peer_closed()){
+        connect_locked(deadline);
+    } else {
+        reused=true;
+    }
+    std::pair<uint32_t,std::string> reply;
+    try {
+        reply=exchange_frame(fd_,encoded,deadline);
+    } catch(...) {
+        close();
+        if(reused){
+            const bool idempotent=!fields.empty() &&
+                (fields[0]=="status" || fields[0]=="inode-root" || fields[0]=="inode-stat" ||
+                 fields[0]=="inode-lookup" || fields[0]=="inode-space" || fields[0]=="inode-readlink" ||
+                 fields[0]=="inode-readlink-attrs" || fields[0]=="inode-seek-region" ||
+                 fields[0]=="fs-hstat" || fields[0]=="fs-hread" || fields[0]=="fs-volume-name" ||
+                 fields[0]=="fs-hxattr-get" || fields[0]=="fs-hxattr-list" ||
+                 fields[0]=="inode-xattr-get" || fields[0]=="inode-xattr-list" ||
+                 fields[0]=="session-keepalive");
+            if(idempotent){
+                connect_locked(deadline);
+                try { reply=exchange_frame(fd_,encoded,deadline); }
+                catch(...) { close(); throw; }
+            } else {
+                throw;
+            }
+        } else {
+            throw;
+        }
+    }
+    if(reply.first>1)throw RpcError(static_cast<int>(reply.first-1),reply.second);
+    if(reply.first)throw std::runtime_error(reply.second);
+    return std::move(reply.second);
 }
 }

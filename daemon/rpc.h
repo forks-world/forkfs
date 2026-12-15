@@ -4,6 +4,8 @@
 #include <csignal>
 #include <stdexcept>
 #include <cerrno>
+#include <chrono>
+#include <optional>
 #include <string_view>
 #include <cstdint>
 namespace forkfs {
@@ -62,4 +64,22 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
 // The private mount descriptor carries a fresh per-bridge 256-bit key.
 struct LoopbackEndpoint { uint16_t port=0; std::string key; };
 std::string request_rpc(const std::string& socket,const std::vector<std::string>& fields,const LoopbackEndpoint* loopback=nullptr);
+
+// Reusable keep-alive RPC connection (single authenticated connection across sequential requests).
+// Callers must serialize concurrent calls externally.
+class RpcConnection {
+public:
+    explicit RpcConnection(std::string socket, std::optional<LoopbackEndpoint> loopback = std::nullopt);
+    ~RpcConnection();
+    RpcConnection(const RpcConnection&) = delete;
+    RpcConnection& operator=(const RpcConnection&) = delete;
+    std::string request(const std::vector<std::string>& fields);
+    void close() noexcept;
+private:
+    void connect_locked(std::chrono::steady_clock::time_point deadline);
+    bool peer_closed() const;
+    std::string socket_;
+    std::optional<LoopbackEndpoint> loopback_;
+    int fd_ = -1;
+};
 }

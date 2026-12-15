@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -59,37 +60,81 @@ def same_user(peer):
     return uid == os.geteuid()
 
 
-def frame(peer, magic, deadline):
-    header = receive(peer, 12, deadline)
+def receive_optional(peer, size, deadline):
+    result = bytearray()
+    while len(result) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('bridge request deadline exceeded')
+        peer.settimeout(remaining)
+        data = peer.recv(size - len(result))
+        if not data:
+            if not result:
+                return None
+            raise ValueError('truncated bridge request')
+        result.extend(data)
+    return bytes(result)
+
+
+def frame(peer, magics, deadline, *, allow_eof=False):
+    header = receive_optional(peer, 12, deadline) if allow_eof else receive(peer, 12, deadline)
+    if header is None:
+        return None
     size, = struct.unpack('<I', header[8:])
-    if header[:8] != magic or not 4 <= size <= LIMIT:
+    allowed = (magics,) if isinstance(magics, bytes) else magics
+    if header[:8] not in allowed or not 4 <= size <= LIMIT:
         raise ValueError('invalid bridge frame')
     return header + receive(peer, size, deadline)
 
 
 def handle(client, backend_path, key):
-    deadline = time.monotonic() + 10
+    auth_deadline = time.monotonic() + 10
     with client:
         try:
-            hello = receive(client, 40, deadline)
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            hello = receive(client, 40, auth_deadline)
             if hello[:8] != b'FFBR001!':
                 return
             nonces = hello[8:] + secrets.token_bytes(32)
             proof = hmac.digest(key, b'FFBR001S' + nonces, hashlib.sha256)
-            send(client, nonces[32:] + proof, deadline)
+            send(client, nonces[32:] + proof, auth_deadline)
             expected = hmac.digest(key, b'FFBR001C' + nonces, hashlib.sha256)
-            if not hmac.compare_digest(receive(client, 32, deadline), expected):
+            if not hmac.compare_digest(receive(client, 32, auth_deadline), expected):
                 return
-            request = frame(client, b'FFRPC001', deadline)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as backend:
-                backend.settimeout(max(0.001, deadline - time.monotonic()))
-                backend.connect(str(backend_path))
-                if not same_user(backend):
-                    raise ValueError('daemon identity mismatch')
-                send(backend, request, deadline)
-                send(client, frame(backend, b'FFRSP001', deadline), deadline)
-        except (OSError, ValueError):
-            # Authentication failures and abandoned requests never reach dispatch.
+            backend = None
+            try:
+                while True:
+                    idle_deadline = time.monotonic() + 20
+                    if backend is not None:
+                        remaining = idle_deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        readable, _, _ = select.select([client, backend], [], [], remaining)
+                        if not readable or backend in readable:
+                            return
+                    request = frame(client, (b'FFRPC001', b'FFRPC002'), idle_deadline, allow_eof=True)
+                    if request is None:
+                        return
+                    io_deadline = time.monotonic() + 30
+                    if backend is None:
+                        backend = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        backend.settimeout(10)
+                        backend.connect(str(backend_path))
+                        if not same_user(backend):
+                            raise ValueError('daemon identity mismatch')
+                    send(backend, request, io_deadline)
+                    reply = frame(backend, b'FFRSP001', io_deadline)
+                    send(client, reply, io_deadline)
+                    if request[:8] == b'FFRPC001':
+                        return
+            finally:
+                if backend is not None:
+                    backend.close()
+        except (OSError, ValueError, TimeoutError):
+            # Authentication failures, idle timeouts, and abandoned requests never reach dispatch.
             return
 
 
@@ -139,8 +184,8 @@ def main():
             if os.path.exists(temporary):
                 os.unlink(temporary)
         print('FSKit bridge ready: ' + str(descriptor), flush=True)
-        available = threading.BoundedSemaphore(16)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        available = threading.BoundedSemaphore(32)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
             def worker(client):
                 try:
                     handle(client, runtime / 'control.sock', key)

@@ -1,6 +1,8 @@
 #import <FSKit/FSKit.h>
 #import "RevisionVolume.h"
 #import "RevisionConfig.h"
+#include <stdlib.h>
+
 @interface RevisionFileSystem : FSUnaryFileSystem <FSUnaryFileSystemOperations>
 @end
 @implementation RevisionFileSystem
@@ -19,8 +21,23 @@
     // This URL grants access to a private descriptor, not to repository data.
     // FSKit supplies a read-only descriptor URL even for a writable World.
     // Revision immutability and mount options determine volume writability.
-    NSError* error=nil;RevisionVolume* volume=[[RevisionVolume alloc] initWithRuntimeURL:((FSPathURLResource*)resource).url error:&error];
-    if(volume)self.containerStatus=FSContainerStatus.ready;reply(volume,error);
+    NSURL* url=((FSPathURLResource*)resource).url;
+    NSError* error=nil;
+    FSVolume* volume=nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    const char* legacyEnv=getenv("FORKFS_LEGACY_FSKIT_OPS");
+    BOOL forceLegacy=(legacyEnv && legacyEnv[0]=='1');
+    if(!forceLegacy) {
+        if(@available(macOS 27.0, *)) {
+            volume=[[RevisionVolumeHandler alloc] initWithRuntimeURL:url error:&error];
+        }
+    }
+#endif
+    if(!volume && !error) {
+        volume=[[RevisionVolume alloc] initWithRuntimeURL:url error:&error];
+    }
+    if(volume)self.containerStatus=FSContainerStatus.ready;
+    reply(volume,error);
 }
 - (void)unloadResource:(FSResource*)resource options:(FSTaskOptions*)options replyHandler:(void(^)(NSError*))reply {
     self.containerStatus=[FSContainerStatus notReadyWithStatus:fs_errorForPOSIXError(ENOTCONN)];reply(nil);
