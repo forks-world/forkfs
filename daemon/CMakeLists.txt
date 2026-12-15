@@ -499,6 +499,10 @@ add_test(NAME forkfsd_buffered_durability COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/buffered_durability.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_buffered_durability PROPERTIES TIMEOUT 60)
 
+add_test(NAME forkfsd_keepalive_and_compound_rpc COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/keepalive_and_compound_rpc.py $<TARGET_FILE:forkfsd>)
+set_tests_properties(forkfsd_keepalive_and_compound_rpc PROPERTIES TIMEOUT 60)
+
 if(APPLE)
     # Use host APFS scratch independently of the build filesystem; no FSKit mount needed.
     add_test(NAME forkfs_copy_transfer_reference COMMAND ${Python3_EXECUTABLE}

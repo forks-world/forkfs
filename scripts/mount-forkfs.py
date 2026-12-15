@@ -40,13 +40,15 @@ def private_file(path):
 
 class MountSession:
     def __init__(self, daemon, repository, runtime, mountpoint, *, world='main', revision=None,
-                 initialize=False, stopping=None):
+                 initialize=False, stopping=None, buffered=False, flush_ms=50):
         self.binary = Path(daemon).resolve(strict=True)
         self.repository = Path(repository).absolute()
         self.runtime = Path(runtime).absolute()
         self.mountpoint = Path(mountpoint).absolute()
         self.view = ['--revision', revision] if revision is not None else ['--world', world]
         self.initialize = initialize
+        self.buffered = buffered
+        self.flush_ms = flush_ms
         self.stopping = stopping if stopping is not None else threading.Event()
         self.daemon = self.bridge = None
         self.logs = []
@@ -134,8 +136,11 @@ class MountSession:
                            stdout=subprocess.DEVNULL, timeout=30)
         elif not self.repository.is_dir():
             raise RuntimeError('repository does not exist; use --initialize to create it')
-        self.daemon = self.spawn([str(self.binary), 'serve', str(self.repository),
-                                  '--socket', str(endpoint), '--rpc'], 'daemon')
+        daemon_cmd = [str(self.binary), 'serve', str(self.repository),
+                      '--socket', str(endpoint), '--rpc']
+        if self.buffered:
+            daemon_cmd += ['--buffered', '--flush-ms', str(self.flush_ms)]
+        self.daemon = self.spawn(daemon_cmd, 'daemon')
         def daemon_ready():
             self.capture_socket_identity()
             if not endpoint.exists():
@@ -242,16 +247,21 @@ def main():
     selector.add_argument('--world', default='main')
     selector.add_argument('--revision')
     parser.add_argument('--initialize', action='store_true')
+    parser.add_argument('--buffered', action='store_true', help='Enable buffered group-commit durability in forkfsd')
+    parser.add_argument('--flush-ms', type=int, default=50, help='Periodic flush interval in ms for --buffered')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('OS mounts require macOS and an enabled ForkFS FSKit module')
+    if not 0 <= args.flush_ms <= 60000:
+        parser.error('--flush-ms must be 0..60000')
     stopping = threading.Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stopping.set())
     try:
         session = MountSession(args.daemon, args.repository, args.runtime, args.mountpoint,
                                world=args.world, revision=args.revision,
-                               initialize=args.initialize, stopping=stopping)
+                               initialize=args.initialize, stopping=stopping,
+                               buffered=args.buffered, flush_ms=args.flush_ms)
     except OSError as error:
         parser.error(str(error))
     result = 0
