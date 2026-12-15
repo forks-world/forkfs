@@ -52,28 +52,58 @@ ObjectId req_hex32_field(const RevJson::Object& obj, const std::string& key, con
     return *h;
 }
 
-std::optional<int64_t> parse_rfc3339_utc(std::string_view s) {
-    // Expect YYYY-MM-DDTHH:MM:SS[.frac]Z
+struct ParsedRfc3339 {
+    int64_t epoch_s = 0;
+    uint32_t subsec_ns = 0;
+    bool operator<=(const ParsedRfc3339& o) const {
+        return epoch_s < o.epoch_s || (epoch_s == o.epoch_s && subsec_ns <= o.subsec_ns);
+    }
+};
+
+std::optional<ParsedRfc3339> parse_rfc3339_utc_full(std::string_view s) {
+    // Expect YYYY-MM-DDTHH:MM:SS[.frac]Z (strict digits, valid calendar date, optional 1..9 frac digits)
     if (s.size() < 20 || s[4] != '-' || s[7] != '-' || (s[10] != 'T' && s[10] != 't') ||
         s[13] != ':' || s[16] != ':' || (s.back() != 'Z' && s.back() != 'z')) {
         return std::nullopt;
     }
-    auto parse_int = [&](size_t pos, size_t len) -> std::optional<int64_t> {
+    auto parse_digits = [&](size_t pos, size_t len) -> std::optional<int64_t> {
         int64_t v = 0;
-        auto r = std::from_chars(s.data() + pos, s.data() + pos + len, v);
-        if (r.ec != std::errc{} || r.ptr != s.data() + pos + len) return std::nullopt;
+        for (size_t i = 0; i < len; ++i) {
+            char c = s[pos + i];
+            if (c < '0' || c > '9') return std::nullopt;
+            v = v * 10 + (c - '0');
+        }
         return v;
     };
-    auto y = parse_int(0, 4);
-    auto m = parse_int(5, 2);
-    auto d = parse_int(8, 2);
-    auto H = parse_int(11, 2);
-    auto M = parse_int(14, 2);
-    auto S = parse_int(17, 2);
+    auto y = parse_digits(0, 4);
+    auto m = parse_digits(5, 2);
+    auto d = parse_digits(8, 2);
+    auto H = parse_digits(11, 2);
+    auto M = parse_digits(14, 2);
+    auto S = parse_digits(17, 2);
     if (!y || !m || !d || !H || !M || !S) return std::nullopt;
-    if (*m < 1 || *m > 12 || *d < 1 || *d > 31 || *H < 0 || *H > 23 || *M < 0 || *M > 59 || *S < 0 || *S > 60) {
+    if (*m < 1 || *m > 12 || *d < 1 || *H < 0 || *H > 23 || *M < 0 || *M > 59 || *S < 0 || *S > 60) {
         return std::nullopt;
     }
+    static constexpr int kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    bool leap = ((*y % 4 == 0 && *y % 100 != 0) || (*y % 400 == 0));
+    int max_day = kDaysInMonth[*m - 1] + ((*m == 2 && leap) ? 1 : 0);
+    if (*d > max_day) return std::nullopt;
+
+    uint32_t subsec_ns = 0;
+    if (s.size() > 20) {
+        if (s[19] != '.') return std::nullopt;
+        size_t frac_len = s.size() - 21;
+        if (frac_len == 0 || frac_len > 9) return std::nullopt;
+        uint32_t scale = 100000000U;
+        for (size_t i = 0; i < frac_len; ++i) {
+            char c = s[20 + i];
+            if (c < '0' || c > '9') return std::nullopt;
+            subsec_ns += static_cast<uint32_t>(c - '0') * scale;
+            scale /= 10;
+        }
+    }
+
     // Howard Hinnant days_from_civil algorithm (portable UTC epoch days).
     int64_t yr = *y - (*m <= 2 ? 1 : 0);
     int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
@@ -81,7 +111,14 @@ std::optional<int64_t> parse_rfc3339_utc(std::string_view s) {
     int64_t doy = (153 * (*m + (*m > 2 ? -3 : 9)) + 2) / 5 + *d - 1;
     int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     int64_t days = era * 146097 + doe - 719468;
-    return days * 86400 + (*H) * 3600 + (*M) * 60 + std::min<int64_t>(*S, 59);
+    int64_t epoch_s = days * 86400 + (*H) * 3600 + (*M) * 60 + std::min<int64_t>(*S, 59);
+    return ParsedRfc3339{epoch_s, subsec_ns};
+}
+
+std::optional<int64_t> parse_rfc3339_utc(std::string_view s) {
+    auto p = parse_rfc3339_utc_full(s);
+    if (!p) return std::nullopt;
+    return p->epoch_s;
 }
 
 std::optional<int64_t> opt_expiry_field(const RevJson::Object& obj) {
@@ -504,6 +541,118 @@ std::optional<RefHead> RemoteRevisionProvider::resolve_ref(const std::string& re
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
     if (!resp.transport_error.empty() || resp.status != 200) throw_api_error(resp, "GET ref " + ref_name);
     return parse_ref_json(parse_json_response(resp, "GET ref"));
+}
+
+std::optional<RefHead> RemoteRevisionProvider::resolve_ref_at(const std::string& ref_name,
+                                                              const std::string& at_rfc3339) {
+    if (ref_name.empty()) {
+        throw std::runtime_error("resolve_ref_at requires non-empty ref name");
+    }
+    if (!parse_rfc3339_utc_full(at_rfc3339)) {
+        throw std::runtime_error("invalid RFC3339 UTC timestamp for --at: " + at_rfc3339);
+    }
+    std::string path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
+                       "?at=" + rev_url_encode(at_rfc3339);
+    auto resp = do_request_with_retry("GET", path, {}, {}, true);
+    if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET ref " + ref_name + " at " + at_rfc3339);
+    }
+    return parse_ref_json(parse_json_response(resp, "GET ref?at"));
+}
+
+RemoteReflogPage RemoteRevisionProvider::get_reflog_page(const std::string& ref_name,
+                                                         size_t limit,
+                                                         const std::string& cursor,
+                                                         const std::string& since_rfc3339,
+                                                         const std::string& until_rfc3339) {
+    if (ref_name.empty()) throw std::runtime_error("reflog requires non-empty ref name");
+    if (limit == 0 || limit > 256) throw std::runtime_error("reflog limit must be 1..256");
+    std::optional<ParsedRfc3339> since_parsed;
+    if (!since_rfc3339.empty()) {
+        since_parsed = parse_rfc3339_utc_full(since_rfc3339);
+        if (!since_parsed) {
+            throw std::runtime_error("invalid RFC3339 UTC timestamp for --since: " + since_rfc3339);
+        }
+    }
+    std::optional<ParsedRfc3339> until_parsed;
+    if (!until_rfc3339.empty()) {
+        until_parsed = parse_rfc3339_utc_full(until_rfc3339);
+        if (!until_parsed) {
+            throw std::runtime_error("invalid RFC3339 UTC timestamp for --until: " + until_rfc3339);
+        }
+    }
+    if (since_parsed && until_parsed && !(*since_parsed <= *until_parsed)) {
+        throw std::runtime_error("--since must be <= --until");
+    }
+    std::string path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
+                       ":log?limit=" + std::to_string(limit);
+    if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
+    if (!since_rfc3339.empty()) path += "&since=" + rev_url_encode(since_rfc3339);
+    if (!until_rfc3339.empty()) path += "&until=" + rev_url_encode(until_rfc3339);
+
+    auto resp = do_request_with_retry("GET", path, {}, {}, true);
+    if (!resp.transport_error.empty() || resp.status != 200) {
+        throw_api_error(resp, "GET reflog " + ref_name);
+    }
+    RevJson j = parse_json_response(resp, "GET reflog");
+    const auto& o = j.as_object();
+    auto iit = o.find("items");
+    if (iit == o.end() || !iit->second.is_array()) {
+        throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET reflog missing items array", false);
+    }
+
+    RemoteReflogPage page;
+    page.ref = (o.count("ref") && o.at("ref").is_string()) ? o.at("ref").as_string() : ref_name;
+    const auto& arr = iit->second.as_array();
+    page.items.reserve(arr.size());
+    for (const auto& elem : arr) {
+        if (!elem.is_object()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR", "invalid reflog entry", false);
+        }
+        const auto& eo = elem.as_object();
+        RemoteReflogEntry item;
+        item.generation = req_u64_str_field(eo, "generation", "reflog");
+        item.action = req_str_field(eo, "action", "reflog");
+        if (item.action != "cas" && item.action != "delete") {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR", "unknown reflog action: " + item.action, false);
+        }
+        if (item.action == "cas") {
+            item.revision_id = req_hex32_field(eo, "revision_id", "reflog");
+            item.manifest_id = req_hex32_field(eo, "manifest_id", "reflog");
+            if (item.revision_id == ObjectId{} || item.manifest_id == ObjectId{}) {
+                throw RevisionServiceError(502, "PROTOCOL_ERROR", "reflog cas entry has zero revision_id/manifest_id", false);
+            }
+        } else {
+            if (auto it = eo.find("revision_id"); it != eo.end() && !it->second.is_null()) {
+                throw RevisionServiceError(502, "PROTOCOL_ERROR", "reflog delete entry must have null revision_id", false);
+            }
+            if (auto it = eo.find("manifest_id"); it != eo.end() && !it->second.is_null()) {
+                throw RevisionServiceError(502, "PROTOCOL_ERROR", "reflog delete entry must have null manifest_id", false);
+            }
+        }
+        if (auto it = eo.find("previous_revision_id"); it != eo.end() && !it->second.is_null()) {
+            item.previous_revision_id = req_hex32_field(eo, "previous_revision_id", "reflog");
+        }
+        item.publisher = req_str_field(eo, "publisher", "reflog");
+        item.timestamp = req_str_field(eo, "timestamp", "reflog");
+        if (auto it = eo.find("receipt_id"); it != eo.end() && !it->second.is_null()) {
+            item.receipt_id = req_str_field(eo, "receipt_id", "reflog");
+        }
+        auto ait = eo.find("available");
+        if (ait == eo.end() || !ait->second.is_bool()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR", "reflog entry missing boolean available field", false);
+        }
+        item.available = ait->second.as_bool();
+        page.items.push_back(std::move(item));
+    }
+    if (auto nit = o.find("next_cursor"); nit != o.end() && !nit->second.is_null()) {
+        if (!nit->second.is_string()) {
+            throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET reflog next_cursor must be string or null", false);
+        }
+        page.next_cursor = nit->second.as_string();
+    }
+    return page;
 }
 
 std::vector<RefHead> RemoteRevisionProvider::list_refs(const std::string& prefix) {
@@ -1305,9 +1454,20 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
     // 1. Resolve target revision_id
     ObjectId target_rev{};
     if (opts.by_id) {
+        if (!opts.at_timestamp.empty()) {
+            throw std::runtime_error("cannot combine --by-id with --at");
+        }
         auto parsed = rev_hex_decode_32(opts.ref_or_revision);
         if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + opts.ref_or_revision);
         target_rev = *parsed;
+    } else if (!opts.at_timestamp.empty()) {
+        auto head = resolve_ref_at(opts.ref_or_revision, opts.at_timestamp);
+        if (!head) {
+            throw RevisionServiceError(404, "NOT_FOUND",
+                                       "remote ref '" + opts.ref_or_revision + "' had no state at " + opts.at_timestamp,
+                                       false);
+        }
+        target_rev = head->revision_id;
     } else {
         auto head = resolve_ref(opts.ref_or_revision);
         if (!head) {
@@ -2191,7 +2351,8 @@ bool is_remote_revision_command(const std::string& command) {
     return command == "fs-publish" || command == "fs-pull" || command == "fs-hydrate" ||
            command == "fs-remote-set" || command == "fs-remote-list" || command == "fs-remote-remove" ||
            command == "fs-remote-status" || command == "fs-remote-refs" ||
-           command == "fs-remote-history" || command == "fs-remote-receipt" ||
+           command == "fs-remote-reflog" || command == "fs-remote-history" ||
+           command == "fs-remote-receipt" ||
            command == "fs-remote-ls" || command == "fs-remote-stat" || command == "fs-remote-cat";
 }
 
@@ -2224,6 +2385,12 @@ std::string run_remote_revision_command(Container& container,
     std::optional<uint64_t> length;
     std::optional<uint64_t> limit;
     std::string cursor;
+    std::string at_timestamp;
+    bool has_at_flag = false;
+    std::string since_ts;
+    bool has_since_flag = false;
+    std::string until_ts;
+    bool has_until_flag = false;
     std::string receipt_id;
     std::string receipt_ref;
     std::string receipt_request_id;
@@ -2325,16 +2492,47 @@ std::string run_remote_revision_command(Container& container,
             if (!parsed) throw std::runtime_error("invalid --length: " + v);
             length = *parsed;
         } else if (a == "--limit") {
-            if (op != "fs-remote-history") throw std::runtime_error("--limit is only valid for fs-remote-history");
+            if (op != "fs-remote-history" && op != "fs-remote-reflog") {
+                throw std::runtime_error("--limit is only valid for fs-remote-history and fs-remote-reflog");
+            }
             if (limit) throw std::runtime_error("duplicate --limit flag");
             const std::string& v = next_val(i, a);
             auto parsed = rev_parse_u64_string(v);
             if (!parsed || *parsed == 0 || *parsed > 256) throw std::runtime_error("invalid --limit (1..256): " + v);
             limit = *parsed;
         } else if (a == "--cursor") {
-            if (op != "fs-remote-history") throw std::runtime_error("--cursor is only valid for fs-remote-history");
+            if (op != "fs-remote-history" && op != "fs-remote-reflog") {
+                throw std::runtime_error("--cursor is only valid for fs-remote-history and fs-remote-reflog");
+            }
             if (!cursor.empty()) throw std::runtime_error("duplicate --cursor flag");
             cursor = next_val(i, a);
+        } else if (a == "--at") {
+            if (op != "fs-pull" && op != "fs-remote-history" && op != "fs-remote-ls" &&
+                op != "fs-remote-stat" && op != "fs-remote-cat") {
+                throw std::runtime_error("--at is not valid for " + op);
+            }
+            if (has_at_flag) throw std::runtime_error("duplicate --at flag");
+            at_timestamp = next_val(i, a);
+            has_at_flag = true;
+            if (!parse_rfc3339_utc(at_timestamp)) {
+                throw std::runtime_error("invalid RFC3339 UTC timestamp for --at: " + at_timestamp);
+            }
+        } else if (a == "--since") {
+            if (op != "fs-remote-reflog") throw std::runtime_error("--since is only valid for fs-remote-reflog");
+            if (has_since_flag) throw std::runtime_error("duplicate --since flag");
+            since_ts = next_val(i, a);
+            has_since_flag = true;
+            if (!parse_rfc3339_utc(since_ts)) {
+                throw std::runtime_error("invalid RFC3339 UTC timestamp for --since: " + since_ts);
+            }
+        } else if (a == "--until") {
+            if (op != "fs-remote-reflog") throw std::runtime_error("--until is only valid for fs-remote-reflog");
+            if (has_until_flag) throw std::runtime_error("duplicate --until flag");
+            until_ts = next_val(i, a);
+            has_until_flag = true;
+            if (!parse_rfc3339_utc(until_ts)) {
+                throw std::runtime_error("invalid RFC3339 UTC timestamp for --until: " + until_ts);
+            }
         } else if (a == "--receipt-id") {
             if (op != "fs-remote-receipt") throw std::runtime_error("--receipt-id is only valid for fs-remote-receipt");
             if (!receipt_id.empty()) throw std::runtime_error("duplicate --receipt-id flag");
@@ -2441,9 +2639,18 @@ std::string run_remote_revision_command(Container& container,
 
     auto resolve_selector = [&](const std::string& sel) -> ObjectId {
         if (by_id) {
+            if (has_at_flag) throw std::runtime_error("cannot combine --by-id with --at");
             auto parsed = rev_hex_decode_32(sel);
             if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + sel);
             return *parsed;
+        }
+        if (has_at_flag) {
+            auto head = remote.resolve_ref_at(sel, at_timestamp);
+            if (!head) {
+                throw RevisionServiceError(404, "NOT_FOUND",
+                                           "remote ref '" + sel + "' had no state at " + at_timestamp, false);
+            }
+            return head->revision_id;
         }
         auto head = remote.resolve_ref(sel);
         if (!head) {
@@ -2479,6 +2686,36 @@ std::string run_remote_revision_command(Container& container,
         }
         RevJson::Object out;
         out["refs"] = RevJson(std::move(arr));
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+
+    if (op == "fs-remote-reflog") {
+        if (positional.size() != 1) {
+            throw std::runtime_error("fs-remote-reflog requires REF");
+        }
+        auto page = remote.get_reflog_page(positional[0],
+                                           static_cast<size_t>(limit.value_or(64)),
+                                           cursor, since_ts, until_ts);
+        RevJson::Array arr;
+        arr.reserve(page.items.size());
+        for (const auto& item : page.items) {
+            RevJson::Object e;
+            e["generation"] = std::to_string(item.generation);
+            e["action"] = item.action;
+            e["revision_id"] = (item.revision_id != ObjectId{}) ? RevJson(rev_hex_encode(item.revision_id)) : RevJson(nullptr);
+            e["manifest_id"] = (item.manifest_id != ObjectId{}) ? RevJson(rev_hex_encode(item.manifest_id)) : RevJson(nullptr);
+            e["previous_revision_id"] =
+                (item.previous_revision_id != ObjectId{}) ? RevJson(rev_hex_encode(item.previous_revision_id)) : RevJson(nullptr);
+            e["publisher"] = item.publisher;
+            e["timestamp"] = item.timestamp;
+            e["receipt_id"] = item.receipt_id.empty() ? RevJson(nullptr) : RevJson(item.receipt_id);
+            e["available"] = item.available;
+            arr.emplace_back(std::move(e));
+        }
+        RevJson::Object out;
+        out["ref"] = page.ref;
+        out["items"] = RevJson(std::move(arr));
+        out["next_cursor"] = page.next_cursor.empty() ? RevJson(nullptr) : RevJson(page.next_cursor);
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
 
@@ -2628,6 +2865,7 @@ std::string run_remote_revision_command(Container& container,
     PullOptions opts;
     opts.ref_or_revision = positional[0];
     opts.by_id = (op == "fs-hydrate");
+    opts.at_timestamp = std::move(at_timestamp);
     opts.local_revision_name = positional[1];
     opts.fork_world_name = std::move(fork_world);
     return remote.pull_revision(local, opts).to_json();

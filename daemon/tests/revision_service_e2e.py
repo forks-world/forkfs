@@ -167,6 +167,7 @@ class MockRevisionServiceState:
         self.revisions = {}  # (repo, rev_hex) -> dict
         self.inventory_nodes = {}  # (repo, rev_hex) -> {node_hex: bytes}
         self.refs = {}  # (repo, ref_name) -> dict
+        self.reflogs = {}  # (repo, ref_name) -> list[dict]
         self.receipts_by_id = {}  # (repo, receipt_id) -> dict
         self.receipts_by_req = {}  # (repo, ref_name, request_id) -> dict
         self.upload_idempotency = {}  # (repo, ikey) -> upload_id
@@ -180,6 +181,7 @@ class MockRevisionServiceState:
         self.fail_next_commit_422 = False
         self.short_lease_s = 0
         self.inject_pin_expired_once = False
+        self.inject_pitr_410_once = False
         self.async_commit_polls = 0
         self.max_object_bytes = 262144
         self.max_pack_records = 1024
@@ -361,7 +363,62 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             if rest.startswith("refs/"):
-                name = urllib.parse.unquote(rest[len("refs/") :])
+                tail = rest[len("refs/") :]
+                if tail.endswith(":log"):
+                    name = urllib.parse.unquote(tail[:-4])
+                    entries = st.reflogs.get((repo, name), [])
+                    if not entries:
+                        self._send_error_json(404, "NOT_FOUND", "ref log not found")
+                        return
+                    limit = int(qs.get("limit", ["64"])[0])
+                    since = qs.get("since", [""])[0]
+                    until = qs.get("until", [""])[0]
+                    start_idx = int(qs.get("cursor", [str(len(entries))])[0])
+                    items = []
+                    next_cur = None
+                    for idx in range(start_idx, 0, -1):
+                        e = entries[idx - 1]
+                        if until and e["timestamp"] > until:
+                            continue
+                        if since and e["timestamp"] < since:
+                            break
+                        if len(items) == limit:
+                            next_cur = str(idx)
+                            break
+                        items.append(e)
+                    self._send_json(200, {"ref": name, "items": items, "next_cursor": next_cur})
+                    return
+                name = urllib.parse.unquote(tail)
+                at_ts = qs.get("at", [""])[0]
+                if at_ts:
+                    if st.inject_pitr_410_once:
+                        st.inject_pitr_410_once = False
+                        self._send_error_json(410, "REVISION_EXPIRED", "revision at timestamp was reclaimed by GC")
+                        return
+                    entries = st.reflogs.get((repo, name), [])
+                    for e in reversed(entries):
+                        if e["timestamp"] <= at_ts:
+                            if e["action"] == "delete":
+                                self._send_error_json(404, "NOT_FOUND", "ref deleted before timestamp")
+                                return
+                            self._send_json(
+                                200,
+                                {
+                                    "name": name,
+                                    "revision_id": e["revision_id"],
+                                    "manifest_id": e["manifest_id"],
+                                    "generation": e["generation"],
+                                    "updated_at": e["timestamp"],
+                                    "publisher": e["publisher"],
+                                    "durability": "durable_replicated",
+                                    "resolved_at": at_ts,
+                                    "as_of": e["timestamp"],
+                                    "receipt_id": e["receipt_id"],
+                                },
+                            )
+                            return
+                    self._send_error_json(404, "NOT_FOUND", "no ref state at timestamp")
+                    return
                 ref = st.refs.get((repo, name))
                 if not ref:
                     self._send_error_json(404, "NOT_FOUND", "ref not found")
@@ -656,12 +713,14 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     return
 
                 new_gen = 1 if cur_gen is None else cur_gen + 1
+                ts_sec = min(59, new_gen * 10)
+                ts_str = f"2026-12-13T00:00:{ts_sec:02d}Z"
                 ref_obj = {
                     "name": ref_name,
                     "revision_id": rev_hex,
                     "manifest_id": meta["manifest_id"],
                     "generation": str(new_gen),
-                    "updated_at": "2026-12-13T00:00:01Z",
+                    "updated_at": ts_str,
                     "publisher": "mock-client",
                     "durability": "durable_replicated",
                 }
@@ -675,9 +734,22 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                     "inventory_root": meta["inventory_root"],
                     "generation": str(new_gen),
                     "durability": "durable_replicated",
-                    "committed_at": "2026-12-13T00:00:01Z",
+                    "committed_at": ts_str,
                 }
                 st.refs[(repo, ref_name)] = ref_obj
+                st.reflogs.setdefault((repo, ref_name), []).append(
+                    {
+                        "generation": str(new_gen),
+                        "action": "cas",
+                        "revision_id": rev_hex,
+                        "manifest_id": meta["manifest_id"],
+                        "previous_revision_id": cur["revision_id"] if cur else None,
+                        "publisher": "mock-client",
+                        "timestamp": ts_str,
+                        "receipt_id": receipt["receipt_id"],
+                        "available": True,
+                    }
+                )
                 st.receipts_by_id[(repo, receipt["receipt_id"])] = receipt
                 st.receipts_by_req[(repo, ref_name, receipt["request_id"])] = receipt
                 resp_obj = {"ref": ref_obj, "receipt": receipt}
@@ -1537,6 +1609,153 @@ def main():
             expect_ok=False,
         )
         assert b"REF_CONFLICT" in conflict_res.stderr and b"current_ref generation=1" in conflict_res.stderr, conflict_res.stderr
+
+        # 11. Point-in-time recovery (fs-remote-reflog + --at <RFC3339> on pull/ls/stat/cat/history)
+        rl1 = json.loads(
+            run(
+                [forkfsd, "fs-remote-reflog", repo_zero, "main", "--remote", "upstream", "--limit", "1"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(rl1["items"]) == 1 and rl1["next_cursor"], rl1
+        rl2 = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-remote-reflog",
+                    repo_zero,
+                    "main",
+                    "--remote",
+                    "upstream",
+                    "--limit",
+                    "1",
+                    "--cursor",
+                    rl1["next_cursor"],
+                ],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(rl2["items"]) == 1 and rl2["items"][0]["generation"] != rl1["items"][0]["generation"], rl2
+
+        rl_all = json.loads(
+            run(
+                [forkfsd, "fs-remote-reflog", repo_zero, "main", "--remote", "upstream"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(rl_all["items"]) >= 2, rl_all
+        oldest_entry = rl_all["items"][-1]
+        newest_entry = rl_all["items"][0]
+        t_oldest = oldest_entry["timestamp"]
+        t_newest = newest_entry["timestamp"]
+        assert oldest_entry["revision_id"] == v2_id, oldest_entry
+
+        # --since / --until window filter and since > until rejection
+        rl_win = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-remote-reflog",
+                    repo_zero,
+                    "main",
+                    "--since",
+                    t_oldest,
+                    "--until",
+                    t_oldest,
+                    "--remote",
+                    "upstream",
+                ],
+                env=env_tok2,
+            ).stdout
+        )
+        assert len(rl_win["items"]) == 1 and rl_win["items"][0]["revision_id"] == v2_id, rl_win
+        run(
+            [
+                forkfsd,
+                "fs-remote-reflog",
+                repo_zero,
+                "main",
+                "--since",
+                t_newest,
+                "--until",
+                t_oldest,
+                "--remote",
+                "upstream",
+            ],
+            env=env_tok2,
+            expect_ok=False,
+        )
+
+        # Zero-hydration ls / stat / cat / history of main AS OF T1 (v2), even though main later advanced!
+        ls_at_v2 = run(
+            [forkfsd, "fs-remote-ls", repo_zero, "main", "/docs", "--at", t_oldest, "--remote", "upstream"],
+            env=env_tok2,
+        ).stdout.decode().splitlines()
+        assert "hello.txt" in ls_at_v2, ls_at_v2
+        st_at_v2 = json.loads(
+            run(
+                [forkfsd, "fs-remote-stat", repo_zero, "main", "/docs/hello.txt", "--at", t_oldest, "--remote", "upstream"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert st_at_v2["revision_id"] == v2_id and st_at_v2["size"] == str(len(f_hello2.read_bytes())), st_at_v2
+        cat_at_v2 = run(
+            [forkfsd, "fs-remote-cat", repo_zero, "main", "/docs/hello.txt", "--at", t_oldest, "--remote", "upstream"],
+            env=env_tok2,
+        ).stdout
+        assert cat_at_v2 == f_hello2.read_bytes(), cat_at_v2
+
+        hist_at_v2 = json.loads(
+            run(
+                [forkfsd, "fs-remote-history", repo_zero, "main", "--at", t_oldest, "--remote", "upstream"],
+                env=env_tok2,
+            ).stdout
+        )
+        assert hist_at_v2["tip_revision_id"] == v2_id and len(hist_at_v2["items"]) == 2, hist_at_v2
+
+        # 410 REVISION_EXPIRED must propagate clearly (not silently become 404)
+        state.inject_pitr_410_once = True
+        exp_res = run(
+            [forkfsd, "fs-remote-cat", repo_zero, "main", "/docs/hello.txt", "--at", t_oldest, "--remote", "upstream"],
+            env=env_tok2,
+            expect_ok=False,
+        )
+        assert b"REVISION_EXPIRED" in exp_res.stderr, exp_res.stderr
+
+        # Reject invalid calendar/malformed --at and combining --by-id + --at
+        for bad_ts in ("not-a-timestamp", "2026-02-31T00:00:00Z", "2026-12-14T00:00:00GARBAGEZ", "2026-12-14T-0:00:00Z"):
+            run(
+                [forkfsd, "fs-remote-cat", repo_zero, "main", "/docs/hello.txt", "--at", bad_ts, "--remote", "upstream"],
+                env=env_tok2,
+                expect_ok=False,
+            )
+        run(
+            [forkfsd, "fs-remote-cat", repo_zero, v2_id, "/docs/hello.txt", "--by-id", "--at", t_oldest, "--remote", "upstream"],
+            env=env_tok2,
+            expect_ok=False,
+        )
+
+        # Full point-in-time restore via fs-pull --at <T1> --fork pitr-v2!
+        pitr_pull = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-pull",
+                    repo_zero,
+                    "main",
+                    "pitr-rev-v2",
+                    "--at",
+                    t_oldest,
+                    "--remote",
+                    "upstream",
+                    "--fork",
+                    "pitr-v2",
+                ],
+                env=env_tok2,
+            ).stdout
+        )
+        assert pitr_pull["revision_id"] == v2_id and pitr_pull["forked_world"] == "pitr-v2", pitr_pull
+        assert run([forkfsd, "fs-cat", repo_zero, "/docs/hello.txt", "--world", "pitr-v2"]).stdout == f_hello2.read_bytes()
 
         # Remove remote + verify check & gc cleanly
         rm_out = json.loads(run([forkfsd, "fs-remote-remove", repo_zero, "upstream"]).stdout)

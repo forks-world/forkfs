@@ -196,11 +196,50 @@ node_hash = SHA-256("forkfs.revision-service.inventory.v1\0" || node_bytes)
 
 > 分页游标仅固定名称快照视图，**不固定**对象存活；游标过期或服务端重启返回 `410 REF_VIEW_EXPIRED`，客户端从头重新分页即可。
 
-### 4.3 `GET R/refs/{ref}`
+### 4.3 `GET R/refs/{ref}`（支持 `?at=<RFC3339>` 按时间点解析）
 
-查询单个 ref 的当前状态。若 `ref` 包含 `/` 须进行 URL 编码（如 `heads%2Fmain`）。
+查询单个 ref 的当前状态或历史时间点状态。若 `ref` 包含 `/` 须进行 URL 编码（如 `heads%2Fmain`）。
 
-**响应 `200 OK`**：返回单个 `RefInfo` 对象（结构同上）；不存在返回 `404 NOT_FOUND`。
+**查询参数**：
+- `at`（可选，RFC3339 UTC 时间戳，如 `2026-12-14T12:00:00Z`）：按服务端 reflog 解析该 ref 在 `<= at` 时刻的最新有效指向。
+
+**响应 `200 OK`**：
+- 未指定 `at`：返回单个 `RefInfo` 对象（结构同上）；不存在返回 `404 NOT_FOUND`。
+- 指定 `at`：返回对应历史时刻的 `RefInfo`，并附带 `"resolved_at"`、`"as_of"` 与 `"receipt_id"` 字段：
+  - 若 `<= at` 尚无记录或当时该 ref 已被删除：返回 `404 NOT_FOUND`。
+  - 若当时指向的 revision 已超出 `reflog_retention_seconds` 并被服务端 GC 物理回收：返回 `410 GONE`（`code: "REVISION_EXPIRED"`）。
+
+### 4.4 `GET R/refs/{ref}:log`（服务端 Reflog 时间线）
+
+按提交逆序（最新在前）分页查询指定 ref 的完整变更日志（覆盖所有 `:cas` 发布与 `DELETE` 删除事件，即便 ref 当前已被删除仍可查询）。
+
+**查询参数**：
+- `limit`（可选，默认 `64`，范围 `1..256`）
+- `cursor`（可选，翻页游标，基于只增不减的日志索引，在并发追加新事件时分页稳定）
+- `since` / `until`（可选，RFC3339 UTC 时间窗口过滤，须满足 `since <= until`）
+
+**响应 `200 OK`**：
+```json
+{
+  "ref": "main",
+  "items": [
+    {
+      "generation": "42",
+      "action": "cas",
+      "revision_id": "<64-hex-or-null>",
+      "manifest_id": "<64-hex-or-null>",
+      "previous_revision_id": "<64-hex-or-null>",
+      "publisher": "node-mac-studio-01",
+      "timestamp": "2026-12-14T12:00:00Z",
+      "receipt_id": "rcpt_...",
+      "available": true
+    }
+  ],
+  "next_cursor": "<opaque-or-null>"
+}
+```
+
+> **时间窗口 GC 保护（`reflog_retention_seconds`）**：在服务端配置 `reflog_retention_seconds > 0`（如 `604800` = 7 天）时，服务端 GC Mark 阶段会将任意在 `[now - reflog_retention_seconds, now]` 窗口内曾处于激活状态的 reflog `cas` 版本（及其完整祖先闭包）纳入活根保护，确保即便 ref 被强推覆盖或删除，窗口内任意历史时刻仍可完整还原。
 
 ---
 
