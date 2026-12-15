@@ -853,7 +853,7 @@ ObjectId Namespace::prepare_snapshot_locked(const NamespaceView& view,const std:
 std::string Namespace::snapshot(const std::string& name) {
     valid_view_name(name);need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;NamespaceView view(j,view_,false);std::vector<Mutation> batch;
-    auto id=prepare_snapshot_locked(view,name,batch);j.transact(j.sequence(),batch);return hex_id(id);
+    auto id=prepare_snapshot_locked(view,name,batch);j.transact(j.sequence(),batch,true);return hex_id(id);
 }
 std::string Namespace::restore(const std::string& revision,const std::string& safety_revision) {
     valid_view_name(revision);valid_view_name(safety_revision);need(!revision_,"revision view is read-only");
@@ -868,7 +868,7 @@ std::string Namespace::restore(const std::string& revision,const std::string& sa
     batch.push_back({history+"world/"+view_,std::nullopt,manifest});
     // prepare_snapshot_locked advances base to the safety revision, preserving
     // the World timeline. A later snapshot records restored data as its child.
-    j.transact(j.sequence(),batch);container_.compaction_cv_.notify_all();
+    j.transact(j.sequence(),batch,true);container_.compaction_cv_.notify_all();
     return "{\"safety_revision_id\":\""+hex_id(safety_id)+"\",\"target_revision_id\":\""+hex_id(target_id)+"\",\"restored_manifest_id\":\""+hex_id(manifest)+"\"}\n";
 }
 void Namespace::fork(const std::string& revision,const std::string& world) {
@@ -879,7 +879,7 @@ void Namespace::fork(const std::string& revision,const std::string& world) {
     auto manifest=revision_manifest(j,revision);NamespaceView validated(j,revision,true);root(validated);
     auto revision_id=j.root_object(history+"revision/"+revision);
     j.transact(j.sequence(),{{history+"world/"+world,std::nullopt,manifest},
-                            {history+"base/"+world,Bytes(revision_id.begin(),revision_id.end())}});
+                            {history+"base/"+world,Bytes(revision_id.begin(),revision_id.end())}},true);
 }
 void Namespace::require_offline_locked() const {
     need(view_=="main" && !revision_,"retention commands take explicit names, not view selectors");
@@ -962,7 +962,7 @@ std::string Namespace::drop_world(const std::string& name,
         throw std::system_error(ESTALE, std::generic_category(), "discard plan is stale");
     }
     auto result = roots.describe(name) + ",\"collected_objects\":0}\n";
-    journal.transact(journal.sequence(), {{roots.head_key, std::nullopt}, {roots.base_key, std::nullopt}});
+    journal.transact(journal.sequence(), {{roots.head_key, std::nullopt}, {roots.base_key, std::nullopt}}, true);
     return result;
 }
 
@@ -1011,7 +1011,7 @@ std::string Namespace::forget_revision(const std::string& name,
     }
     // Only the label is removed. Immutable parent IDs and World bases remain
     // intact, and the collector continues tracing all surviving roots.
-    j.transact(j.sequence(),{{key,std::nullopt}});
+    j.transact(j.sequence(),{{key,std::nullopt}},true);
     return "{\"revision\":\""+name+"\",\"revision_id\":\""+hex_id(id)+"\",\"collected_objects\":0}\n";
 }
 std::vector<std::string> Namespace::worlds() const {
@@ -1715,7 +1715,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     check_budget();
     if (target_manifest == hex_id(base_manifest)) {
         auto result = finish(expected_token?"merged":"ready", hex_id(source_manifest));
-        if (expected_token) journal.transact(journal.sequence(), {{head_key, std::nullopt, source_manifest}});
+        if (expected_token) journal.transact(journal.sequence(), {{head_key, std::nullopt, source_manifest}}, true);
         return result;
     }
 
@@ -1823,7 +1823,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     auto result = finish(expected_token?"merged":"ready", manifest_id);
     if (expected_token) {
         batch.push_back({head_key, std::move(plan.manifest)});
-        journal.transact(journal.sequence(), batch);
+        journal.transact(journal.sequence(), batch, true);
     }
     return result;
 }

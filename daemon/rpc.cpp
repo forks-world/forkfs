@@ -185,7 +185,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-forget-revision-plan")count=2;
     if(op=="fs-merge-plan")count=4;
     if(op=="fs-merge")count=5;
-    if(op=="inode-root" || op=="inode-sync" || op=="inode-space")count=1;
+    if(op=="inode-root" || op=="inode-sync" || op=="inode-space" || op=="fs-sync")count=1;
     if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink")count=2;
     if(op=="inode-lookup" || op=="inode-open")count=3;
     if(op=="inode-create" || op=="inode-mkdir" || op=="inode-symlink" || op=="inode-link")count=4;
@@ -346,9 +346,10 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-volume-name")return "{\"name\":"+quoted(fs.volume_name())+"}\n";
     if(op=="fs-set-volume-name"){fs.set_volume_name(args[1]);return "{\"name\":"+quoted(fs.volume_name())+"}\n";}
     if(op=="inode-space")return store.space_json();
-    if(op=="inode-sync") {
+    if(op=="inode-sync" || op=="fs-sync") {
         if(store.requires_reopen())throw RpcError(EIO,"storage requires reopen after write failure");
-        return store.status(); // Healthy mutations already commit synchronously.
+        store.sync();
+        return store.status();
     }
     if(op=="inode-lookup"){auto path=child(args[1],args[2]);op="fs-lstat";args={op,path};}
     else if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink" || op=="inode-open") {

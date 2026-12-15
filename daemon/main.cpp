@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "forkfsd init REPOSITORY_DIRECTORY\nforkfsd check CONTAINER\n"
-                         "forkfsd serve CONTAINER --socket PATH [--rpc]\n"
+                         "forkfsd serve CONTAINER --socket PATH [--rpc] [--buffered] [--flush-ms MS]\n"
                          "forkfsd request SOCKET COMMAND [ARGS...]\n"
                          "RPC sessions: session-open LEASE_MS, session-keepalive TOKEN, session-close TOKEN\n"
                          "RPC handle and inode-* FSKit operations require --session TOKEN.\n"
@@ -403,7 +403,23 @@ int main(int argc, char** argv) {
                 return 0;
             } else throw std::runtime_error("invalid filesystem command arguments");
             std::cout<<container.status();
-        } else if (command == "serve" && (argc == 5 || (argc==6 && std::string(argv[5])=="--rpc")) && std::string(argv[3]) == "--socket") {
+        } else if (command == "serve" && argc >= 5 && std::string(argv[3]) == "--socket") {
+            bool use_rpc = false;
+            bool buffered = false;
+            uint32_t flush_ms = 50;
+            for (int i = 5; i < argc; ++i) {
+                std::string arg = argv[i];
+                if (arg == "--rpc") { use_rpc = true; }
+                else if (arg == "--buffered") { buffered = true; }
+                else if (arg == "--flush-ms" && i + 1 < argc) {
+                    char* end = nullptr;
+                    unsigned long v = std::strtoul(argv[++i], &end, 10);
+                    if (!end || *end != '\0' || v > 60000) throw std::runtime_error("invalid --flush-ms value");
+                    flush_ms = static_cast<uint32_t>(v);
+                } else {
+                    throw std::runtime_error("invalid serve option: " + arg);
+                }
+            }
             umask(0077);
             struct sigaction action{};
             action.sa_handler = stop;
@@ -412,7 +428,8 @@ int main(int argc, char** argv) {
                 fail("install signal handlers");
             signal(SIGPIPE, SIG_IGN);
             forkfs::Container container(argv[2]);
-            serve(container, argv[4],argc==6);
+            if (buffered) container.set_durability(forkfs::DurabilityMode::Buffered, flush_ms);
+            serve(container, argv[4], use_rpc);
         } else throw std::runtime_error("invalid arguments; use forkfsd --help");
         return 0;
     } catch (const std::exception& e) {

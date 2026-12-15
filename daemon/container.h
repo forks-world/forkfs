@@ -37,6 +37,9 @@ public:
     std::string storage_profile() const;
     std::string storage_engine() const;
     void checkpoint();
+    void set_durability(DurabilityMode mode, uint32_t flush_interval_ms = 50);
+    DurabilityMode durability() const;
+    void sync();
     size_t collect_garbage();
     GcStatus gc_start(const GcOptions& options={});
     GcStatus gc_step();
@@ -117,6 +120,13 @@ private:
     std::unique_ptr<Journal> journal_;
     std::unique_ptr<AllocationCache> allocation_cache_;
     std::unique_ptr<TreeHeightCache> tree_height_cache_;
+    void start_flush_worker(uint32_t interval_ms);
+    void stop_flush_worker();
+    std::mutex flush_lifecycle_mutex_;
+    std::condition_variable flush_cv_;
+    std::thread flush_thread_;
+    bool flush_stop_ = false;
+    uint32_t flush_interval_ms_ = 50;
     std::unique_ptr<GcEngine> gc_;
 };
 }
