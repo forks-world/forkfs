@@ -10,6 +10,7 @@ if [ ! -f "${BINS[0]}" ]; then
 fi
 [ ! -f "$BUILD/macos/forkfs/ForkFSExtension" ] || BINS+=("$BUILD/macos/forkfs/ForkFSExtension")
 [ ! -f "$BUILD/macos/forkfs/ForkFSHost" ] || BINS+=("$BUILD/macos/forkfs/ForkFSHost")
+[ ! -f "$BUILD/linux/fuse/forkfs-fuse" ] || BINS+=("$BUILD/linux/fuse/forkfs-fuse")
 rc=0
 for b in "${BINS[@]}"; do
     if [ "$(uname)" = Darwin ]; then
