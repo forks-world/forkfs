@@ -405,7 +405,8 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     }
     if(!(modes&FSVolumeOpenModesRead) && it.reader){[self json:@[@"fs-close",it.reader]];it.reader=nil;}
 }
-- (size_t)coreReadFromFile:(FSItem*)item offset:(off_t)offset length:(size_t)length intoBuffer:(FSMutableFileDataBuffer*)buffer itemOut:(RevisionItem**)itemOut {
+- (void)coreReadFromFile:(FSItem*)item offset:(off_t)offset length:(size_t)length intoBuffer:(FSMutableFileDataBuffer*)buffer countOut:(size_t*)countOut itemOut:(RevisionItem**)itemOut {
+    if(countOut)*countOut=0;
     require(offset>=0,EINVAL,"negative read offset");auto it=[self item:item];
     require(itemType(it.attrs)!=FSItemTypeFIFO && itemType(it.attrs)!=FSItemTypeSocket,ENOTSUP,"special inode has no byte stream");
     require(itemType(it.attrs)!=FSItemTypeSymlink,EPERM,"symbolic link handle forbids data I/O");
@@ -414,12 +415,14 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     while(count<wanted){
         auto data=[self call:@[@"fs-hread",handle,[@(uint64_t(offset)+count) stringValue],[@(MIN(wanted-count,size_t(256*1024))) stringValue]]];
         require(data.size()<=MIN(wanted-count,size_t(256*1024)),EPROTO,"oversized daemon read");if(data.empty())break;
-        memcpy(static_cast<unsigned char*>(buffer.mutableBytes)+count,data.data(),data.size());count+=data.size();
+        memcpy(static_cast<unsigned char*>(buffer.mutableBytes)+count,data.data(),data.size());
+        count+=data.size();
+        if(countOut)*countOut=count;
     }
     if(itemOut)*itemOut=it;
-    return count;
 }
-- (size_t)coreWriteContents:(NSData*)contents toFile:(FSItem*)item atOffset:(off_t)offset itemOut:(RevisionItem**)itemOut {
+- (void)coreWriteContents:(NSData*)contents toFile:(FSItem*)item atOffset:(off_t)offset countOut:(size_t*)countOut itemOut:(RevisionItem**)itemOut {
+    if(countOut)*countOut=0;
     require(offset>=0,EINVAL,"negative write offset");auto it=[self item:item];
     require(itemType(it.attrs)!=FSItemTypeFIFO && itemType(it.attrs)!=FSItemTypeSocket,ENOTSUP,"special inode has no byte stream");
     [self writable];require(itemType(it.attrs)!=FSItemTypeSymlink,EPERM,"symbolic link handle forbids data I/O");
@@ -441,9 +444,9 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
         auto reply=[self rawRequest:fields];
         if(last)it.attrs=object(reply);
         count+=length;
+        if(countOut)*countOut=count;
     }
     if(itemOut)*itemOut=it;
-    return count;
 }
 - (NSData*)coreGetXattrNamed:(FSFileName*)name ofItem:(FSItem*)item {
     require(name.string!=nil,EINVAL,"invalid UTF-8 extended attribute name");auto it=[self item:item];auto handle=[self handle:it];
@@ -534,10 +537,10 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     reply([self perform:^{[self coreCloseItem:item keepingModes:modes];}]);
 }
 - (void)readFromFile:(FSItem*)item offset:(off_t)offset length:(size_t)length intoBuffer:(FSMutableFileDataBuffer*)buffer replyHandler:(void(^)(size_t,NSError*))reply {
-    __block size_t count=0;NSError* e=[self perform:^{count=[self coreReadFromFile:item offset:offset length:length intoBuffer:buffer itemOut:nil];}];reply(count,e);
+    __block size_t count=0;NSError* e=[self perform:^{[self coreReadFromFile:item offset:offset length:length intoBuffer:buffer countOut:&count itemOut:nil];}];reply(count,e);
 }
 - (void)writeContents:(NSData*)contents toFile:(FSItem*)item atOffset:(off_t)offset replyHandler:(void(^)(size_t,NSError*))reply {
-    __block size_t count=0;NSError* e=[self perform:^{count=[self coreWriteContents:contents toFile:item atOffset:offset itemOut:nil];}];reply(count,e);
+    __block size_t count=0;NSError* e=[self perform:^{[self coreWriteContents:contents toFile:item atOffset:offset countOut:&count itemOut:nil];}];reply(count,e);
 }
 - (void)getXattrNamed:(FSFileName*)name ofItem:(FSItem*)item replyHandler:(void(^)(NSData*,NSError*))reply {
     __block NSData* value=nil;NSError* e=[self perform:^{value=[self coreGetXattrNamed:name ofItem:item];}];reply(value,e);
@@ -664,8 +667,8 @@ API_AVAILABLE(macos(27.0))
 - (void)readFromFile:(FSItem*)item offset:(off_t)offset length:(size_t)length intoBuffer:(FSMutableFileDataBuffer*)buffer replyHandler:(void(^)(FSReadFileResult*,NSError*))reply {
     __block FSReadFileResult* res=nil;
     NSError* e=[self perform:^{
-        RevisionItem* it=nil;
-        size_t count=[self coreReadFromFile:item offset:offset length:length intoBuffer:buffer itemOut:&it];
+        RevisionItem* it=nil;size_t count=0;
+        [self coreReadFromFile:item offset:offset length:length intoBuffer:buffer countOut:&count itemOut:&it];
         res=[[FSReadFileResult alloc] initWithBytesRead:count itemAttributes:[self attributes:it]];
         require(res!=nil,EIO,"invalid read result");
     }];
@@ -674,8 +677,8 @@ API_AVAILABLE(macos(27.0))
 - (void)writeContents:(NSData*)contents toFile:(FSItem*)item atOffset:(off_t)offset replyHandler:(void(^)(FSWriteFileResult*,NSError*))reply {
     __block FSWriteFileResult* res=nil;
     NSError* e=[self perform:^{
-        RevisionItem* it=nil;
-        size_t count=[self coreWriteContents:contents toFile:item atOffset:offset itemOut:&it];
+        RevisionItem* it=nil;size_t count=0;
+        [self coreWriteContents:contents toFile:item atOffset:offset countOut:&count itemOut:&it];
         res=[[FSWriteFileResult alloc] initWithBytesWritten:count itemAttributes:[self attributes:it] freeSpace:FSFreeSpace.noUpdate];
         require(res!=nil,EIO,"invalid write result");
     }];
