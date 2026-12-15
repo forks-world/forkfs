@@ -55,13 +55,13 @@ jobs:
         run: git submodule update --init third_party/leveldb
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev
+        run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev libfuse3-dev fuse3 pkg-config
       - name: Configure Release
         shell: bash
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = Linux ]; then
-            cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14
+            cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DWFS_FUSE=ON
           else
             sdk="$(xcrun --sdk macosx --show-sdk-path)"
             cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release \

@@ -47,7 +47,10 @@ public:
     explicit LevelStore(const std::string& path,size_t object_cache_bytes=default_object_cache_bytes,
                         uint64_t segment_limit=SegmentStore::default_segment_limit);
     ~LevelStore();
-    void transact(uint64_t expected,const std::vector<Mutation>& changes);
+    void transact(uint64_t expected,const std::vector<Mutation>& changes,bool force_sync=false);
+    void set_durability(DurabilityMode mode);
+    DurabilityMode durability() const {return durability_.load(std::memory_order_acquire);}
+    void sync();
     std::vector<unsigned char> object(const Id& id) const;
     uint64_t object_size(const Id& id) const;
     Id root(const std::string& key) const;
@@ -89,6 +92,14 @@ private:
     bool read(const std::string& key,std::string& value) const;
     std::vector<unsigned char> decode_object_value(const Id& id,const std::string& value) const;
     void healthy() const;
+    void sync_locked();
+    static constexpr uint64_t max_buffered_txs=128;
+    static constexpr size_t max_buffered_bytes=2*1024*1024;
+    std::atomic<DurabilityMode> durability_{DurabilityMode::Strict};
+    bool segments_dirty_=false;
+    bool wal_dirty_=false;
+    uint64_t buffered_txs_=0;
+    size_t buffered_bytes_=0;
     mutable std::mutex reclaim_mutex_;
     mutable std::mutex mutex_;
     mutable std::shared_mutex segment_read_mutex_;

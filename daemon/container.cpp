@@ -156,7 +156,17 @@ void Container::create_legacy(const std::string& path) {
 Container::Container(const std::string& path):repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()),gc_(std::make_unique<GcEngine>(*this)) {
     struct stat backing{};
     if(lstat(path.c_str(),&backing)==0 && S_ISDIR(backing.st_mode)) {
-        journal_=std::make_unique<Journal>(path);id_=journal_->repository();Namespace::recover_orphans(*this);return;
+        journal_=std::make_unique<Journal>(path);id_=journal_->repository();Namespace::recover_orphans(*this);
+        if (const char* env = std::getenv("FORKFS_DURABILITY"); env && std::string(env) == "buffered") {
+            uint32_t ms = 50;
+            if (const char* fenv = std::getenv("FORKFS_FLUSH_MS"); fenv && *fenv) {
+                char* end = nullptr;
+                unsigned long v = std::strtoul(fenv, &end, 10);
+                if (end && *end == '\0' && v <= 60000) ms = static_cast<uint32_t>(v);
+            }
+            set_durability(DurabilityMode::Buffered, ms);
+        }
+        return;
     }
     Fd fd{open(path.c_str(), O_RDWR|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK)};
     if (fd.n < 0) fail("open container");
@@ -200,7 +210,61 @@ Container::Container(const std::string& path):repository_path_(path),allocation_
     anchor_offset_=(&chosen==&a)?0:4096;
     fd_ = fd.n; fd.n = -1;
 }
-Container::~Container() { if (gc_) { gc_->stop_worker(); (void)gc_->cancel(); } stop_compaction(); if (fd_ >= 0) close(fd_); }
+Container::~Container() {
+    if (gc_) { gc_->stop_worker(); (void)gc_->cancel(); }
+    stop_compaction();
+    stop_flush_worker();
+    if (journal_ && !journal_->requires_reopen()) {
+        try { journal_->sync(); } catch (...) {}
+    }
+    if (fd_ >= 0) close(fd_);
+}
+void Container::start_flush_worker(uint32_t interval_ms) {
+    stop_flush_worker();
+    if (interval_ms == 0 || !journal_ || !journal_->is_leveldb()) return;
+    std::lock_guard lock(flush_lifecycle_mutex_);
+    flush_stop_ = false;
+    flush_interval_ms_ = interval_ms;
+    flush_thread_ = std::thread([this]() {
+        std::unique_lock lk(flush_lifecycle_mutex_);
+        while (!flush_stop_) {
+            flush_cv_.wait_for(lk, std::chrono::milliseconds(flush_interval_ms_),
+                               [this]() { return flush_stop_; });
+            if (flush_stop_) break;
+            lk.unlock();
+            try {
+                if (journal_ && !journal_->requires_reopen()) journal_->sync();
+            } catch (...) {}
+            lk.lock();
+        }
+    });
+}
+void Container::stop_flush_worker() {
+    std::thread to_join;
+    {
+        std::lock_guard lock(flush_lifecycle_mutex_);
+        flush_stop_ = true;
+        flush_cv_.notify_all();
+        to_join = std::move(flush_thread_);
+    }
+    if (to_join.joinable()) to_join.join();
+}
+void Container::set_durability(DurabilityMode mode, uint32_t flush_interval_ms) {
+    if (!journal_ || !journal_->is_leveldb()) return;
+    if (mode == DurabilityMode::Strict) {
+        stop_flush_worker();
+        journal_->set_durability(DurabilityMode::Strict);
+    } else {
+        journal_->set_durability(DurabilityMode::Buffered);
+        start_flush_worker(flush_interval_ms);
+    }
+}
+DurabilityMode Container::durability() const {
+    return journal_ ? journal_->durability() : DurabilityMode::Strict;
+}
+void Container::sync() {
+    if (journal_) journal_->sync();
+}
 void Container::gc_pin_manifest_locked(const std::array<unsigned char,32>& manifest) {
     if (gc_) gc_->pin_manifest_locked(manifest);
 }

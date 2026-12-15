@@ -495,6 +495,10 @@ add_test(NAME forkfsd_revision_sync_e2e COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/revision_service_e2e.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_revision_sync_e2e PROPERTIES TIMEOUT 120)
 
+add_test(NAME forkfsd_buffered_durability COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/buffered_durability.py $<TARGET_FILE:forkfsd>)
+set_tests_properties(forkfsd_buffered_durability PROPERTIES TIMEOUT 60)
+
 if(APPLE)
     # Use host APFS scratch independently of the build filesystem; no FSKit mount needed.
     add_test(NAME forkfs_copy_transfer_reference COMMAND ${Python3_EXECUTABLE}

@@ -298,8 +298,17 @@ void Journal::put(const std::string& key,const Bytes& value) {
         end_=begin+batch.size()+commit.size(); tail_=false;
     } catch(...) { poisoned_=true; throw; }
 }
-void Journal::transact(uint64_t expected,const std::vector<Mutation>& mutations) {
-    if(leveldb_){leveldb_->transact(expected,mutations);return;}
+void Journal::set_durability(DurabilityMode mode) {
+    if(leveldb_)leveldb_->set_durability(mode);
+}
+DurabilityMode Journal::durability() const {
+    return leveldb_?leveldb_->durability():DurabilityMode::Strict;
+}
+void Journal::sync() {
+    if(leveldb_)leveldb_->sync();
+}
+void Journal::transact(uint64_t expected,const std::vector<Mutation>& mutations,bool force_sync) {
+    if(leveldb_){leveldb_->transact(expected,mutations,force_sync);return;}
     need(!poisoned_,"journal requires reopen after write failure");
     need(expected==seq_,"transaction conflict: sequence changed");
     need(seq_!=UINT64_MAX,"transaction sequence exhausted");

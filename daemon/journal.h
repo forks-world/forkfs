@@ -9,6 +9,7 @@
 #include <set>
 
 namespace forkfs {
+enum class DurabilityMode { Strict, Buffered };
 // A temporary named-object transaction API. Names are retention roots, not paths.
 struct Checkpoint {
     uint64_t offset = 0, length = 0, sequence = 0, replay_start = 65536;
@@ -36,7 +37,10 @@ public:
     std::string metrics_json(bool detailed=false) const;
     Journal(int fd, const std::array<unsigned char,16>& repository, const Checkpoint& checkpoint = {});
     void put(const std::string& key, const std::vector<unsigned char>& bytes);
-    void transact(uint64_t expected_sequence, const std::vector<Mutation>& mutations);
+    void transact(uint64_t expected_sequence, const std::vector<Mutation>& mutations, bool force_sync = false);
+    void set_durability(DurabilityMode mode);
+    DurabilityMode durability() const;
+    void sync();
     std::vector<unsigned char> get(const std::string& key) const;
     bool contains(const std::string& key) const;
     std::array<unsigned char,32> root_object(const std::string& key) const;

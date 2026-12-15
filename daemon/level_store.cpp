@@ -21,6 +21,7 @@ namespace forkfs {
 struct StoreIoMetrics {
     std::atomic<uint64_t> root_get_calls=0,root_get_ns=0,root_misses=0,root_cache_hits=0,object_get_calls=0,object_get_ns=0,object_misses=0,meta_get_calls=0,meta_get_ns=0;
     std::atomic<uint64_t> transactions=0,prepare_ns=0,write_ns=0,wal_sync_calls=0,wal_sync_ns=0,other_sync_calls=0,other_sync_ns=0,wal_append_bytes=0,wal_append_ns=0,wal_flush_ns=0;
+    std::atomic<uint64_t> buffered_commits=0,group_sync_calls=0;
 };
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -138,7 +139,53 @@ LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cac
     need(read("M/objects",value),"missing object count");objects_=number(value);
     need(read("M/roots",value),"missing root count");roots_=number(value);
 }
-LevelStore::~LevelStore()=default;
+LevelStore::~LevelStore() {
+    if (!poisoned_) {
+        try {
+            std::lock_guard lock(mutex_);
+            sync_locked();
+        } catch (...) {}
+    }
+}
+void LevelStore::set_durability(DurabilityMode mode) {
+    std::lock_guard lock(mutex_);
+    auto prev = durability_.exchange(mode, std::memory_order_acq_rel);
+    if (prev == DurabilityMode::Buffered && mode == DurabilityMode::Strict) {
+        sync_locked();
+    }
+}
+void LevelStore::sync() {
+    std::lock_guard lock(mutex_);
+    sync_locked();
+}
+void LevelStore::sync_locked() {
+    if (!segments_dirty_ && !wal_dirty_) return;
+    healthy();
+    try {
+        if (segments_dirty_ && segments_) {
+            segments_->sync();
+            segments_dirty_ = false;
+        }
+        if (wal_dirty_) {
+            leveldb::WriteBatch batch;
+            batch.Put("M/sequence", integer(sequence_));
+            leveldb::WriteOptions options;
+            options.sync = true;
+            auto write_begin = Clock::now();
+            auto s = db_->Write(options, &batch);
+            metrics_->write_ns += elapsed(write_begin);
+            if (!s.ok()) { poisoned_ = true; status(s, "sync LevelDB WAL"); }
+            wal_dirty_ = false;
+            buffered_txs_ = 0;
+            buffered_bytes_ = 0;
+            ++metrics_->group_sync_calls;
+        }
+    } catch (const std::system_error&) {
+        if (segments_ && segments_dirty_) segments_->abandon();
+        poisoned_ = true;
+        throw;
+    }
+}
 void LevelStore::healthy() const {
     if(poisoned_)throw std::system_error(EIO,std::generic_category(),"LevelDB store requires reopen after write failure");
 }
@@ -226,7 +273,7 @@ std::vector<std::string> LevelStore::keys(const std::string& prefix) const {
     }
     status(it->status(),"scan LevelDB roots");return result;
 }
-void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes) {
+void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes,bool force_sync) {
     std::lock_guard lock(mutex_);auto begin=Clock::now();healthy();need(expected==sequence_,"transaction conflict: sequence changed");
     need(sequence_!=UINT64_MAX,"transaction sequence exhausted");need(!changes.empty() && changes.size()<=4096,"LevelDB batch requires 1..4096 mutations");
     // transact is synchronous: payload references remain valid until DB::Write
@@ -244,6 +291,10 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
             need(total<=16*1024*1024,"LevelDB batch exceeds 16 MiB");updates[m.key]=hash;if(!exists)++roots;
         } else {need(exists,"cannot delete absent root");updates[m.key]=std::nullopt;--roots;}
     }
+    const bool buffered_mode = durability_.load(std::memory_order_acquire) == DurabilityMode::Buffered;
+    const bool do_sync = force_sync || !buffered_mode ||
+                         (buffered_txs_ + 1 >= max_buffered_txs) ||
+                         (buffered_bytes_ + total >= max_buffered_bytes);
     leveldb::WriteBatch batch;
     bool wrote_segments=false;
     try {
@@ -268,7 +319,14 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
             }
             batch.Put("S/"+bytes(hash),integer(value->size()));
         }
-        if(wrote_segments)segments_->sync();
+        if(wrote_segments || (do_sync && segments_dirty_)) {
+            if(do_sync) {
+                segments_->sync();
+                segments_dirty_=false;
+            } else {
+                segments_dirty_=true;
+            }
+        }
     } catch(const std::system_error&) {
         if(segments_)segments_->abandon();
         poisoned_=true;
@@ -281,9 +339,16 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
     for(const auto& [key,hash]:updates){if(hash)batch.Put("R/"+key,bytes(*hash));else batch.Delete("R/"+key);}
     batch.Put("M/sequence",integer(sequence_+1));batch.Put("M/objects",integer(objects));batch.Put("M/roots",integer(roots));
     if(!segmented_)batch.Put("M/format","FFLDB002");
-    fault("leveldb_before_write");leveldb::WriteOptions options;options.sync=true;
+    fault("leveldb_before_write");leveldb::WriteOptions options;options.sync=do_sync;
     metrics_->prepare_ns+=elapsed(begin);auto write_begin=Clock::now();
     auto s=db_->Write(options,&batch);metrics_->write_ns+=elapsed(write_begin);if(!s.ok()){poisoned_=true;status(s,"commit LevelDB batch");}
+    if(do_sync) {
+        wal_dirty_=false;buffered_txs_=0;buffered_bytes_=0;
+        if(buffered_mode)++metrics_->group_sync_calls;
+    } else {
+        wal_dirty_=true;++buffered_txs_;buffered_bytes_+=total;
+        ++metrics_->buffered_commits;
+    }
     ++metrics_->transactions;sequence_=sequence_+1;objects_=objects;roots_=roots;indexed_sizes_=true;
     if(!segmented_)format_="FFLDB002";
     last_foreground_tx_ns_=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
@@ -301,7 +366,10 @@ std::string LevelStore::metrics_json(bool detailed) const {
         ",\"wal_sync_calls\":"+std::to_string(m.wal_sync_calls.load())+",\"wal_sync_ns\":"+std::to_string(m.wal_sync_ns.load())+
         ",\"other_sync_calls\":"+std::to_string(m.other_sync_calls.load())+",\"other_sync_ns\":"+std::to_string(m.other_sync_ns.load())+
         ",\"wal_append_bytes\":"+std::to_string(m.wal_append_bytes.load())+",\"wal_append_ns\":"+std::to_string(m.wal_append_ns.load())+
-        ",\"wal_flush_ns\":"+std::to_string(m.wal_flush_ns.load());
+        ",\"wal_flush_ns\":"+std::to_string(m.wal_flush_ns.load())+
+        ",\"durability\":\""+std::string(durability_.load(std::memory_order_acquire)==DurabilityMode::Buffered?"buffered":"strict")+"\""+
+        ",\"buffered_commits\":"+std::to_string(m.buffered_commits.load())+
+        ",\"group_sync_calls\":"+std::to_string(m.group_sync_calls.load());
     if(detailed){auto c=cache_stats();result+=
         ",\"root_get_calls\":"+std::to_string(m.root_get_calls.load())+",\"root_get_ns\":"+std::to_string(m.root_get_ns.load())+
         ",\"root_misses\":"+std::to_string(m.root_misses.load())+",\"root_cache_hits\":"+std::to_string(m.root_cache_hits.load())+",\"object_get_calls\":"+std::to_string(m.object_get_calls.load())+
@@ -346,7 +414,7 @@ void LevelStore::verify() const {
     }
     status(it->status(),"verify LevelDB");need(roots==roots_ && objects==objects_,"LevelDB count mismatch");
 }
-void LevelStore::compact() {{std::lock_guard lock(mutex_);healthy();db_->CompactRange(nullptr,nullptr);}verify();}
+void LevelStore::compact() {{std::lock_guard lock(mutex_);healthy();sync_locked();db_->CompactRange(nullptr,nullptr);}verify();}
 }
 
 namespace forkfs {
@@ -368,8 +436,10 @@ size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std:
     need(removed<=objects_ && obsolete_roots.size()<=roots_,"invalid GC counters");
     batch.Put("M/sequence",integer(expected+1));batch.Put("M/objects",integer(objects_-removed));
     batch.Put("M/roots",integer(roots_-obsolete_roots.size()));
+    if(segments_dirty_ && segments_){segments_->sync();segments_dirty_=false;}
     fault("gc_before_write");leveldb::WriteOptions options;options.sync=true;
     auto result=db_->Write(options,&batch);if(!result.ok()){poisoned_=true;status(result,"commit GC");}
+    wal_dirty_=false;buffered_txs_=0;buffered_bytes_=0;
     sequence_=expected+1;objects_-=removed;roots_-=obsolete_roots.size();
     object_cache_->Prune();
     fault("gc_after_write");return removed;
@@ -571,10 +641,12 @@ LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vec
     batch.Put("M/sequence",integer(expected+1));
     batch.Put("M/objects",integer(objects_-res.removed_objects));
     batch.Put("M/roots",integer(roots_-res.removed_roots));
+    if(segments_dirty_ && segments_){segments_->sync();segments_dirty_=false;}
     fault("gc_batch_before_write");
     leveldb::WriteOptions wo;wo.sync=true;
     auto result=db_->Write(wo,&batch);
     if(!result.ok()){poisoned_=true;status(result,"commit GC sweep batch");}
+    wal_dirty_=false;buffered_txs_=0;buffered_bytes_=0;
     sequence_=expected+1;
     objects_-=res.removed_objects;
     roots_-=res.removed_roots;
@@ -595,6 +667,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
     {
         std::lock_guard lock(mutex_);
         healthy();
+        sync_locked();
         try {
             sealed_ceiling=seal_current?segments_->seal_active():segments_->sealed_segment_ceiling();
         } catch(const std::system_error&) {
@@ -686,7 +759,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
                         wrote_relocated=true;
                         moved.push_back({item.object_id,item.old_loc,new_loc});
                     }
-                    if(wrote_relocated)segments_->sync();
+                    if(wrote_relocated || segments_dirty_){segments_->sync();segments_dirty_=false;}
                 } catch(const std::system_error&) {
                     segments_->abandon();
                     poisoned_=true;
@@ -705,6 +778,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
                     leveldb::WriteOptions wo;wo.sync=true;
                     auto s=db_->Write(wo,&batch);
                     if(!s.ok()){poisoned_=true;status(s,"commit relocated segment locations");}
+                    wal_dirty_=false;buffered_txs_=0;buffered_bytes_=0;
                     fault("segment_relocate_after_write");
                 }
             }
