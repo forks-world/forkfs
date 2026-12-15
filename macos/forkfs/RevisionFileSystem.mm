@@ -24,9 +24,9 @@
     NSURL* url=((FSPathURLResource*)resource).url;
     NSError* error=nil;
     FSVolume* volume=nil;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     const char* legacyEnv=getenv("FORKFS_LEGACY_FSKIT_OPS");
     BOOL forceLegacy=(legacyEnv && legacyEnv[0]=='1');
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
     if(!forceLegacy) {
         if(@available(macOS 27.0, *)) {
             volume=[[RevisionVolumeHandler alloc] initWithRuntimeURL:url error:&error];
