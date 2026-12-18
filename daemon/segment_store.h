@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -81,7 +82,7 @@ public:
     // Unlinks a sealed, unreferenced segment and fsyncs the segments directory.
     bool unlink_segment(uint64_t segment_id);
     void record_compacted(uint64_t count = 1) { compacted_ += count; }
-    Metrics metrics() const;
+    Metrics metrics(bool refresh_usage = false) const;
     uint64_t active_segment_id() const;
 
 private:
@@ -106,6 +107,9 @@ private:
     uint64_t active_end_ = 0;
     bool active_dirty_ = false;
     uint64_t max_segment_id_ = 0;
+    // Guarded by write_mutex_. Normal appends update the cached byte count.
+    struct SegmentUsage { uint64_t files = 0, bytes = 0; };
+    mutable std::optional<SegmentUsage> cached_usage_;
 
     mutable std::mutex fd_mutex_;
     mutable std::map<uint64_t, std::shared_ptr<OpenFd>> fd_cache_;

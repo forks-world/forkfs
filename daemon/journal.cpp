@@ -37,24 +37,38 @@ uint32_t crc(const unsigned char* p,size_t n) {
     for(size_t i=0;i<n;++i) { c ^= p[i]; for(int b=0;b<8;++b) c=(c>>1)^((c&1)?0x82f63b78:0); }
     return c^0xffffffff;
 }
-Hash digest(const Bytes& b) {
+Hash digest(const unsigned char* data,size_t size) {
     Hash h{};
 #ifdef __APPLE__
-    CC_SHA256(b.data(), static_cast<CC_LONG>(b.size()), h.data());
+    CC_SHA256(data, static_cast<CC_LONG>(size), h.data());
 #else
-    SHA256(b.data(), b.size(), h.data());
+    SHA256(data, size, h.data());
 #endif
     return h;
 }
+Hash digest(const Bytes& b) { return digest(b.data(),b.size()); }
 Hash tagged(const char* tag,const Bytes& b) {
     Bytes all(tag,tag+strlen(tag)); all.insert(all.end(),b.begin(),b.end()); return digest(all);
 }
 Hash object_hash(const Bytes& value) {
     // DATA=4, schema=0; framing prefix is excluded from canonical payload.
-    const char* domain="forkfs.object.v0";
-    Bytes b(domain,domain+strlen(domain)); size_t at=b.size(); b.resize(at+12);
-    store(b.data()+at,4,2); store(b.data()+at+2,0,2); store(b.data()+at+4,value.size(),8);
-    b.insert(b.end(),value.begin(),value.end()); return digest(b);
+    constexpr char domain[]="forkfs.object.v0";
+    constexpr size_t tag_size=sizeof(domain)-1;
+    constexpr size_t frame_size=tag_size+12;
+    std::array<unsigned char,512> framed;
+    std::memcpy(framed.data(),domain,tag_size);
+    store(framed.data()+tag_size,4,2);
+    store(framed.data()+tag_size+2,0,2);
+    store(framed.data()+tag_size+4,value.size(),8);
+    if(value.size()<=framed.size()-frame_size){
+        std::copy(value.begin(),value.end(),framed.begin()+frame_size);
+        return digest(framed.data(),frame_size+value.size());
+    }
+    Bytes large;
+    large.reserve(frame_size+value.size());
+    large.insert(large.end(),framed.begin(),framed.begin()+frame_size);
+    large.insert(large.end(),value.begin(),value.end());
+    return digest(large);
 }
 Bytes read_bytes(int fd,uint64_t at,size_t n) {
     Bytes b(n); size_t done=0;
@@ -76,9 +90,11 @@ void write_bytes(int fd,uint64_t at,const Bytes& b) {
     }
 }
 void sync_file(int fd) {
-    if(fsync(fd)<0) io("sync journal");
 #ifdef __APPLE__
+    // F_FULLFSYNC syncs the file and flushes the device write cache.
     if(fcntl(fd,F_FULLFSYNC)<0) io("full sync journal");
+#else
+    if(fsync(fd)<0) io("sync journal");
 #endif
 }
 Bytes record(uint16_t type,uint64_t seq,const Bytes& payload,const Hash& oid={}) {

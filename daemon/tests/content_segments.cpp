@@ -279,9 +279,15 @@ void test_sealed_segment_ceiling_monotonic() {
     std::filesystem::create_directories(repo);
     forkfs::SegmentStore::create(repo.string());
     forkfs::SegmentStore segs(repo.string(), 2048);
+    auto check_usage = [&](uint64_t files) {
+        auto usage = segs.metrics();
+        CHECK(usage.segment_files == files);
+        CHECK(usage.segment_bytes == dir_bytes(repo / "segments", true));
+    };
 
     CHECK(segs.active_segment_id() == 0);
     CHECK(segs.sealed_segment_ceiling() == 0);
+    check_usage(0);
 
     // First append opens segment 1; nothing is sealed yet.
     auto p1 = pattern(1, 1500);
@@ -290,6 +296,10 @@ void test_sealed_segment_ceiling_monotonic() {
     CHECK(loc1.segment_id == 1);
     CHECK(segs.active_segment_id() == 1);
     CHECK(segs.sealed_segment_ceiling() == 0);
+    check_usage(1);
+    auto extra = pattern(7, 16);
+    CHECK(segs.append(forkfs::Journal::object_id(extra), extra).segment_id == 1);
+    check_usage(1);
 
     // Unlinking active segment must fail closed.
     bool rejected_active = false;
@@ -307,6 +317,7 @@ void test_sealed_segment_ceiling_monotonic() {
     CHECK(loc2.segment_id == 2);
     CHECK(segs.active_segment_id() == 2);
     CHECK(segs.sealed_segment_ceiling() == 1);
+    check_usage(2);
 
     // Unlinking active segment 2 or future segment 3 must fail closed; sealed segment 1 succeeds.
     bool rejected_seg2 = false;
@@ -324,12 +335,14 @@ void test_sealed_segment_ceiling_monotonic() {
     }
     CHECK(rejected_future);
     CHECK(segs.unlink_segment(1));
+    check_usage(1);
 
     // seal_active() seals segment 2; ceiling advances to 2 and active becomes 0.
     CHECK(segs.seal_active() == 2);
     CHECK(segs.active_segment_id() == 0);
     CHECK(segs.sealed_segment_ceiling() == 2);
     CHECK(segs.unlink_segment(2));
+    check_usage(0);
 
     // Append opens segment 3; abandon() seals it and advances ceiling to 3.
     auto p3 = pattern(3, 1500);
@@ -340,18 +353,23 @@ void test_sealed_segment_ceiling_monotonic() {
     segs.abandon();
     CHECK(segs.active_segment_id() == 0);
     CHECK(segs.sealed_segment_ceiling() == 3);
+    check_usage(1);
 
     // Reopening from disk starts with active == 0 and ceiling == max on-disk segment (3).
     {
         forkfs::SegmentStore reopened(repo.string(), 2048);
         CHECK(reopened.active_segment_id() == 0);
         CHECK(reopened.sealed_segment_ceiling() == 3);
+        CHECK(reopened.metrics().segment_files == 1);
         auto p4 = pattern(4, 1500);
         auto loc4 = reopened.append(forkfs::Journal::object_id(p4), p4);
         reopened.sync();
         CHECK(loc4.segment_id == 4);
         CHECK(reopened.active_segment_id() == 4);
         CHECK(reopened.sealed_segment_ceiling() == 3);
+        const auto usage = reopened.metrics(true);
+        CHECK(usage.segment_files == 2);
+        CHECK(usage.segment_bytes == dir_bytes(repo / "segments", true));
     }
 }
 

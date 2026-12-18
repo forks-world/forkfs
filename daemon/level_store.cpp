@@ -377,7 +377,7 @@ std::string LevelStore::metrics_json(bool detailed) const {
         ",\"meta_get_calls\":"+std::to_string(m.meta_get_calls.load())+",\"meta_get_ns\":"+std::to_string(m.meta_get_ns.load())+
         ",\"object_cache_hits\":"+std::to_string(c.hits)+",\"object_cache_misses\":"+std::to_string(c.misses)+",\"object_cache_charge\":"+std::to_string(c.charge);}
     if(segmented_ && segments_) {
-        auto sm=segments_->metrics();
+        auto sm=segments_->metrics(detailed);
         result+=",\"segmented_objects\":true,\"segment_files\":"+std::to_string(sm.segment_files)+
             ",\"segment_bytes\":"+std::to_string(sm.segment_bytes)+
             ",\"segment_appends\":"+std::to_string(sm.appends)+
