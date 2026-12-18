@@ -222,11 +222,15 @@ def test_segment_io_errors_fail_closed():
             proc = start_daemon(db, sock, binary=FAULT, env=env)
             try:
                 assert rpc(sock, 'fs-cat', '/file') == b'stable-content'
+                assert json.loads(rpc(sock, 'status'))['storage_metrics']['segment_files'] > 0
                 armed.touch()
                 rc, msg = rpc_raw(sock, 'fs-write', '/file', b'fail-payload' * 1000)
                 assert rc == code + 1, (op, code, rc, msg)
                 st = json.loads(rpc(sock, 'status'))
                 assert st['requires_reopen'] is True, st
+                segments = list((db / 'segments').glob('DATA-*.seg'))
+                assert st['storage_metrics']['segment_files'] == len(segments), st
+                assert st['storage_metrics']['segment_bytes'] == sum(p.stat().st_size for p in segments), st
             finally:
                 stop_daemon(proc)
             # After reopen, old state is completely preserved and verifiable (including offline GC).

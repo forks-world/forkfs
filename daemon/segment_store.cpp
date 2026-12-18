@@ -60,9 +60,11 @@ void pread_all(int fd, unsigned char* data, size_t n, uint64_t offset) {
 }
 
 void sync_fd(int fd) {
-    if (fsync(fd) < 0) io_fail("fsync data segment");
 #ifdef __APPLE__
+    // F_FULLFSYNC syncs the file and flushes the device write cache.
     if (fcntl(fd, F_FULLFSYNC) < 0) io_fail("F_FULLFSYNC data segment");
+#else
+    if (fsync(fd) < 0) io_fail("fsync data segment");
 #endif
 }
 
@@ -188,9 +190,13 @@ SegmentStore::SegmentStore(const std::string& repo_path, uint64_t segment_limit)
     if (lstat(dir_.c_str(), &st) < 0) io_fail("stat segments directory");
     need(S_ISDIR(st.st_mode), "segments path is not a directory");
     cleanup_staging_segments();
+    SegmentUsage usage;
     for (const auto& seg : list_segments()) {
         max_segment_id_ = std::max(max_segment_id_, seg.segment_id);
+        ++usage.files;
+        usage.bytes += seg.file_bytes;
     }
+    cached_usage_ = usage;
 }
 
 SegmentStore::~SegmentStore() {
@@ -304,6 +310,10 @@ void SegmentStore::open_new_segment_locked() {
         if (rename(tmp_path.c_str(), path.c_str()) < 0) io_fail("publish data segment");
         renamed = true;
         max_segment_id_ = next_id;
+        if (cached_usage_) {
+            ++cached_usage_->files;
+            cached_usage_->bytes += hdr.size();
+        }
         sync_dir();
         sync_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
         ++sync_calls_;
@@ -339,6 +349,7 @@ SegmentStore::Location SegmentStore::append(const Id& id, const Bytes& payload) 
         if (record.size() > 1) {
             (void)pwrite(active_fd_, record.data(), record.size() / 2, static_cast<off_t>(at));
         }
+        cached_usage_.reset();
         close(active_fd_);
         active_fd_ = -1;
         active_id_ = 0;
@@ -349,6 +360,7 @@ SegmentStore::Location SegmentStore::append(const Id& id, const Bytes& payload) 
     try {
         pwrite_all(active_fd_, record.data(), record.size(), at);
     } catch (...) {
+        cached_usage_.reset();
         close(active_fd_);
         active_fd_ = -1;
         active_id_ = 0;
@@ -357,6 +369,7 @@ SegmentStore::Location SegmentStore::append(const Id& id, const Bytes& payload) 
         throw;
     }
     active_end_ += record_bytes;
+    if (cached_usage_) cached_usage_->bytes += record_bytes;
     active_dirty_ = true;
     ++appends_;
     fault("segment_after_append");
@@ -379,6 +392,7 @@ void SegmentStore::sync() {
 
 void SegmentStore::abandon() noexcept {
     std::lock_guard lock(write_mutex_);
+    cached_usage_.reset();
     if (active_fd_ >= 0) {
         close(active_fd_);
         active_fd_ = -1;
@@ -511,30 +525,44 @@ bool SegmentStore::unlink_segment(uint64_t segment_id) {
         std::lock_guard lock(write_mutex_);
         const uint64_t ceiling = active_id_ > 0 ? active_id_ - 1 : max_segment_id_;
         need(segment_id > 0 && segment_id <= ceiling, "cannot unlink active or unsealed segment");
-    }
-    {
-        std::lock_guard lock(fd_mutex_);
-        fd_cache_.erase(segment_id);
-        std::erase(fd_order_, segment_id);
-    }
-    auto path = segment_path(segment_id);
-    if (unlink(path.c_str()) < 0) {
-        if (errno == ENOENT) return false;
-        io_fail("unlink data segment");
+        {
+            std::lock_guard fd_lock(fd_mutex_);
+            fd_cache_.erase(segment_id);
+            std::erase(fd_order_, segment_id);
+        }
+        cached_usage_.reset();
+        auto path = segment_path(segment_id);
+        if (unlink(path.c_str()) < 0) {
+            if (errno == ENOENT) return false;
+            io_fail("unlink data segment");
+        }
     }
     sync_dir();
     ++unlinked_;
     return true;
 }
 
-SegmentStore::Metrics SegmentStore::metrics() const {
+SegmentStore::Metrics SegmentStore::metrics(bool refresh_usage) const {
     Metrics m{};
-    try {
-        for (const auto& seg : list_segments()) {
-            ++m.segment_files;
-            m.segment_bytes += seg.file_bytes;
+    {
+        std::lock_guard lock(write_mutex_);
+        if (refresh_usage) cached_usage_.reset();
+        if (!cached_usage_) {
+            try {
+                SegmentUsage usage;
+                for (const auto& seg : list_segments()) {
+                    ++usage.files;
+                    usage.bytes += seg.file_bytes;
+                }
+                cached_usage_ = usage;
+            } catch (...) {
+                // Status remains available when the segment directory cannot be scanned.
+            }
         }
-    } catch (...) {
+        if (cached_usage_) {
+            m.segment_files = cached_usage_->files;
+            m.segment_bytes = cached_usage_->bytes;
+        }
     }
     m.reads = reads_.load();
     m.appends = appends_.load();
