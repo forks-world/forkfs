@@ -130,9 +130,21 @@ with tempfile.TemporaryDirectory(prefix='ff-inode-',dir='/tmp') as tmp:
         rpc('inode-seek-region',rid,'0','data',handle,*sel,error=errno.EINVAL)
         rpc('inode-seek-region',fid,'0','data','foreign',*sel,error=errno.EBADF)
         rpc('inode-lookup',rid,'absent',*sel,error=errno.ENOENT)
+        rpc('inode-lookup',fid,'child',*sel,error=errno.ENOTDIR)
+        rpc('inode-lookup',rid,b'\xff',*sel,error=errno.EINVAL)
+        link=obj('inode-symlink',rid,'lookup-link','/file',*sel)
+        assert obj('inode-lookup',rid,'lookup-link',*sel)==link
+        assert obj('inode-stat',link['inode_id'],*sel)==link
+        rpc('inode-dir-open',link['inode_id'],*sel,error=errno.ENOTDIR)
+        rpc('inode-remove',rid,'lookup-link',link['inode_id'],'file',*sel)
         rpc('inode-rename',rid,'file',did,'moved',fid,'-',*sel)
         assert obj('inode-stat',fid,*sel)['inode_id']==fid
         assert obj('inode-lookup',did,'moved',*sel)['inode_id']==fid
+        dir_link=obj('inode-symlink',rid,'lookup-dir','/dir',*sel)
+        cursor=obj('inode-dir-open',dir_link['inode_id'],*sel)['cursor']
+        rpc('inode-remove',rid,'lookup-dir',dir_link['inode_id'],'file',*sel)
+        assert obj('fs-dir-page',cursor,10,*sel)=={'names':['moved'],'eof':True}
+        rpc('fs-dir-close',cursor,*sel)
         obj('inode-link',fid,rid,'alias',*sel)
         assert obj('inode-stat',fid,*sel)['links']==2
         top=obj('inode-mkdir',rid,'x',str(0o700),*sel);topid=top['inode_id'];deep_parent=topid
@@ -145,7 +157,7 @@ with tempfile.TemporaryDirectory(prefix='ff-inode-',dir='/tmp') as tmp:
         # A long ancestor-symlink alias must not displace a short directory path
         # used by inode child operations (the appended name would exceed 4096).
         sub=obj('inode-mkdir',did,'sub',str(0o700),*sel)['inode_id']
-        obj('inode-symlink',deep_parent,'s','/dir',*sel)
+        deep_symlink=obj('inode-symlink',deep_parent,'s','/dir',*sel)['inode_id']
         long_alias='/x/'+'/'.join([component]*depth)+'/s/sub'
         assert len(long_alias)<=4096<len(long_alias)+1+250
         assert obj('fs-lstat',long_alias,*sel)['inode_id']==sub
@@ -153,13 +165,29 @@ with tempfile.TemporaryDirectory(prefix='ff-inode-',dir='/tmp') as tmp:
         child_file=obj('inode-create',sub,child_name,str(0o600),*sel)
         child_id=obj('fs-hstat',child_file['handle'],*sel)['inode_id']
         rpc('fs-close',child_file['handle'],*sel)
+        # Validate the physical hint, then replace it with an alias in the same manifest.
+        assert obj('fs-lstat','/dir/sub',*sel)['inode_id']==sub
+        assert obj('inode-lookup',sub,child_name,*sel)['inode_id']==child_id
         assert obj('fs-lstat',long_alias,*sel)['inode_id']==sub
         assert obj('inode-lookup',sub,child_name,*sel)['inode_id']==child_id
         deep_file=obj('inode-create',deep_parent,'leaf',str(0o600),*sel);deep_id=obj('fs-hstat',deep_file['handle'],*sel)['inode_id']
         rpc('fs-close',deep_file['handle'],*sel)
+        at_limit='a'*(4096-old_path_length-1)
+        limit_dir=obj('inode-mkdir',deep_parent,at_limit,str(0o700),*sel)
+        assert obj('inode-lookup',deep_parent,at_limit,*sel)==limit_dir
+        rpc('inode-lookup',deep_parent,at_limit+'a',*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-lookup',limit_dir['inode_id'],'child',*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-create-file',limit_dir['inode_id'],'child',str(0o600),*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-mkdir-attrs',limit_dir['inode_id'],'child',str(0o700),*sel,error=errno.ENAMETOOLONG)
         obj('inode-link',deep_id,rid,'deep-alias',*sel)
         rpc('inode-rename',rid,'x',rid,'z'*250,topid,'-',*sel)
         rpc('inode-stat',deep_parent,*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-open',deep_parent,'r',*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-readlink',deep_symlink,*sel,error=errno.ENAMETOOLONG)
+        rpc('inode-readlink-attrs',deep_symlink,*sel,error=errno.ENAMETOOLONG)
+        alias_read=obj('inode-open',deep_id,'r',*sel)['handle']
+        assert obj('fs-hstat',alias_read,*sel)['inode_id']==deep_id
+        rpc('fs-close',alias_read,*sel)
         assert obj('inode-stat',deep_id,*sel)['inode_id']==deep_id
         assert obj('inode-stat',fid,*sel)['inode_id']==fid
         short_read=obj('inode-open',fid,'r',*sel)['handle'];rpc('fs-close',short_read,*sel)
@@ -251,6 +279,7 @@ with tempfile.TemporaryDirectory(prefix='ff-inode-',dir='/tmp') as tmp:
         orphan_read=obj('inode-open',fid,'r',*sel)['handle']
         rpc('inode-remove',did,'moved',fid,'file',*sel)
         rpc('inode-remove',rid,'alias',fid,'file',*sel)
+        rpc('inode-open',fid,'r',*sel,error=errno.ESTALE)
         assert obj('fs-hstat',handle,*sel)['links']==0
         st=obj('inode-setattr-flags',fid,'-','-','-','-','-','1',handle,*sel);assert st['flags']==1
         orphan_before=obj('fs-hstat',orphan_read,*sel);orphan_seq=obj('status')['last_committed_seq']

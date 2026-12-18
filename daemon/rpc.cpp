@@ -390,15 +390,17 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         return "{\"inode\":"+inode_json(root_info)+",\"repository\":"+quoted(store.repository_id())+
             ",\"uid\":"+std::to_string(geteuid())+",\"gid\":"+std::to_string(getegid())+"}\n";
     }
-    if(op=="inode-xattr-set-attrs" || op=="inode-xattr-remove-attrs") {
-        auto path=fs.path_for_inode(args[1]);
-        if(op=="inode-xattr-set-attrs"){
+    const bool set_inode_xattr=op=="inode-xattr-set" || op=="inode-xattr-set-attrs";
+    if(set_inode_xattr || op=="inode-xattr-remove" || op=="inode-xattr-remove-attrs") {
+        InodeInfo result{};
+        auto* attributes=op.ends_with("-attrs")?&result:nullptr;
+        if(set_inode_xattr){
             auto policy=Namespace::xattr_policy(args[3]);std::vector<unsigned char> value(args[4].begin(),args[4].end());
-            fs.set_xattr(path,args[2],value,policy);
+            fs.set_xattr_inode(args[1],args[2],value,policy,attributes);
         } else {
-            fs.remove_xattr(path,args[2]);
+            fs.remove_xattr_inode(args[1],args[2],attributes);
         }
-        return inode_json(fs.lstat(path))+"\n";
+        return attributes?inode_json(result)+"\n":store.status();
     }
     if(op=="fs-hxattr-set-attrs" || op=="fs-hxattr-remove-attrs") {
         if(op=="fs-hxattr-set-attrs"){
@@ -409,7 +411,6 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         return inode_json(fs.handle_stat(args[1]))+"\n";
     }
-    if(op.starts_with("inode-xattr-")){args[1]=fs.path_for_inode(args[1]);op="fs-xattr-"+op.substr(12);args[0]=op;}
     if(op=="inode-seek-region" || op=="fs-seek-region" || op=="fs-hseek-region") {
         need(args[3]=="data" || args[3]=="hole","invalid seek region");auto offset=number(args[2]);uint64_t result;
         if(op=="inode-seek-region" && args[4]!="-"){
@@ -427,32 +428,27 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         store.sync();
         return store.status();
     }
+    if(op=="inode-readlink")return fs.readlink_inode(args[1]);
     if(op=="inode-readlink-attrs") {
-        auto path=fs.path_for_inode(args[1]);
-        auto target=fs.readlink(path);
-        auto info=fs.lstat(path);
+        InodeInfo info{};
+        auto target=fs.readlink_inode(args[1],&info);
         return "{\"target_hex\":\""+hex_encode(target)+"\",\"inode\":"+inode_json(info)+"}\n";
     }
     if(op=="inode-create-file") {
-        auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
-        need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
-        auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
-        auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
-        Namespace::OpenOptions opts;opts.mode=static_cast<uint32_t>(mode);opts.create=true;opts.exclusive=true;opts.nofollow=true;
-        auto handle=fs.open(path,Namespace::Access::ReadWrite,opts);
-        InodeInfo created{};
-        try{created=fs.handle_stat(handle);}catch(...){fs.close(handle);throw;}
-        fs.close(handle);
-        auto parent=fs.lstat(parent_path);
+        auto [created,parent]=fs.create_file_inode(args[1],args[2],number(args[3]));
         return "{\"inode\":"+inode_json(created)+",\"parent\":"+inode_json(parent)+"}\n";
     }
-    if(op=="inode-mkdir-attrs" || op=="inode-mkfifo-attrs" || op=="inode-mksocket-attrs") {
+    if(op=="inode-mkdir" || op=="inode-mkdir-attrs") {
+        auto [created,parent]=fs.mkdir_inode(args[1],args[2],number(args[3]));
+        if(op=="inode-mkdir")return inode_json(created);
+        return "{\"inode\":"+inode_json(created)+",\"parent\":"+inode_json(parent)+"}\n";
+    }
+    if(op=="inode-mkfifo-attrs" || op=="inode-mksocket-attrs") {
         auto parent_path=fs.path_for_inode(args[1]);need(fs.lstat(parent_path).directory,"parent is not a directory");
         need(!args[2].empty() && args[2]!="." && args[2]!=".." && args[2].find('/')==args[2].npos,"invalid mount name");
         auto path=parent_path=="/"?parent_path+args[2]:parent_path+"/"+args[2];
         auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
-        if(op=="inode-mkdir-attrs")fs.mkdir(path,static_cast<uint32_t>(mode));
-        else if(op=="inode-mkfifo-attrs")fs.mkfifo(path,static_cast<uint32_t>(mode));
+        if(op=="inode-mkfifo-attrs")fs.mkfifo(path,static_cast<uint32_t>(mode));
         else fs.mksocket(path,static_cast<uint32_t>(mode));
         return "{\"inode\":"+inode_json(fs.lstat(path))+",\"parent\":"+inode_json(fs.lstat(parent_path))+"}\n";
     }
@@ -519,17 +515,19 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         return "{\"item\":"+inode_json(moved)+",\"source_parent\":"+inode_json(src_info)+",\"destination_parent\":"+inode_json(dst_info)+",\"over\":"+over_json+"}\n";
     }
-    if(op=="inode-lookup"){auto path=child(args[1],args[2]);op="fs-lstat";args={op,path};}
-    else if(op=="inode-stat" || op=="inode-dir-open" || op=="inode-readlink" || op=="inode-open") {
-        auto path=fs.path_for_inode(args[1]);auto mode=op=="inode-open"?args[2]:"";
-        op=op=="inode-stat"?"fs-lstat":op=="inode-dir-open"?"fs-dir-open":op=="inode-readlink"?"fs-readlink":"fs-open";
-        args={op,path};if(op=="fs-open") {auto inode=fs.lstat(path);args.push_back(mode+(inode.directory?",directory,nofollow":inode.symlink?",symlink":inode.fifo?",fifo,nofollow":",nofollow"));}
+    if(op=="inode-lookup")return inode_json(fs.lookup_inode(args[1],args[2]))+"\n";
+    if(op=="inode-stat")return inode_json(fs.stat_inode(args[1]))+"\n";
+    // The mount frontends use these modes to open an existing inode.
+    const bool open_existing_inode=op=="inode-open" &&
+        (args[2]=="r" || args[2]=="w" || args[2]=="rw" || args[2]=="rw,positioned-append");
+    if(op=="inode-open" && !open_existing_inode) {
+        auto path=fs.path_for_inode(args[1]);
+        auto inode=fs.lstat(path);
+        auto mode=args[2]+(inode.directory?",directory,nofollow":inode.symlink?",symlink":inode.fifo?",fifo,nofollow":",nofollow");
+        op="fs-open";args={op,std::move(path),std::move(mode)};
     } else if(op=="inode-create") {
         auto path=child(args[1],args[2]);auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");creation_mode=static_cast<uint32_t>(mode);
         op="fs-open";args={op,path,"rw,create,exclusive,nofollow"};
-    } else if(op=="inode-mkdir") {
-        auto path=child(args[1],args[2]);auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
-        fs.mkdir(path,static_cast<uint32_t>(mode));return inode_json(fs.lstat(path));
     } else if(op=="inode-mkfifo") {
         auto path=child(args[1],args[2]);auto mode=number(args[3]);need(mode<=supported_mode_bits,"unsupported mode bits");
         fs.mkfifo(path,static_cast<uint32_t>(mode));return inode_json(fs.lstat(path));
@@ -566,9 +564,10 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         auto path=fs.path_for_inode(args[1]);fs.set_link_attributes(path,a);return inode_json(fs.lstat(path));
     }
-    if(op=="fs-dir-open") {
+    if(op=="fs-dir-open" || op=="inode-dir-open") {
         need(activity.session->directories.size()<64 && sessions.directory_count()<1024,"directory cursor limit reached");
-        auto cursor=fs.open_directory(args[1]);auto token=random_token();
+        auto cursor=op=="inode-dir-open"?fs.open_directory_inode(args[1]):fs.open_directory(args[1]);
+        auto token=random_token();
         while(activity.session->directories.contains(token))token=random_token();
         activity.session->directories.emplace(token,OwnedDirectory{view,revision,std::move(cursor)});
         return "{\"cursor\":\""+token+"\"}\n";
@@ -601,9 +600,15 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         throw std::runtime_error("directory page exceeds RPC payload limit");
     }
-    if(op=="fs-xattr-get" || op=="fs-hxattr-get"){auto value=op=="fs-xattr-get"?fs.get_xattr(args[1],args[2]):fs.handle_get_xattr(args[1],args[2]);return std::string(value.begin(),value.end());}
-    if(op=="fs-xattr-list" || op=="fs-hxattr-list"){
-        const auto names=op=="fs-xattr-list"?fs.list_xattrs(args[1]):fs.handle_list_xattrs(args[1]);std::string result="{\"names\":[";
+    if(op=="fs-xattr-get" || op=="fs-hxattr-get" || op=="inode-xattr-get"){
+        auto value=op=="inode-xattr-get"?fs.get_xattr_inode(args[1],args[2])
+            :op=="fs-hxattr-get"?fs.handle_get_xattr(args[1],args[2]):fs.get_xattr(args[1],args[2]);
+        return std::string(value.begin(),value.end());
+    }
+    if(op=="fs-xattr-list" || op=="fs-hxattr-list" || op=="inode-xattr-list"){
+        const auto names=op=="inode-xattr-list"?fs.list_xattrs_inode(args[1])
+            :op=="fs-hxattr-list"?fs.handle_list_xattrs(args[1]):fs.list_xattrs(args[1]);
+        std::string result="{\"names\":[";
         for(size_t i=0;i<names.size();++i){if(i)result+=',';result+=quoted(names[i]);}return result+"]}\n";
     }
     if(op=="fs-xattr-set" || op=="fs-hxattr-set"){
@@ -628,7 +633,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     }
     if(op=="fs-cat"){auto b=fs.read(args[1]);return std::string(b.begin(),b.end());}
     if(op=="fs-read-at"){auto b=fs.read_at(args[1],number(args[2]),number(args[3]));return std::string(b.begin(),b.end());}
-    if(op=="fs-open") {
+    if(op=="fs-open" || open_existing_inode) {
         auto comma=args[2].find(',');auto mode=args[2].substr(0,comma);
         need(mode=="r" || mode=="w" || mode=="rw","invalid handle access mode");
         auto access=mode=="r"?Namespace::Access::Read:mode=="w"?Namespace::Access::Write:Namespace::Access::ReadWrite;
@@ -648,7 +653,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
             else throw std::runtime_error("unsupported open flag");
         }
         need(activity.session->handles.size()<256,"session handle limit reached");
-        auto handle=fs.open(args[1],access,options);
+        auto handle=open_existing_inode?fs.open_inode(args[1],access,options.positioned_append):fs.open(args[1],access,options);
         try{activity.session->handles.emplace(handle,OwnedHandle{view,revision});}catch(...){fs.close(handle);throw;}
         return "{\"handle\":\""+handle+"\"}\n";
     }

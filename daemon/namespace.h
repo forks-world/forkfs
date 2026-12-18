@@ -24,6 +24,7 @@ struct InodeInfo {
 class NamespaceView;
 class FileContent;
 class Namespace {
+    enum class XattrTarget {Path,Handle,Inode};
 public:
     static constexpr uint64_t maximum_file_size=maximum_file_bytes;
     static constexpr size_t maximum_io_size=256*1024;
@@ -40,6 +41,7 @@ public:
     struct DirectoryEntry {std::string name;InodeInfo inode;};
     struct DirectoryPage {std::vector<std::string> names;bool eof;std::vector<DirectoryEntry> entries;};
     DirectoryCursor open_directory(const std::string& path) const;
+    DirectoryCursor open_directory_inode(const std::string& id) const;
     DirectoryPage read_directory(DirectoryCursor& cursor,size_t limit,bool attributes=false) const;
     void rewind_directory(DirectoryCursor& cursor) const;
     enum class Access {Read,Write,ReadWrite};
@@ -73,9 +75,13 @@ public:
     void compact();
     size_t run_count() const;
     void mkdir(const std::string& path,uint32_t mode=0755);
+    std::pair<InodeInfo,InodeInfo> mkdir_inode(const std::string& parent_id,const std::string& name,uint64_t mode);
     void mkfifo(const std::string& path,uint32_t mode=0644);
     void mksocket(const std::string& path,uint32_t mode=0777);
     std::string path_for_inode(const std::string& id) const;
+    InodeInfo stat_inode(const std::string& id) const;
+    InodeInfo lookup_inode(const std::string& parent_id,const std::string& name) const;
+    std::pair<InodeInfo,InodeInfo> create_file_inode(const std::string& parent_id,const std::string& name,uint64_t mode);
     void write(const std::string& path,const std::vector<unsigned char>& value);
     void clone_file(const std::string& source,const std::string& target);
     void replace_file(const std::string& path,const std::vector<unsigned char>& value);
@@ -96,16 +102,24 @@ public:
     InodeInfo lstat(const std::string& path) const;
     void symlink(const std::string& target,const std::string& path);
     std::string readlink(const std::string& path) const;
+    std::string readlink_inode(const std::string& id,InodeInfo* attributes=nullptr) const;
     enum class XattrPolicy {Upsert,Create,Replace};
     static XattrPolicy xattr_policy(const std::string& value);
-    std::vector<unsigned char> get_xattr(const std::string& path,const std::string& name) const {return read_xattr(path,name,false);}
-    std::vector<std::string> list_xattrs(const std::string& path) const {return read_xattr_names(path,false);}
-    void set_xattr(const std::string& path,const std::string& name,const std::vector<unsigned char>& value,XattrPolicy policy=XattrPolicy::Upsert) {edit_xattr(path,name,value,policy,false);}
-    void remove_xattr(const std::string& path,const std::string& name) {edit_xattr(path,name,std::nullopt,XattrPolicy::Upsert,false);}
-    std::vector<unsigned char> handle_get_xattr(const std::string& handle,const std::string& name) const {return read_xattr(handle,name,true);}
-    std::vector<std::string> handle_list_xattrs(const std::string& handle) const {return read_xattr_names(handle,true);}
-    void handle_set_xattr(const std::string& handle,const std::string& name,const std::vector<unsigned char>& value,XattrPolicy policy=XattrPolicy::Upsert) {edit_xattr(handle,name,value,policy,true);}
-    void handle_remove_xattr(const std::string& handle,const std::string& name) {edit_xattr(handle,name,std::nullopt,XattrPolicy::Upsert,true);}
+    std::vector<unsigned char> get_xattr(const std::string& path,const std::string& name) const {return read_xattr(path,name,XattrTarget::Path);}
+    std::vector<std::string> list_xattrs(const std::string& path) const {return read_xattr_names(path,XattrTarget::Path);}
+    void set_xattr(const std::string& path,const std::string& name,const std::vector<unsigned char>& value,XattrPolicy policy=XattrPolicy::Upsert) {edit_xattr(path,name,value,policy,XattrTarget::Path);}
+    void remove_xattr(const std::string& path,const std::string& name) {edit_xattr(path,name,std::nullopt,XattrPolicy::Upsert,XattrTarget::Path);}
+    std::vector<unsigned char> handle_get_xattr(const std::string& handle,const std::string& name) const {return read_xattr(handle,name,XattrTarget::Handle);}
+    std::vector<std::string> handle_list_xattrs(const std::string& handle) const {return read_xattr_names(handle,XattrTarget::Handle);}
+    void handle_set_xattr(const std::string& handle,const std::string& name,const std::vector<unsigned char>& value,XattrPolicy policy=XattrPolicy::Upsert) {edit_xattr(handle,name,value,policy,XattrTarget::Handle);}
+    void handle_remove_xattr(const std::string& handle,const std::string& name) {edit_xattr(handle,name,std::nullopt,XattrPolicy::Upsert,XattrTarget::Handle);}
+    std::vector<unsigned char> get_xattr_inode(const std::string& id,const std::string& name) const {return read_xattr(id,name,XattrTarget::Inode);}
+    std::vector<std::string> list_xattrs_inode(const std::string& id) const {return read_xattr_names(id,XattrTarget::Inode);}
+    void set_xattr_inode(const std::string& id,const std::string& name,const std::vector<unsigned char>& value,
+                         XattrPolicy policy,InodeInfo* attributes=nullptr) {edit_xattr(id,name,value,policy,XattrTarget::Inode,attributes);}
+    void remove_xattr_inode(const std::string& id,const std::string& name,InodeInfo* attributes=nullptr) {
+        edit_xattr(id,name,std::nullopt,XattrPolicy::Upsert,XattrTarget::Inode,attributes);
+    }
 
     void rename(const std::string& source,const std::string& target);
     void rename_exclusive(const std::string& source,const std::string& target);
@@ -115,6 +129,7 @@ public:
     void verify() const;
     std::string open(const std::string& path,Access access=Access::Read);
     std::string open(const std::string& path,Access access,const OpenOptions& options);
+    std::string open_inode(const std::string& id,Access access,bool positioned_append);
     std::string dup(const std::string& handle);
     enum class Seek {Set,Current,End};
     enum class Lock {Shared,Exclusive,Unlock};
@@ -134,6 +149,7 @@ public:
     void handle_punch_hole(const std::string& handle,uint64_t offset,uint64_t length);
 private:
     NamespaceView read_view_locked() const;
+    DirectoryCursor pin_directory_locked(const NamespaceView& view,const InodeInfo& directory) const;
     InodeInfo stat_path(const std::string& path,bool follow_final) const;
     std::string path_for_inode_locked(const NamespaceView& view,const std::string& id,
                                       InodeInfo* resolved_inode=nullptr) const;
@@ -160,10 +176,18 @@ private:
             erased.emplace_back(lower,upper);
         }
     };
-    std::pair<InodeInfo,bool> xattr_inode(const NamespaceView& view,const std::string& target,bool handle) const;
-    std::vector<unsigned char> read_xattr(const std::string& target,const std::string& name,bool handle) const;
-    std::vector<std::string> read_xattr_names(const std::string& target,bool handle) const;
-    void edit_xattr(const std::string& target,const std::string& name,const std::optional<std::vector<unsigned char>>& value,XattrPolicy policy,bool handle);
+    InodeInfo stage_empty_file(const NamespaceView& view,InodeInfo& parent,const std::string& key,uint32_t mode,
+                               Changes& changes);
+    InodeInfo stage_directory(const NamespaceView& view,InodeInfo& parent,const std::string& key,uint32_t mode,
+                              Changes& changes);
+    void validate_open_options(Access access,const OpenOptions& options) const;
+    std::string finish_open_locked(const NamespaceView& view,const std::string& path,const std::string& id,
+                                   Access access,const OpenOptions& options,Changes& changes,InodeInfo* existing);
+    std::pair<InodeInfo,bool> xattr_inode(const NamespaceView& view,const std::string& target,XattrTarget kind) const;
+    std::vector<unsigned char> read_xattr(const std::string& target,const std::string& name,XattrTarget kind) const;
+    std::vector<std::string> read_xattr_names(const std::string& target,XattrTarget kind) const;
+    void edit_xattr(const std::string& target,const std::string& name,const std::optional<std::vector<unsigned char>>& value,
+                    XattrPolicy policy,XattrTarget kind,InodeInfo* attributes=nullptr);
     void retire(const NamespaceView& view,Changes& changes,const InodeInfo& inode);
     // Publication consumes staged payloads in changes.
     void commit_changes(const NamespaceView& view,Changes& changes);
