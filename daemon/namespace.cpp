@@ -201,6 +201,20 @@ void valid_path_text(const std::string& value) { valid_utf8_text(value,false); }
 void valid_input_path_text(const std::string& value) {
     try{valid_path_text(value);}catch(const std::runtime_error& error){throw std::system_error(EINVAL,std::generic_category(),error.what());}
 }
+void valid_input_component(const std::string& name) {
+    if(name.size()>255)throw std::system_error(ENAMETOOLONG,std::generic_category(),"path component exceeds 255 bytes");
+    valid_input_path_text(name);
+}
+void validate_mount_child_name(const std::string& name) {
+    need(!name.empty() && name!="." && name!=".." && name.find('/')==name.npos,"invalid mount name");
+}
+void append_mount_child_name(std::string& path,const std::string& name) {
+    if(path!="/")path+='/';
+    if(path.size()>4096 || name.size()>4096-path.size())
+        throw std::system_error(ENAMETOOLONG,std::generic_category(),"path exceeds 4096 bytes");
+    valid_input_component(name);
+    path+=name;
+}
 void valid_stored_entry_name(const std::string& name) {
     need(!name.empty() && name!="." && name!=".." && name.find('/')==std::string::npos,
          "invalid directory name");
@@ -231,8 +245,7 @@ std::vector<std::string> components(const std::string& path,bool allow_trailing=
         auto end=path.find('/',begin);if(end==std::string::npos)end=path.size();
         auto name=path.substr(begin,end-begin);
         if(!name.empty()) {
-            if(name.size()>255)throw std::system_error(ENAMETOOLONG,std::generic_category(),"path component exceeds 255 bytes");
-            valid_input_path_text(name);
+            valid_input_component(name);
             result.push_back(name);
         }
         if(end==path.size())break;
@@ -257,6 +270,14 @@ std::vector<std::string> target_components(const std::string& target,bool input=
     }
     // Preserve a target's trailing slash requirement during traversal.
     if(target.back()=='/' && !result.empty())result.push_back(".");return result;
+}
+std::string read_symlink_target(const NamespaceView& view,const InodeInfo& inode) {
+    if(!inode.symlink)throw std::system_error(EINVAL,std::generic_category(),"path is not a symbolic link");
+    auto bytes=view.get(content_key(inode.id));
+    need(bytes.size()==inode.size,"symlink size mismatch");
+    std::string target(bytes.begin(),bytes.end());
+    target_components(target);
+    return target;
 }
 struct Parent {std::string id,name,key;};
 std::string walk(const NamespaceView& journal,const std::vector<std::string>& names,size_t count,
@@ -649,35 +670,70 @@ Namespace::XattrPolicy Namespace::xattr_policy(const std::string& value) {
     if(value=="upsert")return XattrPolicy::Upsert;if(value=="create")return XattrPolicy::Create;if(value=="replace")return XattrPolicy::Replace;
     throw std::runtime_error("invalid extended attribute policy");
 }
-std::pair<InodeInfo,bool> Namespace::xattr_inode(const NamespaceView& view,const std::string& target,bool handle) const {
-    if(!handle){InodeInfo n{};resolve(view,target,false,nullptr,nullptr,true,&n);return {std::move(n),true};}
+std::pair<InodeInfo,bool> Namespace::xattr_inode(const NamespaceView& view,const std::string& target,XattrTarget kind) const {
+    if(kind!=XattrTarget::Handle) {
+        InodeInfo n{};
+        if(kind==XattrTarget::Inode) {
+            need(valid_id(target),"invalid inode identity");
+            path_for_inode_locked(view,target,&n);
+        } else {
+            resolve(view,target,false,nullptr,nullptr,true,&n);
+        }
+        return {std::move(n),true};
+    }
     const auto& info=find_handle(target);bool linked=view.contains(inode_key(info.inode));
     return {linked?inode(view,info.inode):decode_inode(container_.journal_->get(orphan_prefix(view_,info.inode)+"inode"),info.inode,true),linked};
 }
-Bytes Namespace::read_xattr(const std::string& target,const std::string& name,bool handle) const {
-    std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,handle);
+Bytes Namespace::read_xattr(const std::string& target,const std::string& name,XattrTarget kind) const {
+    std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,kind);
     if(!linked)if(auto retained=retained_orphan(*container_.journal_,orphan_prefix(view_,n.id)))return Xattrs(*retained,n.id).get(name);
     return linked?Xattrs(view,n.id).get(name):Xattrs(*container_.journal_,orphan_prefix(view_,n.id)).get(name);
 }
-std::vector<std::string> Namespace::read_xattr_names(const std::string& target,bool handle) const {
-    std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,handle);
+std::vector<std::string> Namespace::read_xattr_names(const std::string& target,XattrTarget kind) const {
+    std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,kind);
     if(!linked)if(auto retained=retained_orphan(*container_.journal_,orphan_prefix(view_,n.id)))return Xattrs(*retained,n.id).names();
     return linked?Xattrs(view,n.id).names():Xattrs(*container_.journal_,orphan_prefix(view_,n.id)).names();
 }
-void Namespace::edit_xattr(const std::string& target,const std::string& name,const std::optional<Bytes>& value,XattrPolicy policy,bool handle) {
+void Namespace::edit_xattr(const std::string& target,const std::string& name,const std::optional<Bytes>& value,
+                           XattrPolicy policy,XattrTarget kind,InodeInfo* attributes) {
     need(!revision_,"revision view is read-only");
-    auto edit=[&](const NamespaceView& view,Changes& changes){auto [n,linked]=xattr_inode(view,target,handle);mutable_inode(n);auto pre=orphan_prefix(view_,n.id);
-        auto attrs=linked?Xattrs(view,n.id,&changes):Xattrs(*container_.journal_,pre,&changes);
-        n.xattrs=attrs.edit(name,value,policy);n.changed_ns=now();changes[linked?inode_key(n.id):pre+"inode"]=encode(n);
+    auto edit=[&](InodeInfo& n,Xattrs attrs) {
+        n.xattrs=attrs.edit(name,value,policy);
+        n.changed_ns=now();
     };
-    if(!handle){update(edit);return;}
-    std::lock_guard lock(container_.mutex_);NamespaceView view(*container_.journal_,view_,revision_);Changes changes;
-    auto [n,linked]=xattr_inode(view,target,true);mutable_inode(n);auto pre=orphan_prefix(view_,n.id);
-    if(!linked)if(auto retained=retained_orphan(*container_.journal_,pre)) {
-        n.xattrs=Xattrs(*retained,n.id,&changes).edit(name,value,policy);n.changed_ns=now();
-        commit_orphan_changes(*retained,pre,n,changes);return;
+    if(kind!=XattrTarget::Handle) {
+        InodeInfo result{};
+        update([&](const NamespaceView& view,Changes& changes) {
+            auto n=xattr_inode(view,target,kind).first;
+            mutable_inode(n);
+            edit(n,Xattrs(view,n.id,&changes));
+            changes[inode_key(n.id)]=encode(n);
+            if(attributes) {
+                // An xattr edit leaves the file's data allocation unchanged.
+                allocation_info(n,view);
+                result=std::move(n);
+            }
+        });
+        if(attributes)*attributes=std::move(result);
+        return;
     }
-    edit(view,changes);commit_changes(view,changes);
+    std::lock_guard lock(container_.mutex_);NamespaceView view(*container_.journal_,view_,revision_);Changes changes;
+    auto [n,linked]=xattr_inode(view,target,kind);
+    mutable_inode(n);
+    if(linked) {
+        edit(n,Xattrs(view,n.id,&changes));
+        changes[inode_key(n.id)]=encode(n);
+    } else {
+        auto pre=orphan_prefix(view_,n.id);
+        if(auto retained=retained_orphan(*container_.journal_,pre)) {
+            edit(n,Xattrs(*retained,n.id,&changes));
+            commit_orphan_changes(*retained,pre,n,changes);
+            return;
+        }
+        edit(n,Xattrs(*container_.journal_,pre,&changes));
+        changes[pre+"inode"]=encode(n);
+    }
+    commit_changes(view,changes);
 }
 
 void Namespace::update(const std::function<void(const NamespaceView&,Changes&)>& operation) {
@@ -1151,6 +1207,20 @@ void Namespace::set_volume_name(const std::string& name) {
     update([&](const NamespaceView& view,Changes& changes){root(view);if(read_volume_name(view)==name)return;
         changes[volume_name_key]=name=="ForkFS"?std::optional<Bytes>{}:Bytes(name.begin(),name.end());});
 }
+InodeInfo Namespace::stage_directory(const NamespaceView& view,InodeInfo& parent,const std::string& key,
+                                    uint32_t mode,Changes& changes) {
+    auto id=new_id(view);
+    auto child=created({id,true,mode,2,0,now(),now()});
+    mutable_inode(parent);
+    link_capacity(parent.links);
+    ++parent.links;
+    touch(parent);
+    changes[key]=id_bytes(id);
+    changes[inode_key(id)]=encode(child);
+    changes[inode_key(parent.id)]=encode(parent);
+    changes[allocated_key(id)]=Bytes{};
+    return child;
+}
 void Namespace::mkdir(const std::string& path,uint32_t mode) {
     need(mode<=supported_mode_bits,"invalid creation mode");
     update([&](const NamespaceView& j,Changes& c) {
@@ -1160,9 +1230,8 @@ void Namespace::mkdir(const std::string& path,uint32_t mode) {
 
         auto existing_error=[] {throw std::system_error(EEXIST,std::generic_category(),"path already exists");};
         auto make_directory=[&](const Parent& p) {
-            auto id=new_id(j);InodeInfo n=created({id,true,mode,2,0,now(),now()}),pn=inode(j,p.id);mutable_inode(pn);
-            link_capacity(pn.links);++pn.links;touch(pn);
-            c[p.key]=id_bytes(id);c[inode_key(id)]=encode(n);c[inode_key(p.id)]=encode(pn);c[allocated_key(id)]=Bytes{};
+            auto parent_info=inode(j,p.id);
+            stage_directory(j,parent_info,p.key,mode,c);
         };
 
         // Root and explicit terminal dot components name existing objects; they
@@ -1191,6 +1260,25 @@ void Namespace::mkdir(const std::string& path,uint32_t mode) {
         if(j.contains(p.key))existing_error();
         make_directory(p);
     });
+}
+std::pair<InodeInfo,InodeInfo> Namespace::mkdir_inode(
+    const std::string& parent_id,const std::string& name,uint64_t mode) {
+    need(valid_id(parent_id),"invalid inode identity");
+    validate_mount_child_name(name);
+    need(mode<=supported_mode_bits,"unsupported mode bits");
+    InodeInfo parent_info{},child{};
+    std::string path;
+    update([&](const NamespaceView& view,Changes& changes) {
+        path=path_for_inode_locked(view,parent_id,&parent_info);
+        need(parent_info.directory,"parent is not a directory");
+        append_mount_child_name(path,name);
+        auto key=entry_key(parent_id,name);
+        if(view.contains(key))throw std::system_error(EEXIST,std::generic_category(),"path already exists");
+        child=stage_directory(view,parent_info,key,static_cast<uint32_t>(mode),changes);
+    });
+    std::lock_guard lock(container_.mutex_);
+    remember_path(child.id,path);
+    return {std::move(child),std::move(parent_info)};
 }
 void Namespace::mkfifo(const std::string& path,uint32_t mode) {
     need(mode<=supported_mode_bits,"invalid creation mode");
@@ -1342,6 +1430,19 @@ Namespace::DirectoryCursor Namespace::open_directory(const std::string& path) co
     auto view=read_view_locked();
     InodeInfo directory{};
     resolve(view,path,true,nullptr,nullptr,true,&directory);
+    return pin_directory_locked(view,directory);
+}
+Namespace::DirectoryCursor Namespace::open_directory_inode(const std::string& id) const {
+    need(valid_id(id),"invalid inode identity");
+    std::lock_guard lock(container_.mutex_);
+    need(container_.journal_->is_leveldb(),"directory cursors require LevelDB");
+    auto view=read_view_locked();
+    InodeInfo directory{};
+    auto path=path_for_inode_locked(view,id,&directory);
+    if(directory.symlink)resolve(view,path,true,nullptr,nullptr,true,&directory);
+    return pin_directory_locked(view,directory);
+}
+Namespace::DirectoryCursor Namespace::pin_directory_locked(const NamespaceView& view,const InodeInfo& directory) const {
     if(!directory.directory)throw std::system_error(ENOTDIR,std::generic_category(),"path is not a directory");
     DirectoryCursor cursor;
     cursor.lifetime_=container_.lifetime_;
@@ -1495,9 +1596,20 @@ std::string Namespace::readlink(const std::string& path) const {
     auto view=read_view_locked();
     InodeInfo link{};
     resolve(view,path,false,nullptr,nullptr,true,&link);
-    if(!link.symlink)throw std::system_error(EINVAL,std::generic_category(),"path is not a symbolic link");
-    auto b=view.get(content_key(link.id));
-    need(b.size()==link.size,"symlink size mismatch");std::string result(b.begin(),b.end());target_components(result);return result;
+    return read_symlink_target(view,link);
+}
+std::string Namespace::readlink_inode(const std::string& id,InodeInfo* attributes) const {
+    need(valid_id(id),"invalid inode identity");
+    std::lock_guard lock(container_.mutex_);
+    auto view=read_view_locked();
+    InodeInfo link{};
+    path_for_inode_locked(view,id,&link);
+    auto target=read_symlink_target(view,link);
+    if(attributes) {
+        allocation_info(link,view);
+        *attributes=std::move(link);
+    }
+    return target;
 }
 void Namespace::link(const std::string& source,const std::string& target) {
     update([&](const NamespaceView& j,Changes& c) {
@@ -1969,7 +2081,43 @@ const Container::OpenHandle& Namespace::find_handle(const std::string& token) co
     if(it->second.view!=view_ || it->second.revision!=revision_)bad_handle("file handle belongs to another view");return it->second;
 }
 std::string Namespace::open(const std::string& path,Access access) {return open(path,access,OpenOptions{});}
-std::string Namespace::open(const std::string& path,Access access,const OpenOptions& options) {
+InodeInfo Namespace::stage_empty_file(const NamespaceView& view,InodeInfo& parent,const std::string& key,
+                                     uint32_t mode,Changes& changes) {
+    auto id=new_id(view);
+    auto file=created({id,false,mode,1,0,now(),now()});
+    mutable_inode(parent);
+    touch(parent);
+    changes[inode_key(id)]=encode(file);
+    changes[content_key(id)]=Bytes{};
+    changes[allocated_key(id)]=Bytes{};
+    changes[key]=id_bytes(id);
+    changes[inode_key(parent.id)]=encode(parent);
+    return file;
+}
+std::pair<InodeInfo,InodeInfo> Namespace::create_file_inode(
+    const std::string& parent_id,const std::string& name,uint64_t mode) {
+    need(valid_id(parent_id),"invalid inode identity");
+    need(mode<=supported_mode_bits,"unsupported mode bits");
+    std::lock_guard lock(container_.mutex_);
+    auto view=read_view_locked();
+    InodeInfo parent_info{};
+    auto path=path_for_inode_locked(view,parent_id,&parent_info);
+    need(parent_info.directory,"parent is not a directory");
+    validate_mount_child_name(name);
+    if(revision_)throw std::system_error(EROFS,std::generic_category(),"revision view is read-only");
+    need(container_.journal_->is_leveldb(),"file handles require the LevelDB backend");
+    need(container_.handles_.size()<4096,"file handle limit reached");
+    append_mount_child_name(path,name);
+    auto key=entry_key(parent_id,name);
+    if(view.contains(key))throw std::system_error(EEXIST,std::generic_category(),"path already exists");
+    Changes changes;
+    auto file=stage_empty_file(view,parent_info,key,static_cast<uint32_t>(mode),changes);
+    commit_changes(view,changes);
+    remember_path(file.id,path);
+    container_.compaction_cv_.notify_all();
+    return {std::move(file),std::move(parent_info)};
+}
+void Namespace::validate_open_options(Access access,const OpenOptions& options) const {
     need(access==Access::Read || access==Access::Write || access==Access::ReadWrite,"invalid handle access mode");
     need(!options.exclusive || options.create,"exclusive open requires create");
     need(!options.truncate || access!=Access::Read,"truncate open requires writable access");
@@ -1979,6 +2127,9 @@ std::string Namespace::open(const std::string& path,Access access,const OpenOpti
     need(!options.directory || (access==Access::Read && !options.create && !options.exclusive && !options.truncate && !options.append && !options.positioned_append && !options.fifo && !options.symlink),"invalid directory metadata open options");
     need(options.mode<=supported_mode_bits,"invalid creation mode");
     if(revision_ && (access!=Access::Read || options.create || options.truncate))throw std::system_error(EROFS,std::generic_category(),"revision view is read-only");
+}
+std::string Namespace::open(const std::string& path,Access access,const OpenOptions& options) {
+    validate_open_options(access,options);
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;
     need(j.is_leveldb(),"file handles require the LevelDB backend");
     need(container_.handles_.size()<4096,"file handle limit reached");NamespaceView view(j,view_,revision_);
@@ -1993,16 +2144,38 @@ std::string Namespace::open(const std::string& path,Access access,const OpenOpti
             if(id.empty()){p=std::move(destination);exists=false;}
         }
         if(!exists) {
-            id=new_id(view);InodeInfo n=created({id,false,options.mode,1,0,now(),now()});auto pn=inode(view,p.id);mutable_inode(pn);touch(pn);
-            changes[inode_key(id)]=encode(n);changes[content_key(id)]=Bytes{};changes[allocated_key(id)]=Bytes{};
-            changes[p.key]=id_bytes(id);changes[inode_key(p.id)]=encode(pn);
+            auto parent_info=inode(view,p.id);
+            id=stage_empty_file(view,parent_info,p.key,options.mode,changes).id;
         }
     } else {
         id=resolve(view,path,!(options.nofollow || options.symlink),nullptr,nullptr,true,&resolved);
-        if(options.nofollow && resolved.symlink)throw std::system_error(ELOOP,std::generic_category(),"final symbolic link is forbidden");
     }
-    if(changes.empty()) {
-        auto& n=resolved;
+    return finish_open_locked(view,path,id,access,options,changes,changes.empty()?&resolved:nullptr);
+}
+std::string Namespace::open_inode(const std::string& id,Access access,bool positioned_append) {
+    need(valid_id(id),"invalid inode identity");
+    std::lock_guard lock(container_.mutex_);
+    auto view=read_view_locked();
+    InodeInfo resolved{};
+    const auto path=path_for_inode_locked(view,id,&resolved);
+    allocation_info(resolved,view);
+    OpenOptions options;
+    options.directory=resolved.directory;
+    options.symlink=resolved.symlink;
+    options.fifo=resolved.fifo;
+    options.nofollow=!resolved.symlink;
+    options.positioned_append=positioned_append;
+    validate_open_options(access,options);
+    need(container_.journal_->is_leveldb(),"file handles require the LevelDB backend");
+    need(container_.handles_.size()<4096,"file handle limit reached");
+    Changes changes;
+    return finish_open_locked(view,path,id,access,options,changes,&resolved);
+}
+std::string Namespace::finish_open_locked(const NamespaceView& view,const std::string& path,const std::string& id,
+                                          Access access,const OpenOptions& options,Changes& changes,InodeInfo* existing) {
+    if(existing){
+        auto& n=*existing;
+        if(options.nofollow && n.symlink)throw std::system_error(ELOOP,std::generic_category(),"final symbolic link is forbidden");
         if(n.socket)throw std::system_error(ENOTSUP,std::generic_category(),"socket descriptors are kernel managed");
         if(n.fifo && !options.fifo)throw std::system_error(ENOTSUP,std::generic_category(),"FIFO opens are kernel managed");
         if(options.fifo && !n.fifo)throw std::system_error(EINVAL,std::generic_category(),"FIFO metadata open requires a FIFO");
@@ -2138,10 +2311,8 @@ InodeInfo Namespace::handle_mkdir(const std::string& token,const std::string& na
     valid_stored_entry_name(name);need(mode<=supported_mode_bits,"invalid creation mode");
     auto child_key=entry_key(info.inode,name);
     if(view.contains(child_key))throw std::system_error(EEXIST,std::generic_category(),"path already exists");
-    mutable_inode(parent_inode);link_capacity(parent_inode.links);++parent_inode.links;touch(parent_inode);
-    auto id=new_id(view);InodeInfo child=created({id,true,static_cast<uint32_t>(mode),2,0,now(),now()});Changes changes;
-    changes[child_key]=id_bytes(id);changes[inode_key(id)]=encode(child);
-    changes[key]=encode(parent_inode);changes[allocated_key(id)]=Bytes{};
+    Changes changes;
+    auto child=stage_directory(view,parent_inode,child_key,static_cast<uint32_t>(mode),changes);
     commit_changes(view,changes);return child;
 }
 Bytes Namespace::handle_read(const std::string& token,uint64_t offset,uint64_t count) const {
@@ -2253,6 +2424,31 @@ std::string Namespace::path_for_inode(const std::string& id) const {
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
     return path_for_inode_locked(view,id);
+}
+InodeInfo Namespace::stat_inode(const std::string& id) const {
+    need(valid_id(id),"invalid inode identity");
+    std::lock_guard lock(container_.mutex_);
+    auto view=read_view_locked();
+    InodeInfo result{};
+    path_for_inode_locked(view,id,&result);
+    allocation_info(result,view);
+    return result;
+}
+InodeInfo Namespace::lookup_inode(const std::string& parent_id,const std::string& name) const {
+    validate_mount_child_name(name);
+    need(valid_id(parent_id),"invalid inode identity");
+    std::lock_guard lock(container_.mutex_);
+    auto view=read_view_locked();
+    InodeInfo parent_info{};
+    auto path=path_for_inode_locked(view,parent_id,&parent_info);
+    need(parent_info.directory,"parent is not a directory");
+    append_mount_child_name(path,name);
+    auto entry=view.get_if_present(entry_key(parent_id,name));
+    if(!entry)throw std::system_error(ENOENT,std::generic_category(),"path not found");
+    auto result=inode(view,decode_id(*entry));
+    allocation_info(result,view);
+    remember_path(result.id,path);
+    return result;
 }
 std::string Namespace::path_for_inode_locked(const NamespaceView& view,const std::string& id,
                                              InodeInfo* resolved_inode) const {

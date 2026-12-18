@@ -122,18 +122,42 @@ def main():
                 assert st_synced['last_committed_seq'] == seq_before
                 assert st_synced['storage_metrics']['wal_sync_calls'] == m0['wal_sync_calls'] + 1
 
+                cr = json.loads(exchange(s, 'inode-create-file', root_id, 'created', str(0o600), *sel))
+                assert cr['inode'] == json.loads(exchange(s, 'fs-lstat', '/created', *sel))
+                assert cr['parent'] == json.loads(exchange(s, 'fs-lstat', '/', *sel))
+                create_seq = json.loads(exchange(s, 'status'))['last_committed_seq']
+                exchange(s, 'inode-create-file', root_id, 'created', str(0o644), *sel,
+                         expected_code=errno.EEXIST + 1)
+                assert json.loads(exchange(s, 'status'))['last_committed_seq'] == create_seq
+
                 # Compound symlink, readlink-attrs, hardlink-attrs, mkdir-attrs, rename-attrs, remove-attrs.
+                parent_before = json.loads(exchange(s, 'fs-lstat', '/', *sel))
                 dr = json.loads(exchange(s, 'inode-mkdir-attrs', root_id, 'sub', str(0o755), *sel))
-                assert dr['inode']['directory'] and dr['parent']['inode_id'] == root_id
+                assert dr['inode']['directory'] and dr['inode']['links'] == 2
+                assert dr['inode'] == json.loads(exchange(s, 'fs-lstat', '/sub', *sel))
+                assert dr['parent'] == json.loads(exchange(s, 'fs-lstat', '/', *sel))
+                assert dr['parent']['links'] == parent_before['links'] + 1
+                mkdir_seq = json.loads(exchange(s, 'status'))['last_committed_seq']
+                exchange(s, 'inode-mkdir-attrs', root_id, 'sub', str(0o700), *sel,
+                         expected_code=errno.EEXIST + 1)
+                assert json.loads(exchange(s, 'status'))['last_committed_seq'] == mkdir_seq
                 f0 = json.loads(exchange(s, 'inode-lookup', root_id, 'f0', *sel))
                 ln = json.loads(exchange(s, 'inode-link-attrs', f0['inode_id'], dr['inode']['inode_id'], 'hard', *sel))
                 assert ln['inode']['links'] == 2 and ln['parent']['inode_id'] == dr['inode']['inode_id']
-                sl = json.loads(exchange(s, 'inode-symlink-attrs', root_id, 'sym', 'f0', *sel))
-                rl = json.loads(exchange(s, 'inode-readlink-attrs', sl['inode']['inode_id'], *sel))
-                assert bytes.fromhex(rl['target_hex']) == b'f0' and rl['inode']['symlink']
+                target = './不存在/'
+                sl = json.loads(exchange(s, 'inode-symlink-attrs', root_id, 'sym', target, *sel))
+                link_id = sl['inode']['inode_id']
+                rl = json.loads(exchange(s, 'inode-readlink-attrs', link_id, *sel))
+                assert bytes.fromhex(rl['target_hex']) == target.encode()
+                assert rl['inode'] == json.loads(exchange(s, 'fs-lstat', '/sym', *sel))
+                assert exchange(s, 'inode-readlink', link_id, *sel) == target.encode()
+                exchange(s, 'inode-readlink-attrs', f0['inode_id'], *sel, expected_code=errno.EINVAL + 1)
                 rn = json.loads(exchange(s, 'inode-rename-attrs', root_id, 'sym', root_id, 'sym2',
                                          sl['inode']['inode_id'], '-', '-', *sel))
                 assert rn['item']['inode_id'] == sl['inode']['inode_id'] and rn['over'] is None
+                assert json.loads(exchange(s, 'inode-readlink-attrs', link_id, *sel)) == {
+                    'target_hex': target.encode().hex(), 'inode': rn['item'],
+                }
                 # Mismatched handle/inode pairing must be rejected before mutating.
                 h_other = json.loads(exchange(s, 'inode-open', f0['inode_id'], 'r', *sel))['handle']
                 exchange(s, 'inode-remove-attrs', root_id, 'sym2', sl['inode']['inode_id'], 'file', h_other, *sel,
@@ -145,6 +169,7 @@ def main():
                 rm = json.loads(exchange(s, 'inode-remove-attrs', root_id, 'sym2',
                                          sl['inode']['inode_id'], 'file', '-', *sel))
                 assert rm['item']['links'] == 0 and rm['parent']['inode_id'] == root_id
+                exchange(s, 'inode-readlink-attrs', link_id, *sel, expected_code=errno.ESTALE + 1)
 
                 exchange(s, 'session-close', session)
         finally:
