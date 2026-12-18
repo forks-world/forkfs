@@ -73,6 +73,27 @@ class BridgeAuthentication(unittest.TestCase):
                 backend.sendall(response)
             self.assertEqual(bridge.receive(peer, len(response), time.monotonic() + 2), response)
 
+    def test_large_frame_followed_by_empty_response(self):
+        with self.connect() as peer:
+            self.authenticate(peer)
+            binary = bytes(range(256)) * 1024
+            request = b'FFRPC002' + struct.pack('<I', 4 + len(binary)) + b'\x01\0\0\0' + binary
+            for part in (request[:9], request[9:4096], request[4096:]):
+                peer.sendall(part)
+            backend, _ = self.backend.accept()
+            with backend:
+                self.assertEqual(bridge.receive(backend, len(request), time.monotonic() + 2), request)
+                response = b'FFRSP001' + struct.pack('<II', 4 + len(binary), 0) + binary
+                backend.sendall(response)
+                self.assertEqual(bridge.receive(peer, len(response), time.monotonic() + 2), response)
+
+                next_request = b'FFRPC002' + struct.pack('<II', 4, 0)
+                peer.sendall(next_request)
+                self.assertEqual(bridge.receive(backend, len(next_request), time.monotonic() + 2), next_request)
+                empty_response = b'FFRSP001' + struct.pack('<II', 4, 0)
+                backend.sendall(empty_response)
+                self.assertEqual(bridge.receive(peer, len(empty_response), time.monotonic() + 2), empty_response)
+
     def test_wrong_key_is_rejected_before_daemon_connection(self):
         with self.connect() as peer:
             self.authenticate(peer, key=secrets.token_bytes(32))

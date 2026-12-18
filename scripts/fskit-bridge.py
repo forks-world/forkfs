@@ -29,17 +29,26 @@ import time
 LIMIT = 1024 * 1024
 
 
-def receive(peer, size, deadline):
-    result = bytearray()
-    while len(result) < size:
+def receive_into(peer, buffer, deadline, *, allow_eof=False):
+    view = memoryview(buffer)
+    offset = 0
+    while offset < len(view):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('bridge request deadline exceeded')
         peer.settimeout(remaining)
-        data = peer.recv(size - len(result))
-        if not data:
+        count = peer.recv_into(view[offset:])
+        if not count:
+            if allow_eof and offset == 0:
+                return False
             raise ValueError('truncated bridge request')
-        result.extend(data)
+        offset += count
+    return True
+
+
+def receive(peer, size, deadline):
+    result = bytearray(size)
+    receive_into(peer, result, deadline)
     return bytes(result)
 
 
@@ -60,31 +69,18 @@ def same_user(peer):
     return uid == os.geteuid()
 
 
-def receive_optional(peer, size, deadline):
-    result = bytearray()
-    while len(result) < size:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError('bridge request deadline exceeded')
-        peer.settimeout(remaining)
-        data = peer.recv(size - len(result))
-        if not data:
-            if not result:
-                return None
-            raise ValueError('truncated bridge request')
-        result.extend(data)
-    return bytes(result)
-
-
 def frame(peer, magics, deadline, *, allow_eof=False):
-    header = receive_optional(peer, 12, deadline) if allow_eof else receive(peer, 12, deadline)
-    if header is None:
+    header = bytearray(12)
+    if not receive_into(peer, header, deadline, allow_eof=allow_eof):
         return None
-    size, = struct.unpack('<I', header[8:])
+    size, = struct.unpack_from('<I', header, 8)
     allowed = (magics,) if isinstance(magics, bytes) else magics
     if header[:8] not in allowed or not 4 <= size <= LIMIT:
         raise ValueError('invalid bridge frame')
-    return header + receive(peer, size, deadline)
+    result = bytearray(len(header) + size)
+    result[:len(header)] = header
+    receive_into(peer, memoryview(result)[len(header):], deadline)
+    return result
 
 
 def handle(client, backend_path, key):
@@ -121,6 +117,12 @@ def handle(client, backend_path, key):
                     io_deadline = time.monotonic() + 30
                     if backend is None:
                         backend = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        if sys.platform == 'darwin':
+                            # Fit a 256 KiB write and its RPC fields in the Unix send buffer.
+                            try:
+                                backend.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 260 * 1024)
+                            except OSError:
+                                pass
                         backend.settimeout(10)
                         backend.connect(str(backend_path))
                         if not same_user(backend):

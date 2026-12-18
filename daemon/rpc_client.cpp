@@ -4,6 +4,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -19,15 +20,32 @@ namespace forkfs { namespace {
 constexpr size_t limit=1024*1024,header=12;
 using Clock=std::chrono::steady_clock;
 void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
-uint32_t u32(const std::string& b,size_t at){need(at<=b.size() && b.size()-at>=4,"truncated RPC integer");uint32_t n=0;for(unsigned i=0;i<4;++i)n|=uint32_t(static_cast<unsigned char>(b[at+i]))<<(8*i);return n;}
+uint32_t u32(std::string_view b,size_t at){need(at<=b.size() && b.size()-at>=4,"truncated RPC integer");uint32_t n=0;for(unsigned i=0;i<4;++i)n|=uint32_t(static_cast<unsigned char>(b[at+i]))<<(8*i);return n;}
 void put32(std::string& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
-std::string frame(const char* magic,const std::string& payload){need(payload.size()<=limit,"RPC payload exceeds 1 MiB");std::string r(magic,8);put32(r,payload.size());return r+payload;}
 struct Peer{int fd;explicit Peer(int f):fd(f){}~Peer(){if(fd>=0)close(fd);}};
 void wait_fd(int fd,short events,Clock::time_point deadline){
     for(;;){auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();need(left>0,"RPC timeout");
     pollfd p{fd,events,0};auto n=poll(&p,1,static_cast<int>(std::min<int64_t>(left,10000)));
     if(n<0 && errno==EINTR)continue;need(n>=0,"RPC poll failed");if(!n)continue;
     need(!(p.revents&(POLLERR|POLLNVAL)),"RPC connection failed");if(p.revents&(events|POLLHUP))return;}
+}
+void receive_exact(int fd,iovec* buffers,int count,Clock::time_point deadline){
+    while(count){
+        wait_fd(fd,POLLIN,deadline);
+        auto n=readv(fd,buffers,count);
+        if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
+        need(n>0,"truncated RPC reply");
+        size_t received=static_cast<size_t>(n);
+        while(count && received>=buffers->iov_len){
+            received-=buffers->iov_len;
+            ++buffers;
+            --count;
+        }
+        if(count && received){
+            buffers->iov_base=static_cast<char*>(buffers->iov_base)+received;
+            buffers->iov_len-=received;
+        }
+    }
 }
 #ifdef __APPLE__
 void authenticate(int fd,const LoopbackEndpoint& endpoint,Clock::time_point deadline){
@@ -53,9 +71,23 @@ void authenticate(int fd,const LoopbackEndpoint& endpoint,Clock::time_point dead
 }
 #endif
 std::string encode_request(const std::vector<std::string>& fields,bool keepalive=false){
-    need(!fields.empty() && fields.size()<=16,"RPC requires 1..16 fields");std::string payload;put32(payload,fields.size());
-    for(const auto& field:fields){need(field.size()<=limit,"oversized RPC field");put32(payload,field.size());payload+=field;}
-    return frame(keepalive?"FFRPC002":"FFRPC001",payload);
+    need(!fields.empty() && fields.size()<=16,"RPC requires 1..16 fields");
+    size_t payload_size=4;
+    for(const auto& field:fields){
+        need(field.size()<=limit,"oversized RPC field");
+        payload_size+=4+field.size();
+    }
+    need(payload_size<=limit,"RPC payload exceeds 1 MiB");
+    std::string request;
+    request.reserve(header+payload_size);
+    request+=keepalive?"FFRPC002":"FFRPC001";
+    put32(request,static_cast<uint32_t>(payload_size));
+    put32(request,static_cast<uint32_t>(fields.size()));
+    for(const auto& field:fields){
+        put32(request,static_cast<uint32_t>(field.size()));
+        request+=field;
+    }
+    return request;
 }
 Clock::time_point deadline_for(const std::vector<std::string>& fields){
     const bool remote_op=!fields.empty() &&
@@ -71,6 +103,11 @@ int open_rpc_socket(const std::string& path,const LoopbackEndpoint* loopback,Clo
 #ifdef __APPLE__
     int yes=1;need(setsockopt(peer.fd,SOL_SOCKET,SO_NOSIGPIPE,&yes,sizeof(yes))==0,"RPC socket SIGPIPE option failed");
     if(loopback)(void)setsockopt(peer.fd,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof(yes));
+    else {
+        // Allow a 256 KiB write plus its RPC fields to fit in a Unix socket send.
+        const int send_buffer=260*1024;
+        (void)setsockopt(peer.fd,SOL_SOCKET,SO_SNDBUF,&send_buffer,sizeof(send_buffer));
+    }
 #endif
     const sockaddr* address=reinterpret_cast<sockaddr*>(&addr);socklen_t address_size=sizeof(addr);
 #ifdef __APPLE__
@@ -114,15 +151,17 @@ std::pair<uint32_t,std::string> exchange_frame(int fd,const std::string& request
         if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
         need(n>0,"RPC send failed");sent+=n;
     }
-    std::string reply;size_t target=header;
-    while(reply.size()<target){wait_fd(fd,POLLIN,deadline);char buf[16384];
-        auto n=recv(fd,buf,std::min(sizeof(buf),target-reply.size()),0);
-        if(n<0 && (errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK))continue;
-        need(n>0,"truncated RPC reply");reply.append(buf,n);
-        if(reply.size()==header){need(!memcmp(reply.data(),"FFRSP001",8),"unsupported RPC reply");auto length=u32(reply,8);
-            need(length>=4 && length<=limit,"invalid RPC reply length");target=header+length;}
-    }
-    auto code=u32(reply,header);auto value=reply.substr(header+4);
+    char frame_header[header];
+    iovec header_buffer{frame_header,sizeof(frame_header)};
+    receive_exact(fd,&header_buffer,1,deadline);
+    need(!memcmp(frame_header,"FFRSP001",8),"unsupported RPC reply");
+    const auto length=u32(std::string_view(frame_header,sizeof(frame_header)),8);
+    need(length>=4 && length<=limit,"invalid RPC reply length");
+    char result_code[4];
+    std::string value(length-sizeof(result_code),'\0');
+    iovec body_buffers[]={{result_code,sizeof(result_code)},{value.data(),value.size()}};
+    receive_exact(fd,body_buffers,value.empty()?1:2,deadline);
+    auto code=u32(std::string_view(result_code,sizeof(result_code)),0);
     need(code<=4096,"invalid RPC result code");
     return {code,std::move(value)};
 }
