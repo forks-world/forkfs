@@ -96,6 +96,7 @@ with tempfile.TemporaryDirectory(prefix='ff-io-storage-', dir='/tmp') as tempora
                         ('fs-htruncate', handle, 0, *selection),
                         ('fs-hread', handle, 0, len(old), *selection),
                         ('fs-hstat', handle, *selection),
+                        ('fs-dup', handle, *selection),
                         ('fs-cat', '/file'), ('fs-cat', '/file', '--revision', 'base'),
                         ('fs-stat', '/file'), ('fs-ls', '/'), ('fs-check',),
                         ('inode-stat', inode, *selection),

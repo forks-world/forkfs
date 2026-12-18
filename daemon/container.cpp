@@ -153,7 +153,10 @@ void Container::create_legacy(const std::string& path) {
     // that another process might have replaced while initialization was running.
 }
 
-Container::Container(const std::string& path):repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()),gc_(std::make_unique<GcEngine>(*this)) {
+Container::Container(const std::string& path)
+    :repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),
+     metadata_node_cache_(std::make_unique<MetadataNodeCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()),
+     gc_(std::make_unique<GcEngine>(*this)) {
     struct stat backing{};
     if(lstat(path.c_str(),&backing)==0 && S_ISDIR(backing.st_mode)) {
         journal_=std::make_unique<Journal>(path);id_=journal_->repository();Namespace::recover_orphans(*this);
@@ -409,7 +412,10 @@ size_t Container::collect_garbage() {
     // Remove only unreachable entries; live indices remain usable for dedup.
     std::vector<std::string> obsolete;
     for(const auto& key:registry)if(!live.contains(j.root_object(key)))obsolete.push_back(key);
-    auto removed=j.collect(j.sequence(),live,obsolete);allocation_cache_->prune();tree_height_cache_->prune();
+    auto removed=j.collect(j.sequence(),live,obsolete);
+    allocation_cache_->prune();
+    metadata_node_cache_->prune();
+    tree_height_cache_->prune();
     (void)j.level_store().reclaim_segments(true,true);
     j.compact();return removed;
 }

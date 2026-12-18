@@ -2,6 +2,7 @@
 #include "journal.h"
 namespace leveldb {class Cache;}
 namespace forkfs {
+class MetadataNodeCache;
 // Immutable-node summaries are safe across Worlds/revisions and never use
 // size/mtime as content identity. The LRU is bounded to one MiB per repository.
 class AllocationCache {
@@ -40,10 +41,12 @@ public:
     using Map=std::map<std::string,Id>;
     using Changes=std::map<std::string,std::optional<Id>>;
     using Range=std::pair<std::string,std::string>;
-    MetadataTree(const Journal& store,Id root={}):store_(store),root_(root) {}
+    MetadataTree(const Journal& store,Id root={},MetadataNodeCache* shared_nodes=nullptr)
+        :store_(store),root_(root),shared_nodes_(shared_nodes) {}
     std::optional<Id> lookup(const std::string& key) const;
     std::vector<std::string> keys(const std::string& prefix) const;
     std::vector<std::string> page(const std::string& prefix,const std::string& after,size_t limit) const;
+    std::vector<std::pair<std::string,Id>> page_references(const std::string& prefix,const std::string& after,size_t limit) const;
     Map entries() const;
     struct Plan {Bytes manifest;std::vector<Bytes> objects;};
     // One editor per publication session. Plans may be retried or composed
@@ -60,13 +63,20 @@ public:
     // per reference, not as exclusive ownership of repository disk blocks.
     uint64_t allocated_bytes(const std::string& prefix,AllocationCache& cache) const;
 private:
+    friend class MetadataNodeCache;
     struct Node {std::string key;Id value{},left{},right{};};
+    using NodePtr=std::shared_ptr<const Node>;
     const Journal& store_;
     Id root_;
+    MetadataNodeCache* shared_nodes_;
     mutable std::map<Id,Node> cache_;
+    mutable std::map<Id,NodePtr> pinned_nodes_;
     mutable std::map<Id,unsigned> heights_;
     std::map<Id,Bytes> pending_;
     const Node& node(const Id& id) const;
+    Node load_node(const Id& id) const;
+    template<class Collect>
+    void visit_page(const std::string& prefix,const std::string& after,size_t limit,Collect collect) const;
     static bool higher(const Node& a,const Node& b);
     Id make(const Node& node);
     unsigned height(Id root,unsigned depth,TreeHeightCache* shared) const;
@@ -74,5 +84,19 @@ private:
     Id set(Id root,const std::string& key,const std::optional<Id>& value);
     Id merge(Id left,Id right);
     std::pair<Id,Id> split(Id root,const std::string& boundary);
+};
+
+// Repository-owned cache of decoded, verified nodes keyed by content ID.
+// A tree pins the nodes it uses for that view's lifetime; GC ignores the cache.
+class MetadataNodeCache {
+public:
+    MetadataNodeCache();
+    ~MetadataNodeCache();
+    void prune();
+private:
+    friend class MetadataTree;
+    MetadataTree::NodePtr get(const MetadataTree::Id& id) const;
+    void put(const MetadataTree::Id& id,const MetadataTree::NodePtr& node);
+    std::unique_ptr<leveldb::Cache> cache_;
 };
 }

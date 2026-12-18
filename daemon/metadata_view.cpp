@@ -34,7 +34,8 @@ uint64_t NamespaceView::allocated_bytes(const std::string& prefix,AllocationCach
         need(rounded<=UINT64_MAX-result,"allocation size overflow");result+=rounded;
     }return result;
 }
-NamespaceView::NamespaceView(const Journal& journal,const std::string& name,bool revision,bool validate_root):journal_(journal) {
+NamespaceView::NamespaceView(const Journal& journal,const std::string& name,bool revision,bool validate_root,
+                             MetadataNodeCache* shared_nodes):journal_(journal) {
     valid_name(name);
     legacy_=name=="main" && !revision && !journal.contains(history+"world/main");
     if(legacy_)return;
@@ -44,17 +45,18 @@ NamespaceView::NamespaceView(const Journal& journal,const std::string& name,bool
         need(descriptor.size()==80 && !memcmp(descriptor.data(),"FFREV001",8),"invalid revision record");
         std::copy_n(descriptor.data()+8,32,manifest.begin());
     } else manifest=journal.root_object(history+"world/"+name);
-    load(manifest,validate_root);
+    load(manifest,validate_root,shared_nodes);
 }
-NamespaceView::NamespaceView(const Journal& journal,const ObjectId& manifest):journal_(journal) {load(manifest,true);}
+NamespaceView::NamespaceView(const Journal& journal,const ObjectId& manifest,MetadataNodeCache* shared_nodes)
+    :journal_(journal) {load(manifest,true,shared_nodes);}
 NamespaceView::NamespaceView(const Journal& journal,const Map& records,const Objects& objects)
     :journal_(journal),candidate_(&records),pending_(&objects) {}
-void NamespaceView::load(const ObjectId& manifest,bool validate_root) {
+void NamespaceView::load(const ObjectId& manifest,bool validate_root,MetadataNodeCache* shared_nodes) {
     const auto& journal=journal_;
     auto b=journal.get_object(manifest);
     if(b.size()==40 && !memcmp(b.data(),"FFTREE01",8)) {
         Id root{};memcpy(root.data(),b.data()+8,32);need(root!=Id{},"empty metadata tree root");
-        tree_=std::make_unique<MetadataTree>(journal,root);
+        tree_=std::make_unique<MetadataTree>(journal,root,shared_nodes);
     } else if(magic(b,"FFMAN001")) {
         // Old full-map manifests can themselves serve as immutable base runs.
         runs_.push_back(manifest);
@@ -69,6 +71,7 @@ void NamespaceView::load(const ObjectId& manifest,bool validate_root) {
         }
     }
     if(validate_root)need(lookup(prefix+"root").has_value(),"manifest missing namespace root");
+    manifest_id_=manifest;
 }
 const NamespaceView::Changes& NamespaceView::run(const Id& id) const {
     auto cached=cache_.find(id);if(cached!=cache_.end())return cached->second;
@@ -110,11 +113,20 @@ bool NamespaceView::contains(const std::string& key) const {
 }
 uint64_t NamespaceView::value_size(const std::string& key) const {
     auto id=lookup(key);need(id.has_value(),"namespace key not found");
-    if(pending_)if(auto it=pending_->find(*id);it!=pending_->end())return it->second.size();
-    return journal_.object_size(*id);
+    return object_size(*id);
+}
+uint64_t NamespaceView::object_size(const ObjectId& id) const {
+    if(pending_)if(auto it=pending_->find(id);it!=pending_->end())return it->second.size();
+    return journal_.object_size(id);
 }
 Bytes NamespaceView::get(const std::string& key) const {
-    auto id=lookup(key);need(id.has_value(),"namespace key not found");
+    auto value=get_if_present(key);
+    need(value.has_value(),"namespace key not found");
+    return std::move(*value);
+}
+std::optional<NamespaceView::Bytes> NamespaceView::get_if_present(const std::string& key) const {
+    auto id=lookup(key);
+    if(!id)return std::nullopt;
     if(pending_)if(auto it=pending_->find(*id);it!=pending_->end())return it->second;
     return journal_.get_object(*id);
 }
@@ -143,6 +155,19 @@ std::vector<std::string> NamespaceView::page(const std::string& prefix,const std
     need(limit>=1 && limit<=1025,"invalid metadata page limit");
     auto all=keys(prefix);auto begin=std::upper_bound(all.begin(),all.end(),after);
     return {begin,begin+std::min<size_t>(limit,all.end()-begin)};
+}
+std::vector<std::pair<std::string,NamespaceView::ObjectId>> NamespaceView::page_references(
+    const std::string& prefix,const std::string& after,size_t limit) const {
+    if(tree_)return tree_->page_references(prefix,after,limit);
+    auto keys=page(prefix,after,limit);
+    std::vector<std::pair<std::string,ObjectId>> result;
+    result.reserve(keys.size());
+    for(auto& key:keys){
+        auto id=lookup(key);
+        need(id.has_value(),"namespace key not found");
+        result.emplace_back(std::move(key),*id);
+    }
+    return result;
 }
 NamespaceView::Map NamespaceView::references() const {
     if(candidate_)return *candidate_;
