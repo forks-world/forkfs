@@ -548,6 +548,7 @@ GcStatus GcEngine::step() {
                         dirty_objects_.clear();
                     }
                     container_.allocation_cache_->prune();
+                    container_.metadata_node_cache_->prune();
                     container_.tree_height_cache_->prune();
                 }
                 // Release snapshots before compaction so LevelDB physically drops tombstones.

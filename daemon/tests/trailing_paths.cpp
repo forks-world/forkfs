@@ -13,6 +13,14 @@ static std::string sequence(const std::string& status){const std::string key="\"
 int main(){char pattern[]="/tmp/ff-trailing-paths-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
 try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
  {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/dir");fs.mkdir("/dir/sub");fs.write("/file",Bytes{'F'});fs.symlink("/dir","/dirlink");fs.symlink("/file","/filelink");fs.symlink("/absent","/dangling");fs.symlink("/loop","/loop");
+  fs.symlink("/", "/dir/to-root");
+  fs.symlink("..", "/dir/sub/to-parent");
+  const auto root_id = fs.stat("/").id;
+  const auto dir_id = fs.stat("/dir").id;
+  check(fs.stat("/dir/sub/..").id == dir_id);
+  check(fs.lstat("/dir/sub/../.").id == dir_id);
+  check(fs.stat("/dir/to-root").id == root_id && fs.lstat("/dir/to-root").symlink);
+  check(fs.stat("/dir/sub/to-parent").id == dir_id);
   fs.snapshot("before-trailing");fs.fork("before-trailing","trailing-work");Namespace old(store,"before-trailing",true),work(store,"trailing-work");
   auto stable=sequence(store.status());check(fs.stat("////").id==fs.stat("/").id);check(fs.stat("/dir/").id==fs.lstat("/dir/").id);check(fs.stat("/dirlink/").id==fs.stat("/dir").id);check(fs.lstat("/dirlink/").id==fs.stat("/dir").id);check(sequence(store.status())==stable);
   auto dir=fs.lstat("/dir/");check(fs.path_for_inode(dir.id)=="/dir");check(sequence(store.status())==stable);

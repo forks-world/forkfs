@@ -190,12 +190,24 @@ int main() {
             std::vector<std::string> names;std::string after;
             while(true){auto page=tree.page(key("test/"),after,7);if(page.empty())break;names.insert(names.end(),page.begin(),page.end());after=page.back();}
             check(names==tree.keys(key("test/")) && names.size()==100);
+            MetadataNodeCache shared_nodes;
+            MetadataTree cached_old(journal,old_root,&shared_nodes);
+            check(cached_old.lookup(key("test/50"))==id);
+            check(cached_old.lookup(key("test/51"))==id);
             auto updated=tree.apply({{key("test/50"),std::nullopt},{key("test/51"),changed_id},{key("test/new"),changed_id}});
             publish(journal,"head",updated);new_root=tree_root(updated);
             expected.erase(key("test/50"));expected[key("test/51")]=changed_id;expected[key("test/new")]=changed_id;
             check(tree.entries()==expected && !tree.lookup(key("test/50")));
+            auto references=tree.page_references(key("test/"),key("test/49"),2);
+            check(references.size()==2);
+            check(references[0].first==key("test/5") && references[0].second==id);
+            check(references[1].first==key("test/51") && references[1].second==changed_id);
             check(MetadataTree(journal,old_root).lookup(key("test/50"))==id);
             check(MetadataTree(journal,old_root).lookup(key("test/51"))==id);
+            MetadataTree cached_new(journal,new_root,&shared_nodes);
+            check(!cached_new.lookup(key("test/50")) && cached_new.lookup(key("test/51"))==changed_id);
+            shared_nodes.prune();
+            check(cached_old.lookup(key("test/50"))==id && cached_new.lookup(key("test/51"))==changed_id);
             // The same base and changes produce byte-identical immutable trees.
             MetadataTree replay(journal,old_root);auto repeated=replay.apply({{key("test/50"),std::nullopt},{key("test/51"),changed_id},{key("test/new"),changed_id}});
             check(repeated.manifest==updated.manifest && repeated.objects==updated.objects);

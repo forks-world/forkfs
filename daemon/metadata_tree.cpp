@@ -34,6 +34,27 @@ void TreeHeightCache::put(const std::array<unsigned char,32>& id,unsigned height
 }
 void TreeHeightCache::prune(){cache_->Prune();}
 size_t TreeHeightCache::charge() const {return cache_->TotalCharge();}
+MetadataNodeCache::MetadataNodeCache():cache_(leveldb::NewLRUCache(4*1024*1024)) {}
+MetadataNodeCache::~MetadataNodeCache()=default;
+void MetadataNodeCache::prune(){cache_->Prune();}
+MetadataTree::NodePtr MetadataNodeCache::get(const MetadataTree::Id& id) const {
+    auto key=leveldb::Slice(reinterpret_cast<const char*>(id.data()),id.size());
+    auto handle=cache_->Lookup(key);
+    if(!handle)return {};
+    auto node=*static_cast<const MetadataTree::NodePtr*>(cache_->Value(handle));
+    cache_->Release(handle);
+    return node;
+}
+void MetadataNodeCache::put(const MetadataTree::Id& id,const MetadataTree::NodePtr& node) {
+    auto owned=std::make_unique<MetadataTree::NodePtr>(node);
+    auto key=leveldb::Slice(reinterpret_cast<const char*>(id.data()),id.size());
+    size_t charge=sizeof(MetadataTree::Node)+node->key.capacity()+id.size()+128;
+    auto handle=cache_->Insert(key,owned.get(),charge,[](const leveldb::Slice&,void* value){
+        delete static_cast<MetadataTree::NodePtr*>(value);
+    });
+    owned.release();
+    cache_->Release(handle);
+}
 namespace {
 using Id=MetadataTree::Id;
 using Bytes=MetadataTree::Bytes;
@@ -48,12 +69,25 @@ Id priority(const std::string& key) {
 }
 const MetadataTree::Node& MetadataTree::node(const Id& id) const {
     auto cached=cache_.find(id);if(cached!=cache_.end())return cached->second;
+    if(shared_nodes_){
+        auto pinned=pinned_nodes_.find(id);
+        if(pinned!=pinned_nodes_.end())return *pinned->second;
+        auto node=shared_nodes_->get(id);
+        if(!node){
+            node=std::make_shared<const Node>(load_node(id));
+            shared_nodes_->put(id,node);
+        }
+        return *pinned_nodes_.emplace(id,std::move(node)).first->second;
+    }
+    return cache_.emplace(id,load_node(id)).first->second;
+}
+MetadataTree::Node MetadataTree::load_node(const Id& id) const {
     auto b=store_.get_object(id);need(b.size()>=108 && !memcmp(b.data(),"FFTRNO01",8),"invalid metadata tree node");
     auto n=u32(b.data()+8);need(n>=8 && n<=1024 && b.size()==108+uint64_t(n),"invalid metadata node length");
     Node result;result.key.assign(b.begin()+108,b.end());
     need(valid_key(result.key),"invalid metadata node key");
     memcpy(result.value.data(),b.data()+12,32);memcpy(result.left.data(),b.data()+44,32);memcpy(result.right.data(),b.data()+76,32);
-    need(result.value!=Id{},"zero metadata value reference");return cache_.emplace(id,std::move(result)).first->second;
+    need(result.value!=Id{},"zero metadata value reference");return result;
 }
 bool MetadataTree::higher(const Node& a,const Node& b) {
     auto pa=priority(a.key),pb=priority(b.key);return pa==pb?a.key>b.key:pa>pb;
@@ -165,17 +199,34 @@ std::vector<std::string> MetadataTree::keys(const std::string& prefix) const {
     walk(root_,0);return result;
 }
 std::vector<std::string> MetadataTree::page(const std::string& prefix,const std::string& after,size_t limit) const {
+    std::vector<std::string> result;
+    visit_page(prefix,after,limit,[&](const Node& n){result.push_back(n.key);});
+    return result;
+}
+std::vector<std::pair<std::string,MetadataTree::Id>> MetadataTree::page_references(
+    const std::string& prefix,const std::string& after,size_t limit) const {
+    std::vector<std::pair<std::string,Id>> result;
+    visit_page(prefix,after,limit,[&](const Node& n){result.emplace_back(n.key,n.value);});
+    return result;
+}
+template<class Collect>
+void MetadataTree::visit_page(const std::string& prefix,const std::string& after,size_t limit,Collect collect) const {
     need(limit>0 && limit<=1025 && (after.empty() || after.starts_with(prefix)),"invalid metadata page request");
     auto lower=after.empty()?prefix:after;std::string upper=prefix;bool bounded=false;
     for(size_t i=upper.size();i>0;--i){auto c=static_cast<unsigned char>(upper[i-1]);if(c!=255){upper[i-1]=static_cast<char>(c+1);upper.resize(i);bounded=true;break;}}
-    std::vector<std::string> result;
-    std::function<void(Id,unsigned)> walk=[&](Id id,unsigned depth) {
-        if(id==Id{} || result.size()==limit)return;need(depth<256,"metadata tree depth limit");const auto& n=node(id);
-        if(n.key>lower)walk(n.left,depth+1);
-        if(result.size()==limit)return;
-        if(n.key.starts_with(prefix) && (after.empty() || n.key>after))result.push_back(n.key);
-        if(result.size()<limit && (!bounded || n.key<upper))walk(n.right,depth+1);
-    };walk(root_,0);return result;
+    auto walk=[&](auto&& self,const Id& id,unsigned depth) -> void {
+        if(id==Id{} || limit==0)return;
+        need(depth<256,"metadata tree depth limit");
+        const auto& n=node(id);
+        if(n.key>lower)self(self,n.left,depth+1);
+        if(limit==0)return;
+        if(n.key.starts_with(prefix) && (after.empty() || n.key>after)){
+            collect(n);
+            --limit;
+        }
+        if(!bounded || n.key<upper)self(self,n.right,depth+1);
+    };
+    walk(walk,root_,0);
 }
 MetadataTree::Map MetadataTree::entries() const {
     Map result;std::set<Id> visited;

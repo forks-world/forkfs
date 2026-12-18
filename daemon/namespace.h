@@ -133,6 +133,10 @@ public:
     void handle_truncate(const std::string& handle,uint64_t size);
     void handle_punch_hole(const std::string& handle,uint64_t offset,uint64_t length);
 private:
+    NamespaceView read_view_locked() const;
+    InodeInfo stat_path(const std::string& path,bool follow_final) const;
+    std::string path_for_inode_locked(const NamespaceView& view,const std::string& id,
+                                      InodeInfo* resolved_inode=nullptr) const;
     friend class Container;
     void remember_path(const std::string& id,const std::string& path) const noexcept;
     void set_path_attributes(const std::string& path,const Attributes& attributes,bool follow_final);
@@ -142,6 +146,7 @@ private:
     void allocation_info(InodeInfo& inode,const NamespaceView& view) const;
     std::array<unsigned char,32> prepare_snapshot_locked(const NamespaceView& view,const std::string& name,std::vector<Mutation>& batch);
     const Container::OpenHandle& find_handle(const std::string& handle) const;
+    std::string new_handle_token_locked(const std::string& inode_id) const;
     void edit_handle(const std::string& handle,const std::function<bool(FileContent&,bool)>& edit,const std::function<void()>& committed={});
     std::vector<unsigned char> read_handle_locked(const Container::OpenHandle& info,uint64_t offset,uint64_t count) const;
     friend class FileContent;
@@ -160,6 +165,7 @@ private:
     std::vector<std::string> read_xattr_names(const std::string& target,bool handle) const;
     void edit_xattr(const std::string& target,const std::string& name,const std::optional<std::vector<unsigned char>>& value,XattrPolicy policy,bool handle);
     void retire(const NamespaceView& view,Changes& changes,const InodeInfo& inode);
+    // Publication consumes staged payloads in changes.
     void commit_changes(const NamespaceView& view,Changes& changes);
     void commit_orphan_changes(const NamespaceView& retained,const std::string& prefix,const InodeInfo& inode,Changes& changes);
     Container& container_;
