@@ -5,11 +5,12 @@
 #include <atomic>
 #include <chrono>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
 #include <poll.h>
-#include <sstream>
+#include <limits>
 #include <stdexcept>
 #include <system_error>
 #include <sys/socket.h>
@@ -27,14 +28,20 @@ uint32_t u32(const std::string& b,size_t at){
     for(unsigned i=0;i<4;++i)n|=uint32_t(static_cast<unsigned char>(b[at+i]))<<(8*i);return n;
 }
 void put32(std::string& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
-std::string frame(const char* magic,const std::string& payload){
-    need(payload.size()<=limit,"RPC payload exceeds 1 MiB");std::string result(magic,8);
-    put32(result,payload.size());return result+payload;
+std::string response(uint32_t code,std::string_view value){
+    need(value.size()<=limit-4,"RPC payload exceeds 1 MiB");
+    std::string result;
+    result.reserve(header+4+value.size());
+    result+="FFRSP001";
+    put32(result,static_cast<uint32_t>(value.size()+4));
+    put32(result,code);
+    result+=value;
+    return result;
 }
-std::string response(uint32_t code,const std::string& value){std::string b;put32(b,code);return frame("FFRSP001",b+value);}
 std::vector<std::string> decode(const std::string& b){
     size_t at=header;auto count=u32(b,at);at+=4;need(count>0 && count<=16,"RPC requires 1..16 fields");
     std::vector<std::string> result;
+    result.reserve(count);
     for(uint32_t i=0;i<count;++i){auto n=u32(b,at);at+=4;need(n<=b.size()-at,"truncated RPC field");result.push_back(b.substr(at,n));at+=n;}
     need(at==b.size(),"trailing RPC bytes");return result;
 }
@@ -56,28 +63,61 @@ std::string quoted(const std::string& value){
     std::string out="\"";static constexpr char hex[]="0123456789abcdef";
     for(unsigned char c:value){if(c=='\"' || c=='\\')out+='\\';if(c<0x20){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=static_cast<char>(c);}return out+"\"";
 }
-std::string hex_encode(const std::string& value){
+std::string hex_encode(std::string_view value){
     static constexpr char hex[]="0123456789abcdef";
     std::string out;out.reserve(value.size()*2);
     for(unsigned char c:value){out+=hex[c>>4];out+=hex[c&15];}
     return out;
 }
+void append_inode_json(std::string& out,const InodeInfo& n){
+    auto integer=[&](std::string_view field,uint64_t value){
+        char digits[std::numeric_limits<uint64_t>::digits10+1];
+        const auto end=std::to_chars(digits,digits+sizeof(digits),value).ptr;
+        out+=field;
+        out.append(digits,end);
+    };
+    out+="{\"inode_id\":\"";
+    out+=n.id;
+    out+="\",\"directory\":";
+    out+=n.directory?"true":"false";
+    out+=",\"symlink\":";
+    out+=n.symlink?"true":"false";
+    out+=",\"fifo\":";
+    out+=n.fifo?"true":"false";
+    out+=",\"socket\":";
+    out+=n.socket?"true":"false";
+    integer(",\"mode\":",n.mode);
+    integer(",\"links\":",n.links);
+    integer(",\"size\":",n.size);
+    integer(",\"allocated_size\":",n.allocated_size);
+    integer(",\"flags\":",n.flags);
+    integer(",\"modified_ns\":",n.modified_ns);
+    integer(",\"changed_ns\":",n.changed_ns);
+    integer(",\"accessed_ns\":",n.accessed_ns);
+    integer(",\"birth_ns\":",n.birth_ns);
+    out+='}';
+}
 std::string inode_json(const InodeInfo& n){
-    std::ostringstream out;out<<"{\"inode_id\":\""<<n.id<<"\",\"directory\":"<<(n.directory?"true":"false")
-        <<",\"symlink\":"<<(n.symlink?"true":"false")<<",\"fifo\":"<<(n.fifo?"true":"false")<<",\"socket\":"<<(n.socket?"true":"false")<<",\"mode\":"<<n.mode<<",\"links\":"<<n.links<<",\"size\":"<<n.size
-        <<",\"allocated_size\":"<<n.allocated_size<<",\"flags\":"<<n.flags<<",\"modified_ns\":"<<n.modified_ns<<",\"changed_ns\":"<<n.changed_ns
-        <<",\"accessed_ns\":"<<n.accessed_ns<<",\"birth_ns\":"<<n.birth_ns<<"}";return out.str();
+    std::string out;
+    out.reserve(320);
+    append_inode_json(out,n);
+    return out;
 }
 std::string random_token(){
+    unsigned char bytes[16];
+#ifdef __APPLE__
+    arc4random_buf(bytes,sizeof(bytes));
+#else
     int fd=open("/dev/urandom",O_RDONLY|O_CLOEXEC);need(fd>=0,"session entropy unavailable");
-    unsigned char bytes[16];size_t done=0;
+    size_t done=0;
     while(done<sizeof(bytes)) {
         auto n=read(fd,bytes+done,sizeof(bytes)-done);
         if(n<0 && errno==EINTR)continue;
         if(n<=0){close(fd);throw std::runtime_error("session entropy unavailable");}done+=n;
     }
-    close(fd);std::string result;const char* hex="0123456789abcdef";
-    for(auto c:bytes){result+=hex[c>>4];result+=hex[c&15];}return result;
+    close(fd);
+#endif
+    return hex_encode(std::string_view(reinterpret_cast<const char*>(bytes),sizeof(bytes)));
 }
 struct OwnedHandle {std::string view;bool revision;};
 struct OwnedDirectory {std::string view;bool revision;Namespace::DirectoryCursor cursor;};
@@ -542,7 +582,15 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         for(unsigned attempt=0;attempt<11;++attempt) {
             auto candidate=stored;auto page=fs.read_directory(candidate,attempt_count,attrs);
             std::string result=attrs?"{\"entries\":[":"{\"names\":[";bool first=true;
-            if(attrs)for(const auto& entry:page.entries){if(!first)result+=',';first=false;result+="{\"name\":"+quoted(entry.name)+",\"inode\":"+inode_json(entry.inode)+"}";}
+            if(attrs)for(const auto& entry:page.entries){
+                if(!first)result+=',';
+                first=false;
+                result+="{\"name\":";
+                result+=quoted(entry.name);
+                result+=",\"inode\":";
+                append_inode_json(result,entry.inode);
+                result+='}';
+            }
             else for(const auto& name:page.names){if(!first)result+=',';first=false;result+=quoted(name);}
             result+= "],\"eof\":";
             result+=(page.eof?"true":"false");
@@ -733,8 +781,13 @@ bool owner(int fd){
 }
 void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& stopping){
     constexpr size_t kMaxConcurrentRemoteJobs=4;
+    constexpr size_t kMaxPeers=32;
     WakePipe wake;
     std::vector<std::unique_ptr<Peer>> peers;
+    std::vector<pollfd> polls;
+    polls.reserve(kMaxPeers+2);
+    // Read a maximum-sized file write and its RPC fields in one receive when queued.
+    std::vector<char> request_buffer(Namespace::maximum_io_size+4096);
     std::vector<std::shared_ptr<AsyncRemoteJob>> active_jobs;
     struct JobJoiner {
         std::vector<std::shared_ptr<AsyncRemoteJob>>& jobs;
@@ -747,7 +800,9 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
     Sessions sessions(container);
     while(!stopping){
         sessions.expire();
-        std::vector<pollfd> polls{{listener,POLLIN,0},{wake.fds[0],POLLIN,0}};
+        polls.clear();
+        polls.push_back({listener,POLLIN,0});
+        polls.push_back({wake.fds[0],POLLIN,0});
         for(const auto& p:peers){
             short ev=p->async_job?static_cast<short>(0):static_cast<short>(p->out.empty()?POLLIN:POLLOUT);
             polls.push_back({p->fd,ev,0});
@@ -774,14 +829,14 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
             if((!p.async_job && Clock::now()>=p.deadline) || (events&(POLLERR|POLLNVAL))){p.done=true;continue;}
             if(p.async_job){continue;}
             if(p.out.empty() && (events&(POLLIN|POLLHUP))){
-                char buf[16384];auto got=recv(p.fd,buf,sizeof(buf),0);
+                auto got=recv(p.fd,request_buffer.data(),request_buffer.size(),0);
                 if(got<0){if(errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR)p.done=true;}
                 else if(got==0){
                     if(p.in.empty()){p.done=true;}
                     else {p.out=response(1,"truncated RPC request");p.close_after_reply=true;}
                 } else {
                     if(p.in.empty())p.deadline=Clock::now()+std::chrono::seconds(5);
-                    p.in.append(buf,got);
+                    p.in.append(request_buffer.data(),got);
                     bool frame_parsed=false;
                     try{
                         if(p.in.size()>=header){
@@ -814,7 +869,7 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                                 if(!container.requires_reopen())container.sync();
                                                 auto reply_data=run_remote_revision_command(container,fields,false);
                                                 if(!container.requires_reopen())container.sync();
-                                                job->reply=response(0,std::move(reply_data));
+                                                job->reply=response(0,reply_data);
                                             }
                                             catch(const RpcError& e){job->reply=safe_err(static_cast<uint32_t>(e.code)+1,e.what());}
                                             catch(const std::system_error& e){job->reply=safe_err(static_cast<uint32_t>(e.code().value())+1,e.what());}
@@ -830,7 +885,7 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                     p.async_job=job;
                                 } else {
                                     bool inode_request=fields[0].starts_with("inode-");
-                                    try {p.out=response(0,dispatch(container,sessions,fields));}
+                                    try {p.out=response(0,dispatch(container,sessions,std::move(fields)));}
                                     catch(const RpcError&){throw;}
                                     catch(const std::system_error& e){throw RpcError(e.code().value(),e.what());}
                                     catch(const std::exception& e){if(inode_request)throw RpcError(rpc_posix_error(e.what()),e.what());throw;}
@@ -869,7 +924,15 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
         peers.erase(std::remove_if(peers.begin(),peers.end(),[](const auto& p){return p->done;}),peers.end());
         if(polls[0].revents&POLLIN){int fd=accept(listener,nullptr,nullptr);
             if(fd>=0){auto p=std::make_unique<Peer>(fd);
-                if(peers.size()<32 && owner(fd) && fcntl(fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0)peers.push_back(std::move(p));
+                if(peers.size()<kMaxPeers && owner(fd) && fcntl(fd,F_SETFD,FD_CLOEXEC)==0 && fcntl(fd,F_SETFL,O_NONBLOCK)==0){
+#ifdef __APPLE__
+                    // macOS defaults to an 8 KiB Unix socket buffer. Give a
+                    // full file read room to complete without repeated polls.
+                    const int send_buffer=Namespace::maximum_io_size+header+4;
+                    (void)setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&send_buffer,sizeof(send_buffer));
+#endif
+                    peers.push_back(std::move(p));
+                }
             }else need(errno==EAGAIN || errno==EWOULDBLOCK || errno==EINTR,"RPC accept failed");
         }
     }

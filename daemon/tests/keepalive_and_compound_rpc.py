@@ -67,6 +67,26 @@ def main():
                 exchange(s1, 'status', magic=b'FFRPC001')
                 assert s1.recv(1) == b''
 
+            # Verify maximum-sized (256 KiB) binary RPC reads/writes and sparse chunk gaps.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sb:
+                sb.settimeout(15)
+                sb.connect(str(sock))
+                bsession = json.loads(exchange(sb, 'session-open', '60000'))['session']
+                bsel = ('--world', 'main', '--session', bsession)
+                broot = json.loads(exchange(sb, 'inode-root', *bsel))['inode']['inode_id']
+                chunk_size = 64 * 1024
+                block = bytes(range(256)) * (chunk_size // 256)
+                entry = json.loads(exchange(sb, 'inode-create-file', broot, 'read-binary', str(0o644), *bsel))
+                handle = json.loads(exchange(sb, 'inode-open', entry['inode']['inode_id'], 'rw', *bsel))['handle']
+                exchange(sb, 'fs-hwrite', handle, 0, block, *bsel)
+                exchange(sb, 'fs-hwrite', handle, 4 * chunk_size, b'tail', *bsel)
+                assert exchange(sb, 'fs-hread', handle, 0, 4 * chunk_size, *bsel) == block + bytes(3 * chunk_size)
+                assert exchange(sb, 'fs-hread', handle, 4 * chunk_size, 8, *bsel) == b'tail'
+                exchange(sb, 'fs-hwrite', handle, 0, block * 4, *bsel)
+                assert exchange(sb, 'fs-hread', handle, 0, 4 * chunk_size, *bsel) == block * 4
+                exchange(sb, 'fs-close', handle, *bsel)
+                exchange(sb, 'session-close', bsession)
+
             # Verify FFRPC002 keeps the connection open across 100+ mixed ops + app errors.
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(15)
