@@ -18,14 +18,21 @@ on that PR's head branch:
 - implement review or CI fixes within the PR's existing scope;
 - run proportionate tests;
 - commit and push fixes;
-- rebase the PR head onto its current base and use an exact
-  `--force-with-lease` after conflicts are resolved;
+- rebase the PR head onto its current base (or onto `main` after retargeting a
+  stacked PR whose predecessor base PR has already merged into `main`) whenever
+  needed—such as when the base has advanced, the PR is behind `main`, or
+  conflicts exist—and push with an exact `--force-with-lease`;
+- retarget a stacked PR's base branch to `main` when its explicitly documented
+  preceding feature branch has already been merged into `main` (and then rebase
+  the PR head onto `main`);
 - post the exact PR comment `@codex, review` after each successful push (to
   trigger the repository's external GitHub review bot).
 
-It does not authorize merging or closing the PR, changing its base, rewriting a
-different branch, bypassing branch protection, dismissing reviews, changing
-secrets, or expanding the feature. Stop and ask before any such action.
+It does not authorize merging or closing the PR, changing its base to an
+arbitrary branch (outside retargeting a merged-predecessor stacked PR to
+`main`), rewriting a different branch, bypassing branch protection, dismissing
+reviews, changing secrets, or expanding the feature. Stop and ask before any
+such action.
 
 If the user only asks for PR status or analysis, remain read-only.
 
@@ -101,8 +108,15 @@ occurred. Rebuild the PR snapshot after any remote update, commit, or push.
 4. Validate the PR base before any rebase or mutation. An ordinary PR must target
    `main`; a stacked PR may target its explicitly documented preceding
    feature branch. Verify the actual base and repository default branch before
-   rebasing. If they differ from this convention without an established reason,
-   report the mismatch; do not silently retarget the PR.
+   rebasing. If a stacked PR still targets a preceding feature branch whose PR
+   has already been merged into `main` (for example because the predecessor
+   branch was not deleted on merge) and auto-merge is not armed, verify the
+   merge into `main`, retarget the PR base to `main`
+   (`gh pr edit "$pr" --base main --repo "$repo"`), and run the base-advance
+   rebase and integration procedure onto `main`. Otherwise, if the base differs
+   from this convention without an established reason (or the predecessor PR
+   was closed without merging), report the mismatch; do not silently retarget
+   the PR to an arbitrary branch.
 5. If auto-merge is armed, stop before any mutation and ask for direction; this
    skill is not authorized to alter or rely on an armed auto-merge request.
 6. Inspect the local worktree before switching branches. Preserve unrelated
@@ -161,11 +175,15 @@ state. Process in this order:
    new commits, safely fast-forward the clean isolated head worktree to the
    fetched head (or recreate that worktree if it cannot fast-forward), and
    rebuild the state snapshot before continuing.
-3. Remote base SHA changed: stop any pending mutation, fetch the new base,
+3. Remote base SHA changed, or a watched stacked PR's preceding base PR merged
+   into `main`: stop any pending mutation, verify auto-merge is not armed, and
+   if a stacked base PR merged into `main`, retarget the PR base to `main`
+   (`gh pr edit "$pr" --base main --repo "$repo"`). Fetch the new base,
    preserve the old base SHA for range comparison, and rebuild the snapshot.
    Invalidate all review, CI, and local-suite evidence keyed to the old
-   base/head pair. Follow the base-advance procedure below before resuming
-   readiness checks, even when GitHub reports no merge conflicts.
+   base/head pair. Follow the base-advance procedure below to rebase onto the
+   current base (`main` when retargeted) before resuming readiness checks, even
+   when GitHub reports no merge conflicts.
 4. Auto-merge is armed in the current snapshot: stop before mutation and ask
    for direction. Recheck this immediately before every mutation as well as in
    every monitoring snapshot.
