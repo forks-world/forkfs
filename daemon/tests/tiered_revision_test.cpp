@@ -576,6 +576,27 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                   "offline GC pruning backing released remote pin");
         }
 
+        // 3e. Verify backing registration & attached RemoteObjectSource refresh survive a failing optional --fork
+        //     (e.g., when the requested fork World name already exists, such as "main")!
+        {
+            auto rpc_puller = TieredRevisionService::create(bc, cfg, "origin");
+            PullOptions fail_fork;
+            fail_fork.ref_or_revision = "main";
+            fail_fork.local_revision_name = "bo-v2-forkfail";
+            fail_fork.fork_world_name = "main"; // already exists!
+            bool fork_threw = false;
+            try {
+                (void)rpc_puller->pull_lazy(fail_fork);
+            } catch (const std::exception&) {
+                fork_threw = true;
+            }
+            check(fork_threw, "pull_lazy with existing fork_world_name throws");
+            // Committed revision label MUST still be readable through the attached daemon service!
+            Namespace ro_ff(bc, "bo-v2-forkfail", true);
+            check(ro_ff.read_at("/big.bin", 0, 65536) == chunk_a,
+                  "lazy revision remains readable through attached service after optional fork fails");
+        }
+
         tiered_rec->detach();
     }
 

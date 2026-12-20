@@ -800,12 +800,10 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         throw;
     }
 
-    if (!opts.fork_world_name.empty()) {
-        Namespace(container_).fork(opts.local_revision_name, opts.fork_world_name);
-    }
-
-    // Register remote pin and object mapping in this TieredRevisionService if attached,
-    // releasing any displaced previous pin off-lock.
+    // Register remote pin and object mapping in this TieredRevisionService (and refresh any
+    // separate attached daemon RemoteObjectSource) BEFORE the optional fork so that even if
+    // Namespace::fork() throws (e.g., target World already exists), the committed lazy revision
+    // remains immediately readable through the attached service.
     std::string displaced_pin;
     {
         std::lock_guard lock(mu_);
@@ -827,6 +825,13 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
             remote_.release_pin(displaced_pin);
         } catch (...) {
         }
+    }
+    if (auto src = container_.remote_source(); src && src.get() != this) {
+        src->refresh_backings();
+    }
+
+    if (!opts.fork_world_name.empty()) {
+        Namespace(container_).fork(opts.local_revision_name, opts.fork_world_name);
     }
 
     LazyPullResult res;
