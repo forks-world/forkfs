@@ -82,13 +82,13 @@ TieredRevisionService::~TieredRevisionService() {
     release_all_pins_best_effort();
 }
 
-void TieredRevisionService::load_persisted_backings_locked() {
+TieredRevisionService::BackingSnapshot TieredRevisionService::read_backing_snapshot_unlocked() const {
+    // Acquire ONLY Container::mutex_ (never mu_) to preserve strict lock order: Container::mutex_ -> mu_.
+    BackingSnapshot snap;
     const std::string h("\0forkfs-history/", 16);
     const std::string shd_pfx = h + "remote_backing_shard/";
     auto backings = container_.list_remote_backings();
 
-    // Collect every revision_hex -> deferred OIDs from container shards.
-    // Note: read shards directly under Container::mutex_ via Container helper or journal_.
     std::lock_guard clock(container_.mutex_);
     for (const auto& [rhex, meta_raw] : backings) {
         auto rev_opt = rev_hex_decode_32(rhex);
@@ -102,6 +102,7 @@ void TieredRevisionService::load_persisted_backings_locked() {
                 continue;
             }
         }
+        snap.active_revisions.insert(*rev_opt);
         const std::string rev_shd_pfx = shd_pfx + rhex + "/";
         for (const auto& sk : container_.journal_->keys(rev_shd_pfx)) {
             auto raw = container_.journal_->get(sk);
@@ -112,16 +113,12 @@ void TieredRevisionService::load_persisted_backings_locked() {
             for (uint32_t i = 0; i < cnt; ++i) {
                 ObjectId oid{};
                 std::memcpy(oid.data(), raw.data() + pos, 32);
-                object_to_revision_[oid] = *rev_opt;
+                snap.object_to_revision[oid] = *rev_opt;
                 pos += 36;
             }
         }
-        if (!rev_pins_.contains(*rev_opt)) {
-            PinEntry pe;
-            pe.revisions = {*rev_opt};
-            rev_pins_[*rev_opt] = std::move(pe);
-        }
     }
+    return snap;
 }
 
 void TieredRevisionService::acquire_pin_unlocked(const std::vector<ObjectId>& revs,
@@ -146,11 +143,24 @@ void TieredRevisionService::acquire_pin_unlocked(const std::vector<ObjectId>& re
 }
 
 void TieredRevisionService::attach() {
+    {
+        std::lock_guard lock(mu_);
+        if (attached_) return;
+    }
+    // Read persisted backings WITHOUT holding mu_ to respect Container::mutex_ -> mu_ lock order.
+    BackingSnapshot snap = read_backing_snapshot_unlocked();
     std::vector<ObjectId> to_pin;
     {
         std::lock_guard lock(mu_);
         if (attached_) return;
-        load_persisted_backings_locked();
+        object_to_revision_ = std::move(snap.object_to_revision);
+        for (const auto& rev_id : snap.active_revisions) {
+            if (!rev_pins_.contains(rev_id)) {
+                PinEntry pe;
+                pe.revisions = {rev_id};
+                rev_pins_[rev_id] = std::move(pe);
+            }
+        }
         for (const auto& [rev_id, _] : rev_pins_) to_pin.push_back(rev_id);
         attached_ = true;
         stop_renew_ = false;
@@ -177,61 +187,30 @@ void TieredRevisionService::attach() {
 }
 
 void TieredRevisionService::refresh_backings() {
+    {
+        std::lock_guard lock(mu_);
+        if (!attached_) return;
+    }
+    // Read persisted backings WITHOUT holding mu_ to prevent lock-order inversion with Container::mutex_.
+    BackingSnapshot snap = read_backing_snapshot_unlocked();
+
     std::vector<ObjectId> newly_backed;
     std::vector<std::string> stale_pins;
     {
         std::lock_guard lock(mu_);
         if (!attached_) return;
 
-        std::map<ObjectId, ObjectId> fresh_map;
-        std::set<ObjectId> active_revs;
-        const std::string h("\0forkfs-history/", 16);
-        const std::string shd_pfx = h + "remote_backing_shard/";
-        auto backings = container_.list_remote_backings();
-
-        {
-            std::lock_guard clock(container_.mutex_);
-            for (const auto& [rhex, meta_raw] : backings) {
-                auto rev_opt = rev_hex_decode_32(rhex);
-                if (!rev_opt) continue;
-                auto parsed = rev_parse_json_strict(meta_raw);
-                if (parsed.ok && parsed.value.is_object()) {
-                    auto rit = parsed.value.as_object().find("repository_id");
-                    if (rit != parsed.value.as_object().end() && rit->second.is_string() &&
-                        !remote_.config().repository_id.empty() &&
-                        rit->second.as_string() != remote_.config().repository_id) {
-                        continue;
-                    }
-                }
-                active_revs.insert(*rev_opt);
-                const std::string rev_shd_pfx = shd_pfx + rhex + "/";
-                for (const auto& sk : container_.journal_->keys(rev_shd_pfx)) {
-                    auto raw = container_.journal_->get(sk);
-                    if (raw.size() < 12 || std::memcmp(raw.data(), "FFRSHD01", 8) != 0) continue;
-                    uint32_t cnt = load_le32(raw.data() + 8);
-                    if (raw.size() != 12 + static_cast<size_t>(cnt) * 36) continue;
-                    size_t pos = 12;
-                    for (uint32_t i = 0; i < cnt; ++i) {
-                        ObjectId oid{};
-                        std::memcpy(oid.data(), raw.data() + pos, 32);
-                        fresh_map[oid] = *rev_opt;
-                        pos += 36;
-                    }
-                }
-            }
-        }
-
-        object_to_revision_ = std::move(fresh_map);
+        object_to_revision_ = std::move(snap.object_to_revision);
 
         for (auto it = rev_pins_.begin(); it != rev_pins_.end();) {
-            if (!active_revs.contains(it->first)) {
+            if (!snap.active_revisions.contains(it->first)) {
                 if (!it->second.pin_id.empty()) stale_pins.push_back(it->second.pin_id);
                 it = rev_pins_.erase(it);
             } else {
                 ++it;
             }
         }
-        for (const auto& rev_id : active_revs) {
+        for (const auto& rev_id : snap.active_revisions) {
             if (!rev_pins_.contains(rev_id) ||
                 (rev_pins_[rev_id].pin_id.empty() && !rev_pins_[rev_id].read_only_fallback)) {
                 PinEntry pe;

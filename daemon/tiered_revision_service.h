@@ -92,11 +92,12 @@ private:
         bool read_only_fallback = false;
     };
 
-    void load_persisted_backings_locked();
-    void register_revision_backing_locked(const ObjectId& rev_id,
-                                          const std::map<ObjectId, uint32_t>& deferred_objs,
-                                          const std::string& reason);
-    void ensure_pin_for_revision_locked(const ObjectId& rev_id, const std::string& reason);
+    struct BackingSnapshot {
+        std::map<ObjectId, ObjectId> object_to_revision;
+        std::set<ObjectId> active_revisions;
+    };
+
+    BackingSnapshot read_backing_snapshot_unlocked() const;
     void acquire_pin_unlocked(const std::vector<ObjectId>& revs,
                               const std::string& reason,
                               PinEntry& out);
@@ -118,7 +119,6 @@ private:
     // Active remote pin per revision_id (or shared pin).
     std::map<ObjectId, PinEntry> rev_pins_;
     ServiceLimits limits_{};
-    bool limits_negotiated_ = false;
 
     std::atomic<uint64_t> cache_hits_{0};
     std::atomic<uint64_t> cache_misses_{0};

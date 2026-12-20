@@ -896,11 +896,21 @@ void Container::put_remote_backing(const std::string& revision_hex,
         batch.push_back({shd_base + shard_index_str(shard_idx), std::move(sb)});
     }
 
-    // Commit in chunks of <= 1024 mutations if huge.
-    for (size_t i = 0; i < batch.size(); i += 1024) {
-        size_t e = std::min(i + 1024, batch.size());
-        std::vector<Mutation> slice(std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(i)),
-                                    std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(e)));
+    // Commit in chunks bounded by BOTH mutation count (<= 1024) and cumulative payload bytes (<= 8 MiB,
+    // safely under LevelStore::transact()'s 16 MiB transaction payload limit).
+    constexpr size_t kMaxBatchMutations = 1024;
+    constexpr size_t kMaxBatchPayloadBytes = 8 * 1024 * 1024;
+    size_t i = 0;
+    while (i < batch.size()) {
+        std::vector<Mutation> slice;
+        size_t slice_bytes = 0;
+        while (i < batch.size() && slice.size() < kMaxBatchMutations) {
+            size_t mbytes = batch[i].value ? batch[i].value->size() : 0;
+            if (!slice.empty() && slice_bytes + mbytes > kMaxBatchPayloadBytes) break;
+            slice_bytes += mbytes;
+            slice.push_back(std::move(batch[i]));
+            ++i;
+        }
         journal_->transact(journal_->sequence(), slice, true);
     }
     reload_remote_backings_locked();
