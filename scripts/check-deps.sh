@@ -8,6 +8,7 @@ if [ ! -f "${BINS[0]}" ]; then
     echo "FAIL missing revision-backed daemon: ${BINS[0]}" >&2
     exit 1
 fi
+[ ! -f "$BUILD/daemon/forkfs-revsvc" ] || BINS+=("$BUILD/daemon/forkfs-revsvc")
 [ ! -f "$BUILD/macos/forkfs/ForkFSExtension" ] || BINS+=("$BUILD/macos/forkfs/ForkFSExtension")
 [ ! -f "$BUILD/macos/forkfs/ForkFSHost" ] || BINS+=("$BUILD/macos/forkfs/ForkFSHost")
 [ ! -f "$BUILD/linux/fuse/forkfs-fuse" ] || BINS+=("$BUILD/linux/fuse/forkfs-fuse")

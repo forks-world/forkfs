@@ -1,0 +1,470 @@
+#include "container.h"
+#include "journal.h"
+#include "namespace.h"
+#include "revision_service.h"
+#include "revision_wire.h"
+#include "revsvc/auth.h"
+#include "revsvc/store.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace forkfs;
+using namespace forkfs::revsvc;
+
+namespace {
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "CHECK FAILED: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Bytes to_bytes(std::string_view s) {
+    return Bytes(reinterpret_cast<const unsigned char*>(s.data()),
+                 reinterpret_cast<const unsigned char*>(s.data() + s.size()));
+}
+
+void store_le32(unsigned char* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+}
+
+void store_le64(unsigned char* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+}
+
+void test_canonical_hash_and_inventory_builder() {
+    for (const Bytes& sample : {Bytes{}, to_bytes("hello"), Bytes(4096, 0xAB), Bytes(100000, 0x5A)}) {
+        check(rev_canonical_object_id(sample) == Journal::object_id(sample),
+              "rev_canonical_object_id matches Journal::object_id exactly");
+    }
+
+    // Build multi-level FFIN0001 tree with leaf_limit = 4 across 30 entries and verify every node!
+    std::vector<RevInventoryEntry> entries;
+    for (int i = 0; i < 30; ++i) {
+        Bytes p = to_bytes("entry-" + std::to_string(i));
+        entries.push_back({rev_canonical_object_id(p), static_cast<uint32_t>(p.size())});
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.object_id < b.object_id; });
+
+    auto tree = rev_build_inventory_tree(entries, 4);
+    check(tree.nodes.size() > 1, "inventory tree splits into branch + leaves");
+    auto root_v = rev_decode_and_verify_inventory_node(tree.nodes.at(tree.root_hash), tree.root_hash);
+    check(root_v.ok && root_v.node.is_branch && root_v.node.subtree_object_count == 30,
+          "inventory root branch verifies with exact count");
+
+    // Walk entire tree and confirm exact entry recovery
+    std::vector<RevInventoryEntry> walked;
+    std::vector<ObjectId> stack{tree.root_hash};
+    while (!stack.empty()) {
+        ObjectId h = stack.back();
+        stack.pop_back();
+        auto v = rev_decode_and_verify_inventory_node(tree.nodes.at(h), h);
+        check(v.ok, "every inventory node verifies");
+        if (v.node.is_branch) {
+            for (auto it = v.node.child_hashes.rbegin(); it != v.node.child_hashes.rend(); ++it) {
+                stack.push_back(*it);
+            }
+        } else {
+            for (const auto& e : v.node.entries) walked.push_back(e);
+        }
+    }
+    check(walked.size() == entries.size(), "walked inventory matches entry count");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        check(walked[i].object_id == entries[i].object_id && walked[i].payload_len == entries[i].payload_len,
+              "walked inventory entry matches in exact sorted order");
+    }
+}
+
+void test_closure_validator_accept_and_reject(const std::filesystem::path& tmp) {
+    auto container_dir = tmp / "closure_src";
+    Container::create(container_dir.string());
+
+    ObjectId rev1_id{};
+    ObjectId rev2_id{};
+    std::map<ObjectId, Bytes> objs;
+
+    {
+        Container c(container_dir.string());
+        Namespace ns(c);
+        ns.initialize();
+        // File whose payload starts with FFTRNO01 / FFREV001 magic MUST be treated as opaque leaf bytes!
+        ns.write("/tricky.bin", to_bytes("FFTRNO01-not-a-tree-node-just-user-bytes"));
+        ns.write("/rev_magic.bin", to_bytes("FFREV001-also-user-file-bytes"));
+        ns.symlink("/tricky.bin", "/link.bin");
+        ns.set_xattr("/tricky.bin", "user.tag", to_bytes("v1-xattr"));
+        rev1_id = *rev_hex_decode_32(ns.snapshot("v1"));
+
+        // Second revision with parent rev1_id and a 150 KiB chunked file
+        Bytes big(150000, 'Z');
+        ns.write("/big.bin", big);
+        rev2_id = *rev_hex_decode_32(ns.snapshot("v2"));
+
+        LocalRevisionProvider local(c);
+        for (const ObjectId& r : {rev1_id, rev2_id}) {
+            auto sum = local.collect_closure(r);
+            std::vector<ObjectId> ids;
+            for (const auto& [oid, _] : sum.objects) ids.push_back(oid);
+            for (const auto& rec : local.read_objects_batch(ids)) {
+                objs[rec.object_id] = rec.payload;
+            }
+        }
+    }
+
+    StoreConfig cfg;
+    cfg.data_dir = tmp / "validator_store";
+    RevSvcStore store(cfg);
+
+    auto lookup_from_map = [&](const std::map<ObjectId, Bytes>& m) {
+        return [&m](const ObjectId& id) -> std::optional<Bytes> {
+            auto it = m.find(id);
+            if (it == m.end()) return std::nullopt;
+            return it->second;
+        };
+    };
+
+    // 1. Valid rev1 (with FFTRNO01-prefixed user file, symlink, xattrs) passes!
+    auto v1 = store.validate_closure(rev1_id, lookup_from_map(objs), [](const ObjectId&) { return false; });
+    check(v1.revision_id == rev1_id && v1.object_count > 5, "valid rev1 with tricky magic leaf passes");
+
+    // 2. rev2 fails if parent rev1 is not verified; passes when parent rev1 is verified!
+    bool rejected_unverified_parent = false;
+    try {
+        (void)store.validate_closure(rev2_id, lookup_from_map(objs), [](const ObjectId&) { return false; });
+    } catch (const ApiError& e) {
+        rejected_unverified_parent = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+    }
+    check(rejected_unverified_parent, "rev2 rejected when parent not yet verified");
+
+    auto v2 = store.validate_closure(rev2_id, lookup_from_map(objs),
+                                     [&](const ObjectId& p) { return p == rev1_id; });
+    check(v2.revision_id == rev2_id && v2.parent_revision_id == rev1_id, "rev2 passes when parent verified");
+
+    // 3. expected_object_count mismatch -> 422 INVALID_CLOSURE
+    bool rejected_count = false;
+    try {
+        (void)store.validate_closure(rev1_id, lookup_from_map(objs), [](const ObjectId&) { return false; },
+                                     v1.object_count + 1);
+    } catch (const ApiError& e) {
+        rejected_count = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+    }
+    check(rejected_count, "expected_object_count mismatch rejected");
+
+    // 4. Missing leaf object -> 422 INVALID_CLOSURE
+    {
+        auto partial = objs;
+        for (const auto& e : v1.sorted_entries) {
+            if (e.object_id != rev1_id && e.object_id != v1.manifest_id) {
+                partial.erase(e.object_id);
+                break;
+            }
+        }
+        bool rejected_missing = false;
+        try {
+            (void)store.validate_closure(rev1_id, lookup_from_map(partial), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_missing = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_missing, "missing closure object rejected");
+    }
+
+    // 5. Corrupted hash -> 422 HASH_MISMATCH
+    {
+        auto tampered = objs;
+        tampered[rev1_id][79] ^= 0x01;
+        bool rejected_hash = false;
+        try {
+            (void)store.validate_closure(rev1_id, lookup_from_map(tampered), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_hash = (e.http_status == 422 && e.code == "HASH_MISMATCH");
+        }
+        check(rejected_hash, "hash-tampered object rejected with HASH_MISMATCH");
+    }
+
+    // 6. Craft a synthetic tree with INVALID inode mode (setuid 04755) -> 422 INVALID_CLOSURE
+    {
+        std::map<ObjectId, Bytes> bad;
+        std::string root_id = "0123456789abcdef0123456789abcdef";
+        Bytes root_val = to_bytes(root_id);
+        ObjectId root_val_id = rev_canonical_object_id(root_val);
+        bad[root_val_id] = root_val;
+
+        Bytes bad_inode(64, 0);
+        std::memcpy(bad_inode.data(), "FFINOD02", 8);
+        store_le32(bad_inode.data() + 8, 2);      // dir
+        store_le32(bad_inode.data() + 12, 04755); // forbidden setuid bit!
+        store_le64(bad_inode.data() + 16, 2);     // links
+        ObjectId bad_inode_id = rev_canonical_object_id(bad_inode);
+        bad[bad_inode_id] = bad_inode;
+
+        auto make_node = [&](const std::string& key, const ObjectId& val,
+                             const ObjectId& left, const ObjectId& right) -> ObjectId {
+            Bytes nb(108 + key.size(), 0);
+            std::memcpy(nb.data(), "FFTRNO01", 8);
+            store_le32(nb.data() + 8, static_cast<uint32_t>(key.size()));
+            std::memcpy(nb.data() + 12, val.data(), 32);
+            std::memcpy(nb.data() + 44, left.data(), 32);
+            std::memcpy(nb.data() + 76, right.data(), 32);
+            std::memcpy(nb.data() + 108, key.data(), key.size());
+            ObjectId nid = rev_canonical_object_id(nb);
+            bad[nid] = std::move(nb);
+            return nid;
+        };
+
+        std::string k1("\0forkfs/inode/", 14);
+        k1 += root_id;
+        std::string k2("\0forkfs/root", 12);
+        auto prio = [](const std::string& k) { return rev_canonical_object_id("forkfs.metadata.priority.v1" + k); };
+        ObjectId tree_root{};
+        if (prio(k1) > prio(k2)) {
+            ObjectId right = make_node(k2, root_val_id, {}, {});
+            tree_root = make_node(k1, bad_inode_id, {}, right);
+        } else {
+            ObjectId left = make_node(k1, bad_inode_id, {}, {});
+            tree_root = make_node(k2, root_val_id, left, {});
+        }
+        Bytes man(40, 0);
+        std::memcpy(man.data(), "FFTREE01", 8);
+        std::memcpy(man.data() + 8, tree_root.data(), 32);
+        ObjectId man_id = rev_canonical_object_id(man);
+        bad[man_id] = man;
+
+        Bytes rev(80, 0);
+        std::memcpy(rev.data(), "FFREV001", 8);
+        std::memcpy(rev.data() + 8, man_id.data(), 32);
+        ObjectId rid = rev_canonical_object_id(rev);
+        bad[rid] = rev;
+
+        bool rejected_mode = false;
+        try {
+            (void)store.validate_closure(rid, lookup_from_map(bad), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_mode = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_mode, "setuid inode mode 04755 rejected");
+    }
+
+    // 7. Craft a tree violating treap priority -> 422 INVALID_CLOSURE
+    {
+        std::map<ObjectId, Bytes> bad;
+        std::string root_id = "0123456789abcdef0123456789abcdef";
+        Bytes root_val = to_bytes(root_id);
+        ObjectId root_val_id = rev_canonical_object_id(root_val);
+        bad[root_val_id] = root_val;
+
+        Bytes good_inode(64, 0);
+        std::memcpy(good_inode.data(), "FFINOD02", 8);
+        store_le32(good_inode.data() + 8, 2);
+        store_le32(good_inode.data() + 12, 0755);
+        store_le64(good_inode.data() + 16, 2);
+        ObjectId good_inode_id = rev_canonical_object_id(good_inode);
+        bad[good_inode_id] = good_inode;
+
+        auto make_node = [&](const std::string& key, const ObjectId& val,
+                             const ObjectId& left, const ObjectId& right) -> ObjectId {
+            Bytes nb(108 + key.size(), 0);
+            std::memcpy(nb.data(), "FFTRNO01", 8);
+            store_le32(nb.data() + 8, static_cast<uint32_t>(key.size()));
+            std::memcpy(nb.data() + 12, val.data(), 32);
+            std::memcpy(nb.data() + 44, left.data(), 32);
+            std::memcpy(nb.data() + 76, right.data(), 32);
+            std::memcpy(nb.data() + 108, key.data(), key.size());
+            ObjectId nid = rev_canonical_object_id(nb);
+            bad[nid] = std::move(nb);
+            return nid;
+        };
+
+        std::string k1("\0forkfs/inode/", 14);
+        k1 += root_id;
+        std::string k2("\0forkfs/root", 12);
+        auto prio = [](const std::string& k) { return rev_canonical_object_id("forkfs.metadata.priority.v1" + k); };
+        // Deliberately invert parent/child priority!
+        ObjectId tree_root{};
+        if (prio(k1) > prio(k2)) {
+            ObjectId left = make_node(k1, good_inode_id, {}, {});
+            tree_root = make_node(k2, root_val_id, left, {});
+        } else {
+            ObjectId right = make_node(k2, root_val_id, {}, {});
+            tree_root = make_node(k1, good_inode_id, {}, right);
+        }
+        Bytes man(40, 0);
+        std::memcpy(man.data(), "FFTREE01", 8);
+        std::memcpy(man.data() + 8, tree_root.data(), 32);
+        ObjectId man_id = rev_canonical_object_id(man);
+        bad[man_id] = man;
+        Bytes rev(80, 0);
+        std::memcpy(rev.data(), "FFREV001", 8);
+        std::memcpy(rev.data() + 8, man_id.data(), 32);
+        ObjectId rid = rev_canonical_object_id(rev);
+        bad[rid] = rev;
+
+        bool rejected_prio = false;
+        try {
+            (void)store.validate_closure(rid, lookup_from_map(bad), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_prio = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_prio, "inverted treap priority rejected");
+    }
+}
+
+void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp) {
+    // AuthManager constant-time lookup & RBAC roles
+    AuthManager auth;
+    auth.add_token_spec("alice:reader:secret-reader");
+    auth.add_token_spec("bob:reader,publisher:secret-pub");
+    auto p_alice = auth.authenticate_bearer("Bearer secret-reader");
+    check(p_alice && p_alice->id == "alice" && p_alice->can_read() && !p_alice->can_publish(),
+          "reader token authenticated with reader role only");
+    auto p_bob = auth.authenticate_bearer("Bearer secret-pub");
+    check(p_bob && p_bob->can_publish() && !p_bob->is_admin(), "publisher token authenticated");
+    check(!auth.authenticate_bearer("Bearer wrong").has_value(), "wrong token rejected");
+
+    // Create two unrelated revisions in a container, upload both to RevSvcStore, verify scope isolation & CAS
+    auto cdir = tmp / "store_src";
+    Container::create(cdir.string());
+    std::string repo_id;
+    ObjectId rev_a{};
+    ObjectId rev_b{};
+    std::vector<RevPackRecord> recs_a;
+    std::vector<RevPackRecord> recs_b;
+    ObjectId unique_to_b{};
+    {
+        Container c(cdir.string());
+        repo_id = c.repository_id();
+        Namespace ns(c);
+        ns.initialize();
+        ns.write("/a.txt", to_bytes("only-in-a"));
+        rev_a = *rev_hex_decode_32(ns.snapshot("ra"));
+        ns.write("/b.txt", to_bytes("only-in-b-secret-object"));
+        rev_b = *rev_hex_decode_32(ns.snapshot("rb"));
+        unique_to_b = rev_canonical_object_id("only-in-b-secret-object");
+
+        LocalRevisionProvider local(c);
+        auto sa = local.collect_closure(rev_a);
+        std::vector<ObjectId> ia;
+        for (const auto& [k, _] : sa.objects) ia.push_back(k);
+        recs_a = local.read_objects_batch(ia);
+
+        auto sb = local.collect_closure(rev_b);
+        std::vector<ObjectId> ib;
+        for (const auto& [k, _] : sb.objects) ib.push_back(k);
+        recs_b = local.read_objects_batch(ib);
+    }
+
+    StoreConfig cfg;
+    cfg.data_dir = tmp / "revsvc_data";
+    RevSvcStore store(cfg);
+    RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
+
+    auto upload_and_commit = [&](const ObjectId& rid, const std::vector<RevPackRecord>& recs, const std::string& tag) {
+        RevJson::Object ureq;
+        ureq["revision_id"] = rev_hex_encode(rid);
+        auto uresp = store.create_upload(repo_id, "bob", "ik-u-" + tag, RevJson(ureq));
+        auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value;
+        std::string uid = uj.as_object().at("upload_id").as_string();
+
+        Bytes pack = rev_encode_pack(rev_pack_context_hash(repo_bytes, "upload", uid), recs);
+        (void)store.upload_pack(repo_id, "bob", uid, "ik-p-" + tag, pack);
+        (void)store.commit_upload(repo_id, "bob", uid, "ik-c-" + tag, RevJson(RevJson::Object{}));
+    };
+
+    upload_and_commit(rev_a, recs_a, "a");
+    upload_and_commit(rev_b, recs_b, "b");
+
+    // Reject unknown JSON field with 400 INVALID_ARGUMENT
+    bool rejected_unknown = false;
+    try {
+        RevJson::Object bad_req;
+        bad_req["revision_id"] = rev_hex_encode(rev_a);
+        bad_req["unknown_extra_field"] = true;
+        (void)store.create_upload(repo_id, "bob", "ik-unk", RevJson(std::move(bad_req)));
+    } catch (const ApiError& e) {
+        rejected_unknown = (e.http_status == 400 && e.code == "INVALID_ARGUMENT");
+    }
+    check(rejected_unknown, "unknown JSON field rejected with 400 INVALID_ARGUMENT");
+
+    // Scope isolation: requesting unique_to_b under revision scope rev_a MUST fail with 403 OBJECT_NOT_IN_SCOPE!
+    bool blocked_probe = false;
+    try {
+        RevJson::Object bg;
+        bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}};
+        bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
+        (void)store.batch_get_objects(repo_id, RevJson(std::move(bg)));
+    } catch (const ApiError& e) {
+        blocked_probe = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
+    }
+    check(blocked_probe, "out-of-scope object probe rejected with 403 OBJECT_NOT_IN_SCOPE");
+
+    // CAS create + idempotent replay + 409 IDEMPOTENCY_CONFLICT + 409 NON_FAST_FORWARD
+    RevJson::Object cas1;
+    cas1["revision_id"] = rev_hex_encode(rev_b);
+    cas1["expected_generation"] = nullptr;
+    auto cresp1 = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+    auto cresp1_replay = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+    check(cresp1.body == cresp1_replay.body, "idempotent CAS replay returns identical response");
+
+    bool got_idem_conflict = false;
+    try {
+        RevJson::Object cas_diff = cas1;
+        cas_diff["revision_id"] = rev_hex_encode(rev_a);
+        (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas_diff));
+    } catch (const ApiError& e) {
+        got_idem_conflict = (e.http_status == 409 && e.code == "IDEMPOTENCY_CONFLICT");
+    }
+    check(got_idem_conflict, "different body with same Idempotency-Key returns 409 IDEMPOTENCY_CONFLICT");
+
+    // Moving main backwards from rev_b -> rev_a with allow_non_fast_forward=false returns 409 NON_FAST_FORWARD!
+    bool got_nff = false;
+    try {
+        RevJson::Object cas_back;
+        cas_back["revision_id"] = rev_hex_encode(rev_a);
+        cas_back["expected_generation"] = "1";
+        (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-back", RevJson(cas_back));
+    } catch (const ApiError& e) {
+        got_nff = (e.http_status == 409 && e.code == "NON_FAST_FORWARD");
+    }
+    check(got_nff, "non-fast-forward CAS rejected with 409 NON_FAST_FORWARD");
+
+    // Restart durability: open brand-new RevSvcStore on same data_dir and verify ref & receipt survive!
+    {
+        RevSvcStore reopened(cfg);
+        auto r = reopened.get_ref(repo_id, "main", "");
+        check(r.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b) &&
+                  r.as_object().at("generation").as_string() == "1",
+              "ref survives store restart");
+        auto rcpt = reopened.get_receipt_by_request(repo_id, "bob", "main", "ik-cas-1");
+        check(rcpt.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b),
+              "receipt by request_id survives store restart");
+    }
+}
+
+} // namespace
+
+int main() {
+    auto tmp = std::filesystem::temp_directory_path() /
+               ("forkfs_revsvc_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    try {
+        test_canonical_hash_and_inventory_builder();
+        test_closure_validator_accept_and_reject(tmp);
+        test_store_scope_idempotency_cas_and_auth(tmp);
+    } catch (const std::exception& e) {
+        std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
+        std::filesystem::remove_all(tmp);
+        return 1;
+    }
+    std::filesystem::remove_all(tmp);
+    std::cout << "revsvc_test: ALL PASSED\n";
+    return 0;
+}

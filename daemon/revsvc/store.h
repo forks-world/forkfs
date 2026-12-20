@@ -1,0 +1,240 @@
+#pragma once
+#include "revision_wire.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace forkfs::revsvc {
+
+struct ApiError : public std::runtime_error {
+    int http_status = 500;
+    std::string code;
+    bool retryable = false;
+    std::optional<RevJson> details;
+    int retry_after_seconds = 0;
+
+    ApiError(int status,
+             std::string err_code,
+             std::string msg,
+             bool is_retryable = false,
+             std::optional<RevJson> err_details = std::nullopt,
+             int retry_after = 0)
+        : std::runtime_error(msg),
+          http_status(status),
+          code(std::move(err_code)),
+          retryable(is_retryable),
+          details(std::move(err_details)),
+          retry_after_seconds(retry_after) {}
+};
+
+struct StoreConfig {
+    std::filesystem::path data_dir;
+    bool read_only = false;
+    size_t max_object_bytes = kRevMaxObjectBytes;
+    size_t max_pack_records = kRevMaxPackRecords;
+    size_t max_pack_payload_bytes = kRevMaxPackPayloadBytes;
+    size_t max_missing_query_ids = kRevMaxMissingQueryIds;
+    size_t max_pin_revisions = 64;
+    int64_t default_lease_seconds = 900;
+    int64_t max_lease_seconds = 3600;
+    int64_t max_upload_lifetime_seconds = 86400;
+    int64_t idempotency_ttl_seconds = 2592000;
+    size_t inventory_leaf_limit = kRevMaxInventoryLeafEntries;
+};
+
+struct StoredResponse {
+    int http_status = 200;
+    std::string content_type = "application/json";
+    Bytes body;
+    std::map<std::string, std::string> extra_headers;
+};
+
+struct ValidatedClosure {
+    ObjectId revision_id{};
+    ObjectId manifest_id{};
+    ObjectId parent_revision_id{};
+    uint64_t source_sequence = 0;
+    uint64_t object_count = 0;
+    uint64_t payload_bytes = 0;
+    std::vector<RevInventoryEntry> sorted_entries;
+    std::vector<std::string> codecs_used;
+};
+
+bool is_valid_ref_name(std::string_view name);
+bool is_valid_idempotency_key(std::string_view key);
+std::optional<int64_t> parse_rfc3339_utc_seconds(std::string_view s);
+std::string format_rfc3339_utc(int64_t epoch_seconds);
+int64_t now_utc_seconds();
+
+class RevSvcStore {
+public:
+    explicit RevSvcStore(StoreConfig cfg);
+
+    const StoreConfig& config() const { return cfg_; }
+
+    // Standalone closure validation helper (also directly unit-testable).
+    // `lookup_object` fetches raw bytes by ObjectId (from staging + committed store).
+    // `is_parent_verified` checks whether a non-zero parent revision is already verified.
+    ValidatedClosure validate_closure(
+        const ObjectId& revision_id,
+        const std::function<std::optional<Bytes>(const ObjectId&)>& lookup_object,
+        const std::function<bool(const ObjectId&)>& is_parent_verified,
+        std::optional<uint64_t> expected_object_count = std::nullopt,
+        std::optional<uint64_t> expected_payload_bytes = std::nullopt) const;
+
+    // --- Repository API operations ---
+    RevJson get_capabilities(const std::string& repo_id,
+                             const std::string& principal_id,
+                             const std::vector<std::string>& roles);
+
+    RevJson list_refs(const std::string& repo_id,
+                      const std::string& prefix,
+                      const std::string& cursor,
+                      size_t limit);
+
+    RevJson get_ref(const std::string& repo_id,
+                    const std::string& ref_name,
+                    const std::string& at_timestamp);
+
+    RevJson get_reflog(const std::string& repo_id,
+                       const std::string& ref_name,
+                       const std::string& since_ts,
+                       const std::string& until_ts,
+                       const std::string& cursor,
+                       size_t limit);
+
+    StoredResponse cas_ref(const std::string& repo_id,
+                           const std::string& principal_id,
+                           const std::string& ref_name,
+                           const std::string& idempotency_key,
+                           const RevJson& body);
+
+    RevJson get_receipt_by_id(const std::string& repo_id, const std::string& receipt_id);
+    RevJson get_receipt_by_request(const std::string& repo_id,
+                                   const std::string& principal_id,
+                                   const std::string& ref_name,
+                                   const std::string& request_id);
+
+    StoredResponse create_upload(const std::string& repo_id,
+                                 const std::string& principal_id,
+                                 const std::string& idempotency_key,
+                                 const RevJson& body);
+
+    RevJson get_upload(const std::string& repo_id, const std::string& upload_id);
+
+    RevJson renew_upload(const std::string& repo_id,
+                         const std::string& upload_id,
+                         const RevJson& body);
+
+    RevJson delete_upload(const std::string& repo_id, const std::string& upload_id);
+
+    RevJson query_missing_objects(const std::string& repo_id,
+                                  const std::string& upload_id,
+                                  const RevJson& body);
+
+    StoredResponse upload_pack(const std::string& repo_id,
+                               const std::string& principal_id,
+                               const std::string& upload_id,
+                               const std::string& idempotency_key,
+                               const Bytes& pack_bytes);
+
+    StoredResponse commit_upload(const std::string& repo_id,
+                                 const std::string& principal_id,
+                                 const std::string& upload_id,
+                                 const std::string& idempotency_key,
+                                 const RevJson& body);
+
+    RevJson get_revision_meta(const std::string& repo_id, const std::string& rev_hex);
+
+    RevJson get_revision_ancestry(const std::string& repo_id,
+                                  const std::string& rev_hex,
+                                  const std::string& cursor,
+                                  size_t limit);
+
+    Bytes get_inventory_node(const std::string& repo_id,
+                             const std::string& rev_hex,
+                             const std::string& node_hex);
+
+    Bytes batch_get_objects(const std::string& repo_id, const RevJson& body);
+
+    StoredResponse create_pin(const std::string& repo_id,
+                              const std::string& principal_id,
+                              const std::string& idempotency_key,
+                              const RevJson& body);
+
+    RevJson get_pin(const std::string& repo_id, const std::string& pin_id);
+
+    RevJson renew_pin(const std::string& repo_id,
+                      const std::string& pin_id,
+                      const RevJson& body);
+
+    RevJson delete_pin(const std::string& repo_id, const std::string& pin_id);
+
+private:
+    struct RepoState {
+        std::mutex mu;
+        // Cached revision closure object sets & inventory node hash sets (loaded lazily from FFIN0001).
+        std::map<ObjectId, std::set<ObjectId>> closure_cache;
+        std::map<ObjectId, std::set<ObjectId>> inv_node_cache;
+    };
+
+    StoreConfig cfg_;
+    std::mutex repos_mu_;
+    std::map<std::string, std::shared_ptr<RepoState>> repos_;
+
+    std::shared_ptr<RepoState> repo_state(const std::string& repo_id);
+    void require_writable() const;
+    RepoIdBytes parse_repo_id(const std::string& repo_id) const;
+
+    std::filesystem::path repo_dir(const std::string& repo_id) const;
+    std::filesystem::path object_path(const std::string& repo_id, const ObjectId& oid) const;
+    std::filesystem::path revision_path(const std::string& repo_id, const ObjectId& rev_id) const;
+    std::filesystem::path inventory_path(const std::string& repo_id, const ObjectId& node_hash) const;
+    std::filesystem::path ref_path(const std::string& repo_id, const std::string& ref_name) const;
+    std::filesystem::path reflog_path(const std::string& repo_id, const std::string& ref_name) const;
+    std::filesystem::path upload_meta_path(const std::string& repo_id, const std::string& upload_id) const;
+    std::filesystem::path upload_stage_dir(const std::string& repo_id, const std::string& upload_id) const;
+    std::filesystem::path pin_path(const std::string& repo_id, const std::string& pin_id) const;
+    std::filesystem::path receipt_id_path(const std::string& repo_id, const std::string& receipt_id) const;
+    std::filesystem::path receipt_req_path(const std::string& repo_id,
+                                           const std::string& principal_id,
+                                           const std::string& ref_name,
+                                           const std::string& request_id) const;
+    std::filesystem::path idempotency_path(const std::string& repo_id,
+                                           const std::string& principal_id,
+                                           const std::string& scope_key,
+                                           const std::string& idempotency_key) const;
+
+    std::optional<Bytes> read_committed_object(const std::string& repo_id, const ObjectId& oid) const;
+    void write_committed_object(const std::string& repo_id, const ObjectId& oid, const Bytes& payload) const;
+    std::optional<RevJson> read_json_file(const std::filesystem::path& p) const;
+    void write_json_file(const std::filesystem::path& p, const RevJson& v) const;
+
+    std::optional<StoredResponse> check_idempotency(const std::string& repo_id,
+                                                    const std::string& principal_id,
+                                                    const std::string& scope_key,
+                                                    const std::string& idempotency_key,
+                                                    const std::string& request_hash) const;
+    void save_idempotency(const std::string& repo_id,
+                          const std::string& principal_id,
+                          const std::string& scope_key,
+                          const std::string& idempotency_key,
+                          const std::string& request_hash,
+                          const StoredResponse& resp) const;
+
+    bool is_revision_verified(const std::string& repo_id, const ObjectId& rev_id) const;
+    void ensure_revision_scope_loaded(RepoState& st, const std::string& repo_id, const ObjectId& rev_id);
+    bool is_ancestor(const std::string& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
+};
+
+} // namespace forkfs::revsvc

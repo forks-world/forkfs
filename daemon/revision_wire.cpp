@@ -1,5 +1,4 @@
 #include "revision_wire.h"
-#include "journal.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -9,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
@@ -454,6 +454,40 @@ ObjectId rev_sha256(const Bytes& data) {
     return rev_sha256(data.data(), data.size());
 }
 
+ObjectId rev_canonical_object_id(const unsigned char* data, size_t len) {
+    constexpr char kDomain[] = "forkfs.object.v0";
+    constexpr size_t kTagSize = sizeof(kDomain) - 1;
+    constexpr size_t kFrameSize = kTagSize + 12;
+    unsigned char hdr[kFrameSize];
+    std::memcpy(hdr, kDomain, kTagSize);
+    hdr[kTagSize + 0] = 4;
+    hdr[kTagSize + 1] = 0;
+    hdr[kTagSize + 2] = 0;
+    hdr[kTagSize + 3] = 0;
+    for (int i = 0; i < 8; ++i) {
+        hdr[kTagSize + 4 + i] = static_cast<unsigned char>((static_cast<uint64_t>(len) >> (i * 8)) & 0xff);
+    }
+    if (len <= 512 - kFrameSize) {
+        unsigned char buf[512];
+        std::memcpy(buf, hdr, kFrameSize);
+        if (len > 0) std::memcpy(buf + kFrameSize, data, len);
+        return rev_sha256(buf, kFrameSize + len);
+    }
+    Bytes large;
+    large.reserve(kFrameSize + len);
+    large.insert(large.end(), hdr, hdr + kFrameSize);
+    if (len > 0) large.insert(large.end(), data, data + len);
+    return rev_sha256(large);
+}
+
+ObjectId rev_canonical_object_id(std::string_view data) {
+    return rev_canonical_object_id(reinterpret_cast<const unsigned char*>(data.data()), data.size());
+}
+
+ObjectId rev_canonical_object_id(const Bytes& data) {
+    return rev_canonical_object_id(data.data(), data.size());
+}
+
 std::string rev_hex_encode(const unsigned char* data, size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -527,6 +561,30 @@ std::string rev_url_encode(std::string_view value) {
             out.push_back('%');
             out.push_back(kHex[c >> 4]);
             out.push_back(kHex[c & 0x0f]);
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> rev_url_decode(std::string_view value) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '%') {
+            if (i + 2 >= value.size()) return std::nullopt;
+            int hi = hex_val(value[i + 1]);
+            int lo = hex_val(value[i + 2]);
+            if (hi < 0 || lo < 0) return std::nullopt;
+            out.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            out.push_back(value[i]);
         }
     }
     return out;
@@ -700,7 +758,7 @@ RevPackDecodeResult rev_decode_and_verify_pack(const Bytes& raw,
                       raw.begin() + static_cast<std::ptrdiff_t>(pos + plen));
         pos += plen;
 
-        if (Journal::object_id(payload) != oid) {
+        if (rev_canonical_object_id(payload) != oid) {
             res.error = "pack object hash mismatch for " + rev_hex_encode(oid);
             return res;
         }
@@ -723,6 +781,88 @@ ObjectId rev_inventory_node_hash(const Bytes& node_bytes) {
     buf.push_back(0);
     buf.insert(buf.end(), node_bytes.begin(), node_bytes.end());
     return rev_sha256(buf);
+}
+
+RevBuiltInventoryTree rev_build_inventory_tree(const std::vector<RevInventoryEntry>& sorted_entries,
+                                               size_t leaf_limit) {
+    if (leaf_limit == 0 || leaf_limit > kRevMaxInventoryLeafEntries) {
+        throw std::invalid_argument("invalid FFIN0001 leaf limit");
+    }
+    for (size_t i = 1; i < sorted_entries.size(); ++i) {
+        if (!(sorted_entries[i - 1].object_id < sorted_entries[i].object_id)) {
+            throw std::invalid_argument("inventory entries must be strictly ascending and distinct");
+        }
+    }
+    auto append_le64 = [](Bytes& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<unsigned char>((v >> (i * 8)) & 0xff));
+    };
+    auto append_le32 = [](Bytes& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<unsigned char>((v >> (i * 8)) & 0xff));
+    };
+    static constexpr char kHex[] = "0123456789abcdef";
+
+    RevBuiltInventoryTree built;
+    std::function<ObjectId(const std::string&, size_t, size_t)> build_node =
+        [&](const std::string& prefix, size_t lo, size_t hi) -> ObjectId {
+        size_t count = hi - lo;
+        uint64_t total_bytes = 0;
+        for (size_t i = lo; i < hi; ++i) {
+            if (total_bytes > std::numeric_limits<uint64_t>::max() - sorted_entries[i].payload_len) {
+                throw std::overflow_error("inventory payload_bytes overflow");
+            }
+            total_bytes += sorted_entries[i].payload_len;
+        }
+        Bytes raw;
+        raw.insert(raw.end(), {'F', 'F', 'I', 'N', '0', '0', '0', '1'});
+        if (count <= leaf_limit || prefix.size() == 64) {
+            raw.push_back(0); // leaf
+            raw.push_back(static_cast<unsigned char>(prefix.size()));
+            raw.insert(raw.end(), prefix.begin(), prefix.end());
+            append_le64(raw, static_cast<uint64_t>(count));
+            append_le64(raw, total_bytes);
+            append_le32(raw, static_cast<uint32_t>(count));
+            for (size_t i = lo; i < hi; ++i) {
+                raw.insert(raw.end(), sorted_entries[i].object_id.begin(), sorted_entries[i].object_id.end());
+                append_le32(raw, sorted_entries[i].payload_len);
+            }
+        } else {
+            size_t depth = prefix.size();
+            uint16_t bitmap = 0;
+            std::vector<ObjectId> child_hashes;
+            size_t cur = lo;
+            for (int nib = 0; nib < 16 && cur < hi; ++nib) {
+                size_t bucket_start = cur;
+                while (cur < hi) {
+                    unsigned char byte = sorted_entries[cur].object_id[depth / 2];
+                    int actual = (depth % 2 == 0) ? (byte >> 4) : (byte & 0x0f);
+                    if (actual != nib) break;
+                    ++cur;
+                }
+                if (cur > bucket_start) {
+                    bitmap |= static_cast<uint16_t>(1U << nib);
+                    std::string child_prefix = prefix;
+                    child_prefix.push_back(kHex[nib]);
+                    child_hashes.push_back(build_node(child_prefix, bucket_start, cur));
+                }
+            }
+            raw.push_back(1); // branch
+            raw.push_back(static_cast<unsigned char>(prefix.size()));
+            raw.insert(raw.end(), prefix.begin(), prefix.end());
+            append_le64(raw, static_cast<uint64_t>(count));
+            append_le64(raw, total_bytes);
+            raw.push_back(static_cast<unsigned char>(bitmap & 0xff));
+            raw.push_back(static_cast<unsigned char>((bitmap >> 8) & 0xff));
+            for (const auto& ch : child_hashes) {
+                raw.insert(raw.end(), ch.begin(), ch.end());
+            }
+        }
+        ObjectId h = rev_inventory_node_hash(raw);
+        built.nodes.emplace(h, std::move(raw));
+        return h;
+    };
+
+    built.root_hash = build_node("", 0, sorted_entries.size());
+    return built;
 }
 
 RevInventoryVerifyResult rev_decode_and_verify_inventory_node(const Bytes& raw,
