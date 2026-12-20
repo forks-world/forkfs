@@ -1296,6 +1296,19 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(local.has_complete_revision_closure(rev_reconcile),
               "publish_pin protects failed job revision across offline GC");
 
+        // Cancelling a job whose CAS outcome is uncertain without reaching the service MUST fail
+        // and preserve both FAILED state and publish_pin.
+        bool cancel_offline_rejected = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, job.job_id, nullptr);
+        } catch (const std::runtime_error&) {
+            cancel_offline_rejected = true;
+        }
+        check(cancel_offline_rejected, "cancel_publish_job rejects uncertain CAS when remote is unavailable");
+        auto still_failed = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
+        check(still_failed.state == "FAILED" && still_failed.cas_attempted && !still_failed.publish_pin_id.empty(),
+              "uncertain CAS cancel failure preserves FAILED state and publish_pin");
+
         int uploads_before_resume = uploads_created.load();
         PublishResult resumed = remote.resume_publish_job(local, job.job_id);
         check(resumed.job_id == job.job_id && resumed.receipt.receipt_id == "rcpt_001",
@@ -1307,6 +1320,90 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         auto done_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
         check(done_job.state == "REMOTE_PUBLISHED" && done_job.receipt_id == "rcpt_001",
               "resumed job transitioned to REMOTE_PUBLISHED");
+    }
+
+    // (a2) Cancelling a job whose CAS committed remotely reconciles REMOTE_PUBLISHED & refuses CANCELLED!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-cancel-reconcile-test";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "simulated CAS drop for cancel reconciliation");
+
+        std::string uncertain_jid;
+        for (const auto& [jid, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-cancel-reconcile-test") uncertain_jid = jid;
+        }
+        check(!uncertain_jid.empty(), "found uncertain CAS job for cancel");
+
+        bool cancel_reconciled_rejected = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, uncertain_jid, &remote);
+        } catch (const std::runtime_error& e) {
+            cancel_reconciled_rejected = std::string(e.what()).find("already published") != std::string::npos;
+        }
+        check(cancel_reconciled_rejected, "cancel_publish_job refuses to cancel reconciled committed CAS");
+        auto rec_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(uncertain_jid)).value);
+        check(rec_job.state == "REMOTE_PUBLISHED" && rec_job.receipt_id == "rcpt_001" &&
+                  rec_job.publish_pin_id.empty(),
+              "cancel_publish_job reconciled committed CAS into REMOTE_PUBLISHED and released pin");
+        check(c.list_publish_pins().empty(), "reconciled cancel left zero publish pins");
+    }
+
+    // (a3) Preserves persisted destination on fs-publish-resume even if named remote profile changes!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        c.set_remote("origin", cfg.endpoint, repo_id);
+        fail_pack_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.remote_name = "origin";
+        opts.idempotency_key = "ikey-dest-preserve";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_IO");
+        }
+        check(failed, "initial named-remote publish failed on pack drop");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-dest-preserve") jid = id;
+        }
+        check(!jid.empty(), "found job for destination preservation test");
+
+        // Repoint named remote "origin" to a dead endpoint & different repository_id!
+        c.set_remote("origin", "http://127.0.0.1:1", "ffffffffffffffffffffffffffffffff");
+
+        // Explicit --remote origin pointing to a changed destination must be rejected.
+        bool mismatched_remote_rejected = false;
+        try {
+            (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--remote", "origin"});
+        } catch (const std::runtime_error& e) {
+            mismatched_remote_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+        }
+        check(mismatched_remote_rejected, "explicit --remote matching changed profile is rejected");
+
+        // Resuming without destination flags uses the job's persisted endpoint & repository_id and succeeds!
+        std::string resumed_json = run_remote_revision_command(c, {"fs-publish-resume", jid});
+        auto rj = rev_parse_json_strict(resumed_json);
+        check(rj.ok && rj.value.as_object().at("job_id").as_string() == jid,
+              "fs-publish-resume without flags uses persisted job destination even after named remote changed");
+        check(c.list_publish_pins().empty(), "destination-preserved resume released publish pin");
     }
 
     // (b) Pack failure -> cancel_publish_job aborts remote upload + releases local pin

@@ -58,6 +58,7 @@ struct PublishJobRecord {
     std::string active_upload_id;
     std::string receipt_id;
     std::string last_error;
+    bool cas_attempted = false;
     std::string created_at;
     std::string updated_at;
 

@@ -232,6 +232,7 @@ RevJson PublishJobRecord::to_json() const {
     if (!active_upload_id.empty()) o["active_upload_id"] = active_upload_id;
     if (!receipt_id.empty()) o["receipt_id"] = receipt_id;
     if (!last_error.empty()) o["last_error"] = last_error;
+    if (cas_attempted) o["cas_attempted"] = true;
     o["created_at"] = created_at;
     o["updated_at"] = updated_at;
     return RevJson(std::move(o));
@@ -276,6 +277,10 @@ PublishJobRecord PublishJobRecord::from_json(const RevJson& v) {
     job.active_upload_id = get_opt("active_upload_id");
     job.receipt_id = get_opt("receipt_id");
     job.last_error = get_opt("last_error");
+    if (auto it = o.find("cas_attempted"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_bool()) throw std::runtime_error("corrupt publish job field cas_attempted");
+        job.cas_attempted = it->second.as_bool();
+    }
     job.created_at = get_opt("created_at");
     job.updated_at = get_opt("updated_at");
     return job;
@@ -1456,6 +1461,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         job.active_upload_id.clear();
         job.last_error.clear();
         job.publish_pin_id.clear();
+        job.cas_attempted = false;
         // Atomically commit terminal state, durable receipt, and pin removal in one transaction.
         save_publish_job(local.container(), job, pin_to_release, rcpt_id, rcpt_json);
     };
@@ -1471,6 +1477,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         job.state = "CANCELLED";
         job.active_upload_id.clear();
         job.publish_pin_id.clear();
+        job.cas_attempted = false;
         save_publish_job(local.container(), job, pin_to_release);
     };
 
@@ -1483,7 +1490,8 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 
     auto record_failure = [&](const std::string& msg, bool release_pin) {
         try {
-            if (ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
+            if (!job.cas_attempted &&
+                ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
                 finalize_cancelled();
                 return;
             }
@@ -1798,10 +1806,10 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         check_cancelled();
         job.state = "SERVER_VERIFIED";
         job.active_upload_id.clear();
+        job.cas_attempted = true;
         save_publish_job(local.container(), job);
 
         // 5. Atomically CAS-advance the target ref and obtain durable PublishReceipt
-        check_cancelled();
         RevJson::Object cas_body;
         cas_body["revision_id"] = rev_hex_encode(target_rev);
         if (job.expected_generation) {
@@ -1833,6 +1841,10 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     } catch (const RevisionServiceError& e) {
         // Keep publish_pin alive for retryable/transient failures so GC cannot collect before resume;
         // release pin atomically on non-retryable terminal rejections (e.g. 409 REF_CONFLICT, 403, 422).
+        // A definitive non-retryable 4xx proves CAS did not commit on the service.
+        if (!e.retryable && e.http_status >= 400 && e.http_status < 500) {
+            job.cas_attempted = false;
+        }
         record_failure(e.what(), !e.retryable);
         throw;
     } catch (const std::exception& e) {
@@ -1855,6 +1867,34 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     if (job.state == "REMOTE_PUBLISHED") {
         throw std::runtime_error("cannot cancel already published job: " + job_id);
     }
+
+    // If CAS may already have been sent to the service (e.g. response lost after commit),
+    // reconcile by (ref, idempotency_key) before recording CANCELLED. If reconciliation is
+    // unavailable or fails, preserve the uncertain state and local publish_pin rather than
+    // falsely reporting a published revision as cancelled.
+    if (job.cas_attempted || job.state == "SERVER_VERIFIED") {
+        if (!remote) {
+            throw std::runtime_error(
+                "cannot cancel publish job " + job_id +
+                ": CAS outcome is uncertain and remote endpoint is unavailable for receipt reconciliation");
+        }
+        auto existing_rc = remote->get_receipt_by_request(job.ref_name, job.idempotency_key);
+        if (existing_rc && existing_rc->revision_id == job.revision_id) {
+            std::string pin_to_release = job.publish_pin_id;
+            std::string rcpt_id = existing_rc->receipt_id;
+            std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(*existing_rc));
+            job.state = "REMOTE_PUBLISHED";
+            job.receipt_id = rcpt_id;
+            job.active_upload_id.clear();
+            job.last_error.clear();
+            job.publish_pin_id.clear();
+            job.cas_attempted = false;
+            save_publish_job(container, job, pin_to_release, rcpt_id, rcpt_json);
+            throw std::runtime_error("cannot cancel already published job (reconciled receipt " + rcpt_id +
+                                     "): " + job_id);
+        }
+    }
+
     if (remote && !job.active_upload_id.empty()) {
         try {
             remote->abort_upload(job.active_upload_id);
@@ -1866,6 +1906,7 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     job.state = "CANCELLED";
     job.active_upload_id.clear();
     job.publish_pin_id.clear();
+    job.cas_attempted = false;
     save_publish_job(container, job, pin_to_release);
     return job;
 }
@@ -3096,22 +3137,26 @@ std::string run_remote_revision_command(Container& container,
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
 
-    // For fs-publish-resume and fs-publish-cancel, default endpoint/repo_id from the persisted job.
+    // For fs-publish-resume and fs-publish-cancel, always preserve the persisted job destination
+    // rather than silently following a modified named remote profile.
+    std::optional<PublishJobRecord> saved_job;
     if (op == "fs-publish-resume" || op == "fs-publish-cancel") {
         if (positional.size() != 1) {
             throw std::runtime_error(op + " requires JOB_ID");
         }
-        PublishJobRecord saved = load_publish_job(container, positional[0]);
+        saved_job = load_publish_job(container, positional[0]);
         if (!has_remote_flag && !has_endpoint_flag) {
-            if (!saved.remote_name.empty()) {
-                if (auto prof = container.get_remote(saved.remote_name)) {
+            endpoint = saved_job->endpoint;
+            if (endpoint.empty() && !saved_job->remote_name.empty()) {
+                if (auto prof = container.get_remote(saved_job->remote_name)) {
                     endpoint = prof->endpoint;
-                    if (!has_repo_id_flag) repo_id = prof->repository_id;
+                    if (!has_repo_id_flag && saved_job->repository_id.empty()) repo_id = prof->repository_id;
                 }
             }
-            if (endpoint.empty()) endpoint = saved.endpoint;
         }
-        if (!has_repo_id_flag && repo_id.empty()) repo_id = saved.repository_id;
+        if (!has_repo_id_flag && !saved_job->repository_id.empty()) {
+            repo_id = saved_job->repository_id;
+        }
     }
 
     // Resolve remote profile -> explicit flags -> environment fallbacks -> container repository_id.
@@ -3122,6 +3167,18 @@ std::string run_remote_revision_command(Container& container,
         auto prof = container.get_remote(remote_name);
         if (!prof) {
             throw std::runtime_error("remote not found: " + remote_name);
+        }
+        if (saved_job) {
+            const bool ep_mismatch = !saved_job->endpoint.empty() && prof->endpoint != saved_job->endpoint;
+            const bool repo_mismatch =
+                !has_repo_id_flag && !saved_job->repository_id.empty() && prof->repository_id != saved_job->repository_id;
+            if (ep_mismatch || repo_mismatch) {
+                throw std::runtime_error(
+                    op + ": remote '" + remote_name +
+                    "' no longer matches publish job's persisted destination (" + saved_job->endpoint +
+                    ", repo " + saved_job->repository_id +
+                    "); omit --remote to use the persisted destination, or pass explicit --endpoint/--repo-id");
+            }
         }
         endpoint = prof->endpoint;
         if (!has_repo_id_flag) repo_id = prof->repository_id;
