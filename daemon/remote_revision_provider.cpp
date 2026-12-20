@@ -1419,6 +1419,13 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     ActivePublishJobGuard active_guard(local.container(), job_id);
 
     PublishJobRecord job = load_publish_job(local.container(), job_id);
+    if ((!job.endpoint.empty() && cfg_.endpoint != job.endpoint) ||
+        (!job.repository_id.empty() && cfg_.repository_id != job.repository_id)) {
+        throw std::runtime_error(
+            "cannot resume publish job " + job_id + " against different destination (" +
+            cfg_.endpoint + ", repo " + cfg_.repository_id + "); job is bound to (" +
+            job.endpoint + ", repo " + job.repository_id + ")");
+    }
     if (job.state == "CANCELLED") {
         throw std::runtime_error("cannot resume cancelled publish job: " + job_id);
     }
@@ -1870,6 +1877,13 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     (void)ActivePublishCoordinator::instance().request_cancel_and_wait(container, job_id);
 
     PublishJobRecord job = load_publish_job(container, job_id);
+    if (remote && ((!job.endpoint.empty() && remote->cfg_.endpoint != job.endpoint) ||
+                   (!job.repository_id.empty() && remote->cfg_.repository_id != job.repository_id))) {
+        throw std::runtime_error(
+            "cannot cancel publish job " + job_id + " against different destination (" +
+            remote->cfg_.endpoint + ", repo " + remote->cfg_.repository_id +
+            "); job is bound to (" + job.endpoint + ", repo " + job.repository_id + ")");
+    }
     if (job.state == "CANCELLED") {
         return job;
     }
@@ -3188,11 +3202,27 @@ std::string run_remote_revision_command(Container& container,
                     op + ": remote '" + remote_name +
                     "' no longer matches publish job's persisted destination (" + saved_job->endpoint +
                     ", repo " + saved_job->repository_id +
-                    "); omit --remote to use the persisted destination, or pass explicit --endpoint/--repo-id");
+                    "); omit --remote to use the persisted destination, or start a new fs-publish");
             }
         }
         endpoint = prof->endpoint;
         if (!has_repo_id_flag) repo_id = prof->repository_id;
+    }
+    if (saved_job) {
+        std::string norm_ep = endpoint;
+        while (!norm_ep.empty() && norm_ep.back() == '/') norm_ep.pop_back();
+        if (has_endpoint_flag && !saved_job->endpoint.empty() && norm_ep != saved_job->endpoint) {
+            throw std::runtime_error(
+                op + ": --endpoint '" + endpoint +
+                "' does not match publish job's persisted destination (" + saved_job->endpoint +
+                "); omit --endpoint to use the persisted destination, or start a new fs-publish");
+        }
+        if (has_repo_id_flag && !saved_job->repository_id.empty() && repo_id != saved_job->repository_id) {
+            throw std::runtime_error(
+                op + ": --repo-id '" + repo_id +
+                "' does not match publish job's persisted repository_id (" + saved_job->repository_id +
+                "); omit --repo-id to use the persisted destination, or start a new fs-publish");
+        }
     }
     if (allow_token_env_flag) {
         if (endpoint.empty()) {

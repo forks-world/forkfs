@@ -1447,6 +1447,24 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(mismatched_remote_rejected, "explicit --remote matching changed profile is rejected");
 
+        // Explicit --endpoint / --repo-id overrides must also be rejected to keep durable job consistent.
+        bool mismatched_ep_rejected = false;
+        try {
+            (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--endpoint", "http://127.0.0.1:1"});
+        } catch (const std::runtime_error& e) {
+            mismatched_ep_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+        }
+        check(mismatched_ep_rejected, "explicit --endpoint override is rejected for existing publish job");
+
+        bool mismatched_repo_rejected = false;
+        try {
+            (void)run_remote_revision_command(
+                c, {"fs-publish-resume", jid, "--repo-id", "ffffffffffffffffffffffffffffffff"});
+        } catch (const std::runtime_error& e) {
+            mismatched_repo_rejected = std::string(e.what()).find("persisted repository_id") != std::string::npos;
+        }
+        check(mismatched_repo_rejected, "explicit --repo-id override is rejected for existing publish job");
+
         // Resuming without destination flags uses the job's persisted endpoint & repository_id and succeeds!
         std::string resumed_json = run_remote_revision_command(c, {"fs-publish-resume", jid});
         auto rj = rev_parse_json_strict(resumed_json);
