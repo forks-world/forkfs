@@ -24,6 +24,8 @@
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #else
+#include <csignal>
+#include <ctime>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -717,6 +719,43 @@ private:
 
 #else // Linux / OpenSSL
 
+// Per-thread SIGPIPE suppression around OpenSSL socket I/O so peer disconnects
+// surface as transport errors (for retry logic) instead of terminating CLI processes.
+struct ScopedSigpipeSuppress {
+    sigset_t old_mask{};
+    bool active = false;
+    bool was_pending = false;
+
+    ScopedSigpipeSuppress() {
+        sigset_t pending{};
+        if (::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1) {
+            was_pending = true;
+        }
+        sigset_t pipe_set{};
+        sigemptyset(&pipe_set);
+        sigaddset(&pipe_set, SIGPIPE);
+        if (::pthread_sigmask(SIG_BLOCK, &pipe_set, &old_mask) == 0) {
+            active = true;
+        }
+    }
+
+    ~ScopedSigpipeSuppress() {
+        if (!active) return;
+        if (!was_pending) {
+            sigset_t pipe_set{};
+            sigemptyset(&pipe_set);
+            sigaddset(&pipe_set, SIGPIPE);
+            struct timespec zero{0, 0};
+            while (::sigtimedwait(&pipe_set, nullptr, &zero) < 0 && errno == EINTR) {
+            }
+        }
+        (void)::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
+    }
+
+    ScopedSigpipeSuppress(const ScopedSigpipeSuppress&) = delete;
+    ScopedSigpipeSuppress& operator=(const ScopedSigpipeSuppress&) = delete;
+};
+
 std::string openssl_last_error(const std::string& fallback) {
     unsigned long code = ERR_get_error();
     if (code == 0) return fallback;
@@ -733,6 +772,7 @@ public:
 
     ~OpenSslStream() override {
         if (ssl_) {
+            ScopedSigpipeSuppress sigpipe_guard;
             (void)SSL_shutdown(ssl_);
             SSL_free(ssl_);
         }
@@ -849,7 +889,11 @@ public:
 
         while (true) {
             ERR_clear_error();
-            int r = SSL_connect(ssl);
+            int r = 0;
+            {
+                ScopedSigpipeSuppress sigpipe_guard;
+                r = SSL_connect(ssl);
+            }
             if (r == 1) break;
             int ssl_err = SSL_get_error(ssl, r);
             if (ssl_err == SSL_ERROR_WANT_READ) {
@@ -890,7 +934,11 @@ public:
         while (sent < len) {
             ERR_clear_error();
             int chunk = static_cast<int>(std::min<size_t>(len - sent, 65536));
-            int n = SSL_write(ssl_, p + sent, chunk);
+            int n = 0;
+            {
+                ScopedSigpipeSuppress sigpipe_guard;
+                n = SSL_write(ssl_, p + sent, chunk);
+            }
             if (n > 0) {
                 sent += static_cast<size_t>(n);
                 continue;
@@ -919,7 +967,11 @@ public:
         char tmp[16384];
         while (true) {
             ERR_clear_error();
-            int n = SSL_read(ssl_, tmp, sizeof(tmp));
+            int n = 0;
+            {
+                ScopedSigpipeSuppress sigpipe_guard;
+                n = SSL_read(ssl_, tmp, sizeof(tmp));
+            }
             if (n > 0) {
                 if (buf.size() + static_cast<size_t>(n) > max_total_bytes) {
                     err = "HTTP response exceeded max allowed size";
