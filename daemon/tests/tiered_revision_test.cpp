@@ -392,7 +392,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
             }
         }
 
-        // Metadata operations + inline file + symlink + xattr succeed 100% locally with ZERO network calls!
+        // Metadata operations + inline file + symlink + xattr + full revision_history succeed 100% locally with ZERO network calls!
         int gets_after_pull = batch_get_calls.load();
         {
             Namespace ro(dst, "lazy-v2", true);
@@ -402,8 +402,12 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
             check(ro.readlink("/link.txt") == "/inline.txt", "symlink local");
             check(ro.get_xattr("/inline.txt", "user.kind") == to_bytes("tiered-test"), "xattr local");
             ro.verify();
+            std::string hist = Namespace(dst).revision_history("lazy-v2", "", 16);
+            check(hist.find(rev_hex_encode(rev2_id)) != std::string::npos &&
+                      hist.find(rev_hex_encode(rev1_id)) != std::string::npos,
+                  "revision_history traverses complete ancestry locally on lazy revision");
             check(batch_get_calls.load() == gets_after_pull,
-                  "metadata/inline/symlink/xattr/verify performed ZERO remote fetches");
+                  "metadata/inline/symlink/xattr/verify/history performed ZERO remote fetches");
         }
 
         // Offline GC and Online GC both run cleanly on lazy container without network fetches!
@@ -519,6 +523,33 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
         }
         check(pins_created.load() > pins_before_offline_attach,
               "background renewal loop acquired missing pin once remote came back online");
+
+        // 3d. Forgetting all labels for a lazy revision + running GC prunes unreachable remote backings,
+        //     releases the remote pin, and restores offline_complete=true!
+        int rel_before_prune = pins_released.load();
+        Namespace(bc).forget_revision("bo-v2");
+        (void)bc.gc_run();
+        check(bc.list_remote_backings().empty(), "online GC pruned unreachable remote_backing after forget_revision");
+        check(bc.is_offline_complete(), "offline_complete restored to true after pruning unreachable backing");
+        check(pins_released.load() >= rel_before_prune + 1,
+              "pruning unreachable backing via GC released remote pin");
+
+        // Verify offline collect_garbage() also prunes unreachable remote backings and releases pins!
+        {
+            PullOptions bo_opts2;
+            bo_opts2.ref_or_revision = "main";
+            bo_opts2.local_revision_name = "bo-v2-offline";
+            (void)tiered_rec->pull_lazy(bo_opts2);
+            check(!bc.is_offline_complete(), "container is again not offline_complete after lazy pull");
+            int rel_before_off = pins_released.load();
+            Namespace(bc).forget_revision("bo-v2-offline");
+            (void)bc.collect_garbage();
+            check(bc.list_remote_backings().empty(), "offline GC pruned unreachable remote_backing");
+            check(bc.is_offline_complete(), "offline_complete restored after offline GC");
+            check(pins_released.load() >= rel_before_off + 1,
+                  "offline GC pruning backing released remote pin");
+        }
+
         tiered_rec->detach();
     }
 

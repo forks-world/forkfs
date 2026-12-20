@@ -683,10 +683,43 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         fetch_batch(slice);
     }
 
-    // 5. Import all metadata objects into local LevelStore under HydrationPinGuard, atomically
-    //    pin any locally reused chunks (preventing concurrent online GC from sweeping them before
-    //    bind_local_revision) while classifying all non-local chunks as deferred, persist
-    //    remote_backing metadata + shards, bind local revision, and verify Namespace!
+    // 4b. Import 80-byte FFREV001 ancestor descriptors so local `fs-history` works without
+    //     hydrating ancestor file contents, and collect un-hydrated ancestor manifest IDs
+    //     so GC stops cleanly at remote-backed ancestor manifests.
+    std::vector<ObjectId> ancestor_manifest_ids;
+    ObjectId unhydrated_tail_parent{};
+    if (!is_zero_id(desc->parent_revision_id)) {
+        std::vector<ObjectId> ancestry = remote_.get_ancestry_tip_first(target_rev);
+        ObjectId expected_parent = desc->parent_revision_id;
+        for (const auto& anc_id : ancestry) {
+            if (anc_id == target_rev) continue;
+            if (is_zero_id(expected_parent) || anc_id != expected_parent) break;
+            Bytes anc_bytes;
+            if (local.has_object(anc_id)) {
+                anc_bytes = local.get_object(anc_id);
+            } else {
+                maybe_renew_pull_pin();
+                anc_bytes = remote_.get_object_scoped("revision", rev_hex_encode(anc_id), anc_id);
+            }
+            auto anc_desc = rev_decode_descriptor(anc_bytes);
+            if (!anc_desc) {
+                throw RevisionServiceError(502, "INTEGRITY_ERROR",
+                                           "invalid remote ancestor FFREV001 descriptor: " + rev_hex_encode(anc_id),
+                                           false);
+            }
+            fetched_meta.emplace(anc_id, std::move(anc_bytes));
+            if (!is_zero_id(anc_desc->manifest_id)) {
+                ancestor_manifest_ids.push_back(anc_desc->manifest_id);
+            }
+            expected_parent = anc_desc->parent_revision_id;
+        }
+        unhydrated_tail_parent = expected_parent;
+    }
+
+    // 5. Import all metadata + ancestor descriptor objects into local LevelStore under HydrationPinGuard,
+    //    atomically pin any locally reused chunks/manifests (preventing concurrent online GC from sweeping
+    //    them before bind_local_revision) while classifying all non-local chunks and un-hydrated ancestor
+    //    manifests as deferred, persist remote_backing metadata + shards, bind local revision, and verify!
     std::vector<RevPackRecord> to_import;
     to_import.reserve(fetched_meta.size());
     uint64_t meta_bytes = 0;
@@ -712,12 +745,16 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     }
     uint64_t deferred_chunk_count = deferred_objects.size();
 
-    // If parent_revision_id is non-zero and not already local, mark it as remote-backed (80B)
-    // so GC knows not to trace into un-hydrated remote history; if present locally, pin it through bind.
-    if (!is_zero_id(desc->parent_revision_id)) {
-        auto missing_parent = local.pin_existing_and_find_missing({desc->parent_revision_id}, staging.id());
+    if (!ancestor_manifest_ids.empty()) {
+        auto missing_manifests = local.pin_existing_and_find_missing(ancestor_manifest_ids, staging.id());
+        for (const auto& mid : missing_manifests) {
+            deferred_objects[mid] = 40;
+        }
+    }
+    if (!is_zero_id(unhydrated_tail_parent)) {
+        auto missing_parent = local.pin_existing_and_find_missing({unhydrated_tail_parent}, staging.id());
         if (!missing_parent.empty()) {
-            deferred_objects[desc->parent_revision_id] = 80;
+            deferred_objects[unhydrated_tail_parent] = 80;
         }
     }
 

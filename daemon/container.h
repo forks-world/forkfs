@@ -118,6 +118,10 @@ private:
     friend class HydrationPinGuard;
     friend class TieredRevisionService;
     void reload_remote_backings_locked();
+    bool prune_unreachable_remote_backings_locked(
+        const std::set<std::array<unsigned char,32>>& live_local,
+        const std::set<std::array<unsigned char,32>>& live_remote_refs,
+        const std::set<std::string>* only_revs = nullptr);
     bool is_remote_backed_object_locked(const std::array<unsigned char,32>& id) const;
     std::string acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id);
     uint64_t begin_hydration_pin();

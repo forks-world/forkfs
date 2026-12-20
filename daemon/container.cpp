@@ -397,13 +397,16 @@ std::string Container::status() const {
 namespace forkfs {
 size_t Container::collect_garbage() {
     require(!gc_ || !gc_->status().active,"GC round already active");
+    size_t removed = 0;
+    bool pruned_backings = false;
+    {
     std::lock_guard lock(mutex_);auto& j=*journal_;
     require(j.is_leveldb(),"physical GC requires LevelDB");
     require(handles_.empty() && !compaction_running_,"GC requires an idle offline repository");
     for(const auto& pin:directory_pins_)require(pin.expired(),"GC requires closed directory cursors");
     j.verify();
     const std::string h("\0forkfs-history/",16);
-    using Id=std::array<unsigned char,32>;std::set<Id> live;std::set<std::pair<Id,int>> expanded;
+    using Id=std::array<unsigned char,32>;std::set<Id> live;std::set<Id> live_remote_refs;std::set<std::pair<Id,int>> expanded;
     auto mark=[&](const Id& id){auto payload=j.get_object(id);live.insert(id);return payload;};
     auto extract=[](const std::vector<unsigned char>& b,size_t at){
         require(at<=b.size() && b.size()-at>=32,"truncated GC reference");Id id{};std::copy_n(b.data()+at,32,id.begin());return id;
@@ -429,9 +432,16 @@ size_t Container::collect_garbage() {
         auto b=mark(id);
         if(kind==0) {
             require(b.size()==80 && !memcmp(b.data(),"FFREV001",8),"invalid GC revision");
-            trace(extract(b,8),1);
+            auto manifest=extract(b,8);
+            if(manifest!=Id{}) {
+                if(j.has_local_object(manifest) || !j.is_remote_backed(manifest)) trace(manifest,1);
+                else live_remote_refs.insert(manifest);
+            }
             auto parent=extract(b,40);
-            if(parent!=Id{} && (j.has_local_object(parent) || !j.is_remote_backed(parent))) trace(parent,0);
+            if(parent!=Id{}) {
+                if(j.has_local_object(parent) || !j.is_remote_backed(parent)) trace(parent,0);
+                else live_remote_refs.insert(parent);
+            }
         } else if(kind==1) {
             require(b.size()==40 && !memcmp(b.data(),"FFTREE01",8),"GC requires CoW tree manifests");
             trace(extract(b,8),2);
@@ -440,6 +450,7 @@ size_t Container::collect_garbage() {
                     decode_le(b.data()+8,4)==b.size()-108,"invalid GC tree node");
             auto val_id=extract(b,12);
             if(j.has_local_object(val_id) || !j.is_remote_backed(val_id)) mark(val_id);
+            else live_remote_refs.insert(val_id);
             trace(extract(b,44),2);trace(extract(b,76),2);
         }
     }
@@ -447,12 +458,18 @@ size_t Container::collect_garbage() {
     // Remove only unreachable entries; live indices remain usable for dedup.
     std::vector<std::string> obsolete;
     for(const auto& key:registry)if(!live.contains(j.root_object(key)))obsolete.push_back(key);
-    auto removed=j.collect(j.sequence(),live,obsolete);
+    removed=j.collect(j.sequence(),live,obsolete);
+    pruned_backings = prune_unreachable_remote_backings_locked(live, live_remote_refs);
     allocation_cache_->prune();
     metadata_node_cache_->prune();
     tree_height_cache_->prune();
     (void)j.level_store().reclaim_segments(true,true);
-    j.compact();return removed;
+    j.compact();
+    }
+    if (pruned_backings) {
+        if (auto src = remote_source()) src->refresh_backings();
+    }
+    return removed;
 }
 }
 
@@ -853,6 +870,83 @@ void Container::reload_remote_backings_locked() {
         }
     }
     journal_->set_remote_backing_index(std::move(merged));
+}
+
+bool Container::prune_unreachable_remote_backings_locked(
+    const std::set<std::array<unsigned char,32>>& live_local,
+    const std::set<std::array<unsigned char,32>>& live_remote_refs,
+    const std::set<std::string>* only_revs) {
+    const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_pfx = h + "remote_backing/";
+    const std::string shd_pfx = h + "remote_backing_shard/";
+
+    auto decode_hex64 = [](const std::string& hex, std::array<unsigned char,32>& out) -> bool {
+        if (hex.size() != 64) return false;
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            return -1;
+        };
+        for (size_t i = 0; i < 32; ++i) {
+            int hi = hv(hex[i * 2]);
+            int lo = hv(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = static_cast<unsigned char>((hi << 4) | lo);
+        }
+        return true;
+    };
+
+    std::vector<Mutation> deletions;
+    for (const auto& hdr_key : journal_->keys(hdr_pfx)) {
+        std::string rhex = hdr_key.substr(hdr_pfx.size());
+        if (only_revs && !only_revs->contains(rhex)) continue;
+        std::array<unsigned char,32> rev_id{};
+        if (!decode_hex64(rhex, rev_id)) continue;
+        if (live_local.contains(rev_id)) continue;
+        // During online GC, if the revision object was concurrently re-imported, keep its backing.
+        if (only_revs && journal_->has_local_object(rev_id)) continue;
+
+        auto shard_keys = journal_->keys(shd_pfx + rhex + "/");
+        bool still_referenced = false;
+        for (const auto& sk : shard_keys) {
+            auto raw = journal_->get(sk);
+            if (raw.size() < 12 || std::memcmp(raw.data(), "FFRSHD01", 8) != 0) {
+                still_referenced = true;
+                break;
+            }
+            uint32_t count = static_cast<uint32_t>(decode_le(raw.data() + 8, 4));
+            if (raw.size() != 12 + static_cast<size_t>(count) * 36) {
+                still_referenced = true;
+                break;
+            }
+            size_t pos = 12;
+            for (uint32_t i = 0; i < count; ++i) {
+                std::array<unsigned char,32> oid{};
+                std::memcpy(oid.data(), raw.data() + pos, 32);
+                if (live_remote_refs.contains(oid)) {
+                    still_referenced = true;
+                    break;
+                }
+                pos += 36;
+            }
+            if (still_referenced) break;
+        }
+        if (still_referenced) continue;
+
+        deletions.push_back({hdr_key, std::nullopt});
+        for (auto& sk : shard_keys) deletions.push_back({std::move(sk), std::nullopt});
+    }
+
+    if (deletions.empty()) return false;
+    for (size_t i = 0; i < deletions.size(); i += 1024) {
+        size_t e = std::min(i + 1024, deletions.size());
+        std::vector<Mutation> slice(
+            std::make_move_iterator(deletions.begin() + static_cast<std::ptrdiff_t>(i)),
+            std::make_move_iterator(deletions.begin() + static_cast<std::ptrdiff_t>(e)));
+        journal_->transact(journal_->sequence(), slice, true);
+    }
+    reload_remote_backings_locked();
+    return true;
 }
 
 bool Container::is_remote_backed_object_locked(const std::array<unsigned char,32>& id) const {
