@@ -79,6 +79,13 @@ public:
     // durable PublishReceipts (`\0forkfs-history/publish_receipt/<receipt_id>`).
     // Never stores bearer tokens or credentials.
     void put_publish_job(const std::string& job_id, const std::string& json_payload);
+    // Atomically updates publish_job/<job_id>, optionally persists publish_receipt/<receipt_id>,
+    // and optionally deletes publish_pin/<release_pin_id> in a single journal transaction.
+    void commit_publish_job_transition(const std::string& job_id,
+                                       const std::string& json_payload,
+                                       const std::string& release_pin_id = "",
+                                       const std::string& receipt_id = "",
+                                       const std::string& receipt_json = "");
     std::optional<std::string> get_publish_job(const std::string& job_id) const;
     std::vector<std::pair<std::string, std::string>> list_publish_jobs() const;
     void delete_publish_job(const std::string& job_id);

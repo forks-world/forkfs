@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1254,6 +1255,90 @@ void RemoteRevisionProvider::abort_upload(const std::string& upload_id) {
 }
 
 namespace {
+struct PublishJobCancelledError : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// Process-wide per-(Container, job_id) coordinator synchronizing active publish/resume workers
+// with concurrent fs-publish-cancel calls over RPC.
+class ActivePublishCoordinator {
+public:
+    static ActivePublishCoordinator& instance() {
+        static ActivePublishCoordinator inst;
+        return inst;
+    }
+
+    struct Slot {
+        bool active = false;
+        bool cancel_requested = false;
+    };
+
+    using Key = std::pair<const Container*, std::string>;
+
+    bool try_acquire(const Container& c, const std::string& job_id) {
+        std::lock_guard lock(mu_);
+        auto& slot = slots_[{&c, job_id}];
+        if (slot.active) return false;
+        slot.active = true;
+        slot.cancel_requested = false;
+        return true;
+    }
+
+    void release(const Container& c, const std::string& job_id) {
+        {
+            std::lock_guard lock(mu_);
+            auto it = slots_.find({&c, job_id});
+            if (it != slots_.end()) {
+                it->second.active = false;
+                if (!it->second.cancel_requested) slots_.erase(it);
+            }
+        }
+        cv_.notify_all();
+    }
+
+    bool cancel_requested(const Container& c, const std::string& job_id) const {
+        std::lock_guard lock(mu_);
+        auto it = slots_.find({&c, job_id});
+        return it != slots_.end() && it->second.cancel_requested;
+    }
+
+    // Signals cancellation and waits for any active worker on (c, job_id) to exit before
+    // releasing local pins or updating durable job state. Returns true if an active worker was awaited.
+    bool request_cancel_and_wait(const Container& c, const std::string& job_id) {
+        std::unique_lock lock(mu_);
+        auto it = slots_.find({&c, job_id});
+        if (it == slots_.end() || !it->second.active) return false;
+        it->second.cancel_requested = true;
+        cv_.wait(lock, [&] {
+            auto cur = slots_.find({&c, job_id});
+            return cur == slots_.end() || !cur->second.active;
+        });
+        slots_.erase({&c, job_id});
+        return true;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::map<Key, Slot> slots_;
+};
+
+struct ActivePublishJobGuard {
+    const Container* container = nullptr;
+    std::string job_id;
+
+    ActivePublishJobGuard(const Container& c, std::string id) : container(&c), job_id(std::move(id)) {
+        if (!ActivePublishCoordinator::instance().try_acquire(c, job_id)) {
+            throw std::runtime_error("publish job is already active: " + job_id);
+        }
+    }
+    ~ActivePublishJobGuard() {
+        if (container) ActivePublishCoordinator::instance().release(*container, job_id);
+    }
+    ActivePublishJobGuard(const ActivePublishJobGuard&) = delete;
+    ActivePublishJobGuard& operator=(const ActivePublishJobGuard&) = delete;
+};
+
 PublishJobRecord load_publish_job(Container& container, const std::string& job_id) {
     auto raw = container.get_publish_job(job_id);
     if (!raw) throw std::runtime_error("publish job not found: " + job_id);
@@ -1262,9 +1347,14 @@ PublishJobRecord load_publish_job(Container& container, const std::string& job_i
     return PublishJobRecord::from_json(parsed.value);
 }
 
-void save_publish_job(Container& container, PublishJobRecord& job) {
+void save_publish_job(Container& container,
+                      PublishJobRecord& job,
+                      const std::string& release_pin_id = "",
+                      const std::string& receipt_id = "",
+                      const std::string& receipt_json = "") {
     job.updated_at = utc_now_rfc3339();
-    container.put_publish_job(job.job_id, rev_serialize_json(job.to_json()));
+    container.commit_publish_job_transition(job.job_id, rev_serialize_json(job.to_json()),
+                                            release_pin_id, receipt_id, receipt_json);
 }
 
 bool has_local_pin(const Container& container, const std::string& pin_id) {
@@ -1315,6 +1405,8 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
 
 PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& local,
                                                          const std::string& job_id) {
+    ActivePublishJobGuard active_guard(local.container(), job_id);
+
     PublishJobRecord job = load_publish_job(local.container(), job_id);
     if (job.state == "CANCELLED") {
         throw std::runtime_error("cannot resume cancelled publish job: " + job_id);
@@ -1356,24 +1448,45 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         res.job_id = job.job_id;
         res.ref = ref;
         res.receipt = receipt;
-        if (!receipt.receipt_id.empty()) {
-            local.container().put_publish_receipt(receipt.receipt_id,
-                                                  rev_serialize_json(receipt_to_json(receipt)));
-        }
         std::string pin_to_release = job.publish_pin_id;
+        std::string rcpt_id = receipt.receipt_id;
+        std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(receipt));
         job.state = "REMOTE_PUBLISHED";
-        job.receipt_id = receipt.receipt_id;
+        job.receipt_id = rcpt_id;
         job.active_upload_id.clear();
         job.last_error.clear();
         job.publish_pin_id.clear();
-        save_publish_job(local.container(), job);
-        if (!pin_to_release.empty()) {
-            local.container().release_publish_pin(pin_to_release);
+        // Atomically commit terminal state, durable receipt, and pin removal in one transaction.
+        save_publish_job(local.container(), job, pin_to_release, rcpt_id, rcpt_json);
+    };
+
+    auto finalize_cancelled = [&]() {
+        if (!job.active_upload_id.empty()) {
+            try {
+                abort_upload(job.active_upload_id);
+            } catch (...) {
+            }
+        }
+        std::string pin_to_release = job.publish_pin_id;
+        job.state = "CANCELLED";
+        job.active_upload_id.clear();
+        job.publish_pin_id.clear();
+        save_publish_job(local.container(), job, pin_to_release);
+    };
+
+    auto check_cancelled = [&]() {
+        if (ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
+            finalize_cancelled();
+            throw PublishJobCancelledError("publish job cancelled: " + job.job_id);
         }
     };
 
     auto record_failure = [&](const std::string& msg, bool release_pin) {
         try {
+            if (ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
+                finalize_cancelled();
+                return;
+            }
             std::string pin_to_release;
             if (release_pin && !job.publish_pin_id.empty()) {
                 pin_to_release = job.publish_pin_id;
@@ -1381,15 +1494,13 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
             }
             job.state = "FAILED";
             job.last_error = msg.size() > 1024 ? msg.substr(0, 1024) : msg;
-            save_publish_job(local.container(), job);
-            if (!pin_to_release.empty()) {
-                local.container().release_publish_pin(pin_to_release);
-            }
+            save_publish_job(local.container(), job, pin_to_release);
         } catch (...) {
         }
     };
 
     try {
+        check_cancelled();
         // Negotiate service capabilities and limits before constructing any transfer batches (§4.1).
         const ServiceLimits limits = negotiate_capabilities();
 
@@ -1422,6 +1533,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         PublishResult result;
         result.job_id = job.job_id;
         for (const auto& rev_id : chain) {
+            check_cancelled();
             std::string rhex = rev_hex_encode(rev_id);
 
             // Skip revisions already verified on the Revision Service.
@@ -1432,222 +1544,264 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 
             ClosureSummary closure = local.collect_closure(rev_id);
 
-            // 1. Create upload session
-            RevJson::Object ubody;
-            ubody["revision_id"] = rhex;
-            auto uresp = do_request_with_retry(
-                "POST", repo_prefix() + "/uploads",
-                {{"Content-Type", "application/json"},
-                 {"Idempotency-Key", ikey_prefix + "-u-" + rhex.substr(0, 12)}},
-                str_to_bytes(rev_serialize_json(RevJson(std::move(ubody)))),
-                true);
-            if (!uresp.transport_error.empty() || (uresp.status != 200 && uresp.status != 201)) {
-                throw_api_error(uresp, "POST uploads for " + rhex);
-            }
-            RevJson uj = parse_json_response(uresp, "POST uploads");
-            std::string upload_id = req_str_field(uj.as_object(), "upload_id", "POST uploads");
-            if (auto sit = uj.as_object().find("state");
-                sit != uj.as_object().end() && sit->second.is_string() && sit->second.as_string() == "committed") {
-                ++result.skipped_revisions;
-                continue;
-            }
-            job.state = "UPLOADING";
-            job.active_upload_id = upload_id;
-            save_publish_job(local.container(), job);
+            // Allow one retry with a fresh upload attempt key if the saved upload tombstone expired/closed.
+            std::string attempt_suffix;
+            for (int upload_attempt = 0; upload_attempt < 2; ++upload_attempt) {
+                check_cancelled();
+                std::string create_ikey = attempt_suffix.empty()
+                                              ? (ikey_prefix + "-u-" + rhex.substr(0, 12))
+                                              : (ikey_prefix + "-u-" + rhex.substr(0, 8) + "-" + attempt_suffix);
 
-            LeaseRenewTracker upload_lease;
-            upload_lease.reset(opt_expiry_field(uj.as_object()), limits.default_lease_seconds);
-            auto maybe_renew_upload = [&]() {
-                if (upload_lease.should_renew()) {
-                    upload_lease.reset(renew_upload_with_expiry(upload_id), limits.default_lease_seconds);
-                }
-            };
-
-            // 2. Query missing objects in sorted chunks bounded by negotiated max_missing_query_ids
-            std::vector<ObjectId> all_ids;
-            all_ids.reserve(closure.objects.size());
-            for (const auto& [oid, _] : closure.objects) all_ids.push_back(oid);
-
-            std::vector<ObjectId> missing_ids;
-            std::set<ObjectId> missing_seen;
-            for (size_t off = 0; off < all_ids.size(); off += limits.max_missing_query_ids) {
-                maybe_renew_upload();
-                size_t end = std::min(off + limits.max_missing_query_ids, all_ids.size());
-                RevJson::Array arr;
-                arr.reserve(end - off);
-                for (size_t i = off; i < end; ++i) arr.emplace_back(rev_hex_encode(all_ids[i]));
-                RevJson::Object mbody;
-                mbody["object_ids"] = RevJson(std::move(arr));
-
-                auto mresp = do_request_with_retry(
-                    "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/objects:missing",
-                    {{"Content-Type", "application/json"}},
-                    str_to_bytes(rev_serialize_json(RevJson(std::move(mbody)))),
+                // 1. Create upload session
+                RevJson::Object ubody;
+                ubody["revision_id"] = rhex;
+                auto uresp = do_request_with_retry(
+                    "POST", repo_prefix() + "/uploads",
+                    {{"Content-Type", "application/json"},
+                     {"Idempotency-Key", create_ikey}},
+                    str_to_bytes(rev_serialize_json(RevJson(std::move(ubody)))),
                     true);
-                if (!mresp.transport_error.empty() || mresp.status != 200) {
-                    throw_api_error(mresp, "POST objects:missing");
+                if (!uresp.transport_error.empty() || (uresp.status != 200 && uresp.status != 201)) {
+                    throw_api_error(uresp, "POST uploads for " + rhex);
                 }
-                RevJson mj = parse_json_response(mresp, "POST objects:missing");
-                auto mit = mj.as_object().find("missing_object_ids");
-                if (mit == mj.as_object().end() || !mit->second.is_array()) {
-                    throw RevisionServiceError(502, "PROTOCOL_ERROR", "objects:missing response missing array", false);
+                RevJson uj = parse_json_response(uresp, "POST uploads");
+                std::string upload_id = req_str_field(uj.as_object(), "upload_id", "POST uploads");
+                std::string ustate = "open";
+                if (auto sit = uj.as_object().find("state"); sit != uj.as_object().end() && sit->second.is_string()) {
+                    ustate = sit->second.as_string();
                 }
-                for (const auto& mv : mit->second.as_array()) {
-                    if (!mv.is_string()) {
-                        throw RevisionServiceError(502, "PROTOCOL_ERROR", "invalid object_id in objects:missing", false);
-                    }
-                    auto oh = rev_hex_decode_32(mv.as_string());
-                    if (!oh) {
-                        throw RevisionServiceError(502, "PROTOCOL_ERROR", "malformed object_id in objects:missing", false);
-                    }
-                    if (!closure.objects.contains(*oh)) {
-                        throw RevisionServiceError(502, "PROTOCOL_ERROR",
-                                                   "objects:missing returned object_id not in closure", false);
-                    }
-                    if (missing_seen.insert(*oh).second) {
-                        missing_ids.push_back(*oh);
-                    }
+                if (ustate == "committed") {
+                    ++result.skipped_revisions;
+                    break;
                 }
-            }
+                if (ustate != "open" && ustate != "verifying") {
+                    // Saved upload tombstone is expired/failed/cancelled (§1.3: tombstones never revive);
+                    // start a fresh upload attempt while preserving the original CAS idempotency key.
+                    if (upload_attempt == 0) {
+                        attempt_suffix = rev_random_hex(4);
+                        continue;
+                    }
+                    throw RevisionServiceError(410, "UPLOAD_EXPIRED",
+                                               "remote upload session is in terminal state: " + ustate, true);
+                }
 
-            // 3. Upload missing objects in FFPK0001 packs bounded by negotiated service limits
-            ObjectId pack_ctx = rev_pack_context_hash(repo_bytes_, "upload", upload_id);
-            size_t pos = 0;
-            while (pos < missing_ids.size()) {
-                maybe_renew_upload();
-                std::vector<ObjectId> batch_ids;
-                uint64_t batch_bytes = 0;
-                while (pos < missing_ids.size() && batch_ids.size() < limits.max_pack_records) {
-                    uint64_t sz = closure.objects.at(missing_ids[pos]);
-                    if (sz > limits.max_object_bytes || sz > limits.max_pack_payload_bytes) {
-                        throw RevisionServiceError(413, "OBJECT_TOO_LARGE",
-                                                   "object payload exceeds negotiated service limit", false);
-                    }
-                    if (!batch_ids.empty() && batch_bytes + sz > limits.max_pack_payload_bytes) break;
-                    batch_bytes += sz;
-                    batch_ids.push_back(missing_ids[pos]);
-                    ++pos;
-                }
-                std::vector<RevPackRecord> recs = local.read_objects_batch(batch_ids);
-                Bytes pack_bytes = rev_encode_pack(pack_ctx, recs);
-                std::string pack_sig = rev_hex_encode(pack_bytes.data() + pack_bytes.size() - 32, 16);
+                job.state = "UPLOADING";
+                job.active_upload_id = upload_id;
+                save_publish_job(local.container(), job);
 
-                auto presp = do_request_with_retry(
-                    "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/packs",
-                    {{"Content-Type", "application/vnd.forkfs.pack.v1"},
-                     {"Idempotency-Key", ikey_prefix + "-p-" + pack_sig}},
-                    pack_bytes,
-                    true);
-                if (!presp.transport_error.empty() || presp.status != 200) {
-                    throw_api_error(presp, "POST upload pack");
-                }
-                result.uploaded_objects += recs.size();
-                result.uploaded_bytes += batch_bytes;
-            }
-
-            // 4. Commit upload (triggers strict server-side closure validation + Merkle inventory generation)
-            maybe_renew_upload();
-            RevJson::Object cbody;
-            cbody["expected_object_count"] = std::to_string(closure.object_count);
-            cbody["expected_payload_bytes"] = std::to_string(closure.payload_bytes);
-            auto cresp = do_request_with_retry(
-                "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + ":commit",
-                {{"Content-Type", "application/json"},
-                 {"Idempotency-Key", ikey_prefix + "-c-" + rhex.substr(0, 12)}},
-                str_to_bytes(rev_serialize_json(RevJson(std::move(cbody)))),
-                true);
-            if (!cresp.transport_error.empty() || (cresp.status != 200 && cresp.status != 202)) {
-                throw_api_error(cresp, "POST upload:commit for " + rhex);
-            }
-            if (cresp.status == 202) {
-                auto parse_retry_after_ms = [](const RevHttpResponse& r) -> std::optional<int64_t> {
-                    auto it = r.headers.find("retry-after");
-                    if (it == r.headers.end()) return std::nullopt;
-                    auto secs = rev_parse_u64_string(it->second);
-                    if (!secs) return std::nullopt;
-                    uint64_t clamped_secs = std::min<uint64_t>(*secs, 30ULL);
-                    return static_cast<int64_t>(std::clamp<uint64_t>(clamped_secs * 1000ULL, 50ULL, 30000ULL));
-                };
-                bool renew_closed = false;
-                auto maybe_renew_during_verify = [&]() {
-                    if (renew_closed || !upload_lease.should_renew()) return;
-                    try {
+                LeaseRenewTracker upload_lease;
+                upload_lease.reset(opt_expiry_field(uj.as_object()), limits.default_lease_seconds);
+                auto maybe_renew_upload = [&]() {
+                    check_cancelled();
+                    if (upload_lease.should_renew()) {
                         upload_lease.reset(renew_upload_with_expiry(upload_id), limits.default_lease_seconds);
-                    } catch (const RevisionServiceError& e) {
-                        if (e.code == "UPLOAD_CLOSED") {
-                            renew_closed = true;
-                            return;
-                        }
-                        throw;
                     }
                 };
 
-                constexpr int64_t kMaxVerifyTimeoutMs = 7LL * 86400LL * 1000LL;
-                int64_t budget_ms = (cfg_.verify_timeout_ms > 0)
-                                        ? std::min<int64_t>(cfg_.verify_timeout_ms, kMaxVerifyTimeoutMs)
-                                        : (limits.max_upload_lifetime_seconds * 1000LL);
-                auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
-                int64_t backoff_ms = 100;
-                int64_t wait_ms = parse_retry_after_ms(cresp).value_or(backoff_ms);
-                bool committed = false;
-                for (;;) {
-                    maybe_renew_during_verify();
-                    auto now = std::chrono::steady_clock::now();
-                    auto wake_at = std::min(poll_deadline, now + std::chrono::milliseconds(wait_ms));
-                    if (!renew_closed && upload_lease.next_renew > now && upload_lease.next_renew < wake_at) {
-                        wake_at = upload_lease.next_renew;
-                    }
-                    if (wake_at > now) {
-                        std::this_thread::sleep_for(wake_at - now);
-                    }
+                bool retry_fresh_upload = false;
+                try {
+                    // 2. Query missing objects in sorted chunks bounded by negotiated max_missing_query_ids
+                    std::vector<ObjectId> all_ids;
+                    all_ids.reserve(closure.objects.size());
+                    for (const auto& [oid, _] : closure.objects) all_ids.push_back(oid);
 
-                    auto gresp = do_request_with_retry(
-                        "GET", repo_prefix() + "/uploads/" + rev_url_encode(upload_id), {}, {}, true);
-                    if (!gresp.transport_error.empty() || gresp.status != 200) {
-                        throw_api_error(gresp, "GET upload status " + upload_id);
-                    }
-                    RevJson gj = parse_json_response(gresp, "GET upload status");
-                    const auto& go = gj.as_object();
-                    std::string st = req_str_field(go, "state", "GET upload status");
-                    if (st == "committed") {
-                        committed = true;
-                        break;
-                    }
-                    if (st == "failed" || st == "cancelled" || st == "expired") {
-                        std::string detail = "upload verification ended in state: " + st;
-                        if (auto eit = go.find("error"); eit != go.end() && eit->second.is_object()) {
-                            const auto& eo = eit->second.as_object();
-                            if (auto mit = eo.find("message"); mit != eo.end() && mit->second.is_string()) {
-                                detail += " (" + mit->second.as_string() + ")";
+                    std::vector<ObjectId> missing_ids;
+                    std::set<ObjectId> missing_seen;
+                    for (size_t off = 0; off < all_ids.size(); off += limits.max_missing_query_ids) {
+                        maybe_renew_upload();
+                        size_t end = std::min(off + limits.max_missing_query_ids, all_ids.size());
+                        RevJson::Array arr;
+                        arr.reserve(end - off);
+                        for (size_t i = off; i < end; ++i) arr.emplace_back(rev_hex_encode(all_ids[i]));
+                        RevJson::Object mbody;
+                        mbody["object_ids"] = RevJson(std::move(arr));
+
+                        auto mresp = do_request_with_retry(
+                            "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/objects:missing",
+                            {{"Content-Type", "application/json"}},
+                            str_to_bytes(rev_serialize_json(RevJson(std::move(mbody)))),
+                            true);
+                        if (!mresp.transport_error.empty() || mresp.status != 200) {
+                            throw_api_error(mresp, "POST objects:missing");
+                        }
+                        RevJson mj = parse_json_response(mresp, "POST objects:missing");
+                        auto mit = mj.as_object().find("missing_object_ids");
+                        if (mit == mj.as_object().end() || !mit->second.is_array()) {
+                            throw RevisionServiceError(502, "PROTOCOL_ERROR", "objects:missing response missing array", false);
+                        }
+                        for (const auto& mv : mit->second.as_array()) {
+                            if (!mv.is_string()) {
+                                throw RevisionServiceError(502, "PROTOCOL_ERROR", "invalid object_id in objects:missing", false);
+                            }
+                            auto oh = rev_hex_decode_32(mv.as_string());
+                            if (!oh) {
+                                throw RevisionServiceError(502, "PROTOCOL_ERROR", "malformed object_id in objects:missing", false);
+                            }
+                            if (!closure.objects.contains(*oh)) {
+                                throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                                           "objects:missing returned object_id not in closure", false);
+                            }
+                            if (missing_seen.insert(*oh).second) {
+                                missing_ids.push_back(*oh);
                             }
                         }
-                        throw RevisionServiceError(422, "UPLOAD_" + st, detail, false);
                     }
-                    if (st != "verifying" && st != "open") {
-                        throw RevisionServiceError(502, "PROTOCOL_ERROR",
-                                                   "unexpected upload state during verification: " + st, false);
+
+                    // 3. Upload missing objects in FFPK0001 packs bounded by negotiated service limits
+                    ObjectId pack_ctx = rev_pack_context_hash(repo_bytes_, "upload", upload_id);
+                    size_t pos = 0;
+                    while (pos < missing_ids.size()) {
+                        maybe_renew_upload();
+                        std::vector<ObjectId> batch_ids;
+                        uint64_t batch_bytes = 0;
+                        while (pos < missing_ids.size() && batch_ids.size() < limits.max_pack_records) {
+                            uint64_t sz = closure.objects.at(missing_ids[pos]);
+                            if (sz > limits.max_object_bytes || sz > limits.max_pack_payload_bytes) {
+                                throw RevisionServiceError(413, "OBJECT_TOO_LARGE",
+                                                           "object payload exceeds negotiated service limit", false);
+                            }
+                            if (!batch_ids.empty() && batch_bytes + sz > limits.max_pack_payload_bytes) break;
+                            batch_bytes += sz;
+                            batch_ids.push_back(missing_ids[pos]);
+                            ++pos;
+                        }
+                        std::vector<RevPackRecord> recs = local.read_objects_batch(batch_ids);
+                        Bytes pack_bytes = rev_encode_pack(pack_ctx, recs);
+                        std::string pack_sig = rev_hex_encode(pack_bytes.data() + pack_bytes.size() - 32, 16);
+
+                        auto presp = do_request_with_retry(
+                            "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/packs",
+                            {{"Content-Type", "application/vnd.forkfs.pack.v1"},
+                             {"Idempotency-Key", ikey_prefix + "-p-" + pack_sig}},
+                            pack_bytes,
+                            true);
+                        if (!presp.transport_error.empty() || presp.status != 200) {
+                            throw_api_error(presp, "POST upload pack");
+                        }
+                        result.uploaded_objects += recs.size();
+                        result.uploaded_bytes += batch_bytes;
                     }
-                    if (std::chrono::steady_clock::now() >= poll_deadline) break;
-                    if (auto ra = parse_retry_after_ms(gresp)) {
-                        wait_ms = *ra;
+
+                    // 4. Commit upload (triggers strict server-side closure validation + Merkle inventory generation)
+                    maybe_renew_upload();
+                    std::string commit_ikey = attempt_suffix.empty()
+                                                  ? (ikey_prefix + "-c-" + rhex.substr(0, 12))
+                                                  : (ikey_prefix + "-c-" + rhex.substr(0, 8) + "-" + attempt_suffix);
+                    RevJson::Object cbody;
+                    cbody["expected_object_count"] = std::to_string(closure.object_count);
+                    cbody["expected_payload_bytes"] = std::to_string(closure.payload_bytes);
+                    auto cresp = do_request_with_retry(
+                        "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + ":commit",
+                        {{"Content-Type", "application/json"},
+                         {"Idempotency-Key", commit_ikey}},
+                        str_to_bytes(rev_serialize_json(RevJson(std::move(cbody)))),
+                        true);
+                    if (!cresp.transport_error.empty() || (cresp.status != 200 && cresp.status != 202)) {
+                        throw_api_error(cresp, "POST upload:commit for " + rhex);
+                    }
+                    if (cresp.status == 202) {
+                        auto parse_retry_after_ms = [](const RevHttpResponse& r) -> std::optional<int64_t> {
+                            auto it = r.headers.find("retry-after");
+                            if (it == r.headers.end()) return std::nullopt;
+                            auto secs = rev_parse_u64_string(it->second);
+                            if (!secs) return std::nullopt;
+                            uint64_t clamped_secs = std::min<uint64_t>(*secs, 30ULL);
+                            return static_cast<int64_t>(std::clamp<uint64_t>(clamped_secs * 1000ULL, 50ULL, 30000ULL));
+                        };
+                        bool renew_closed = false;
+                        auto maybe_renew_during_verify = [&]() {
+                            check_cancelled();
+                            if (renew_closed || !upload_lease.should_renew()) return;
+                            try {
+                                upload_lease.reset(renew_upload_with_expiry(upload_id), limits.default_lease_seconds);
+                            } catch (const RevisionServiceError& e) {
+                                if (e.code == "UPLOAD_CLOSED") {
+                                    renew_closed = true;
+                                    return;
+                                }
+                                throw;
+                            }
+                        };
+
+                        constexpr int64_t kMaxVerifyTimeoutMs = 7LL * 86400LL * 1000LL;
+                        int64_t budget_ms = (cfg_.verify_timeout_ms > 0)
+                                                ? std::min<int64_t>(cfg_.verify_timeout_ms, kMaxVerifyTimeoutMs)
+                                                : (limits.max_upload_lifetime_seconds * 1000LL);
+                        auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+                        int64_t backoff_ms = 100;
+                        int64_t wait_ms = parse_retry_after_ms(cresp).value_or(backoff_ms);
+                        bool committed = false;
+                        for (;;) {
+                            maybe_renew_during_verify();
+                            auto now = std::chrono::steady_clock::now();
+                            auto wake_at = std::min(poll_deadline, now + std::chrono::milliseconds(wait_ms));
+                            if (!renew_closed && upload_lease.next_renew > now && upload_lease.next_renew < wake_at) {
+                                wake_at = upload_lease.next_renew;
+                            }
+                            if (wake_at > now) {
+                                std::this_thread::sleep_for(wake_at - now);
+                            }
+                            check_cancelled();
+
+                            auto gresp = do_request_with_retry(
+                                "GET", repo_prefix() + "/uploads/" + rev_url_encode(upload_id), {}, {}, true);
+                            if (!gresp.transport_error.empty() || gresp.status != 200) {
+                                throw_api_error(gresp, "GET upload status " + upload_id);
+                            }
+                            RevJson gj = parse_json_response(gresp, "GET upload status");
+                            const auto& go = gj.as_object();
+                            std::string st = req_str_field(go, "state", "GET upload status");
+                            if (st == "committed") {
+                                committed = true;
+                                break;
+                            }
+                            if (st == "failed" || st == "cancelled" || st == "expired") {
+                                std::string detail = "upload verification ended in state: " + st;
+                                if (auto eit = go.find("error"); eit != go.end() && eit->second.is_object()) {
+                                    const auto& eo = eit->second.as_object();
+                                    if (auto mit = eo.find("message"); mit != eo.end() && mit->second.is_string()) {
+                                        detail += " (" + mit->second.as_string() + ")";
+                                    }
+                                }
+                                throw RevisionServiceError(422, "UPLOAD_" + st, detail, false);
+                            }
+                            if (st != "verifying" && st != "open") {
+                                throw RevisionServiceError(502, "PROTOCOL_ERROR",
+                                                           "unexpected upload state during verification: " + st, false);
+                            }
+                            if (std::chrono::steady_clock::now() >= poll_deadline) break;
+                            if (auto ra = parse_retry_after_ms(gresp)) {
+                                wait_ms = *ra;
+                            } else {
+                                backoff_ms = std::min<int64_t>(backoff_ms * 2, 2000);
+                                wait_ms = backoff_ms;
+                            }
+                        }
+                        if (!committed) {
+                            throw RevisionServiceError(504, "UPLOAD_VERIFY_TIMEOUT",
+                                                       "timed out waiting for async upload commit", true);
+                        }
+                    }
+                    ++result.uploaded_revisions;
+                } catch (const RevisionServiceError& e) {
+                    if (upload_attempt == 0 && (e.http_status == 410 || e.code == "UPLOAD_EXPIRED")) {
+                        attempt_suffix = rev_random_hex(4);
+                        retry_fresh_upload = true;
                     } else {
-                        backoff_ms = std::min<int64_t>(backoff_ms * 2, 2000);
-                        wait_ms = backoff_ms;
+                        throw;
                     }
                 }
-                if (!committed) {
-                    throw RevisionServiceError(504, "UPLOAD_VERIFY_TIMEOUT",
-                                               "timed out waiting for async upload commit", true);
-                }
+                if (!retry_fresh_upload) break;
             }
-            ++result.uploaded_revisions;
         }
 
+        check_cancelled();
         job.state = "SERVER_VERIFIED";
         job.active_upload_id.clear();
         save_publish_job(local.container(), job);
 
         // 5. Atomically CAS-advance the target ref and obtain durable PublishReceipt
+        check_cancelled();
         RevJson::Object cas_body;
         cas_body["revision_id"] = rev_hex_encode(target_rev);
         if (job.expected_generation) {
@@ -1674,9 +1828,11 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         }
         finalize_published(parse_ref_json(rfit->second), parse_receipt_json(rcit->second), result);
         return result;
+    } catch (const PublishJobCancelledError&) {
+        throw;
     } catch (const RevisionServiceError& e) {
         // Keep publish_pin alive for retryable/transient failures so GC cannot collect before resume;
-        // release pin on non-retryable terminal rejections (e.g. 409 REF_CONFLICT, 403, 422).
+        // release pin atomically on non-retryable terminal rejections (e.g. 409 REF_CONFLICT, 403, 422).
         record_failure(e.what(), !e.retryable);
         throw;
     } catch (const std::exception& e) {
@@ -1688,7 +1844,14 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container,
                                                             const std::string& job_id,
                                                             RemoteRevisionProvider* remote) {
+    // If an active worker is currently publishing/resuming this job, signal cancel and wait
+    // for the worker to acknowledge cancellation and release its pin atomically before returning.
+    (void)ActivePublishCoordinator::instance().request_cancel_and_wait(container, job_id);
+
     PublishJobRecord job = load_publish_job(container, job_id);
+    if (job.state == "CANCELLED") {
+        return job;
+    }
     if (job.state == "REMOTE_PUBLISHED") {
         throw std::runtime_error("cannot cancel already published job: " + job_id);
     }
@@ -1703,10 +1866,7 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     job.state = "CANCELLED";
     job.active_upload_id.clear();
     job.publish_pin_id.clear();
-    save_publish_job(container, job);
-    if (!pin_to_release.empty()) {
-        container.release_publish_pin(pin_to_release);
-    }
+    save_publish_job(container, job, pin_to_release);
     return job;
 }
 

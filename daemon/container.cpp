@@ -616,13 +616,38 @@ std::string decode_tagged_json(const std::vector<unsigned char>& raw, std::strin
 } // namespace
 
 void Container::put_publish_job(const std::string& job_id, const std::string& json_payload) {
+    commit_publish_job_transition(job_id, json_payload);
+}
+
+void Container::commit_publish_job_transition(const std::string& job_id,
+                                              const std::string& json_payload,
+                                              const std::string& release_pin_id,
+                                              const std::string& receipt_id,
+                                              const std::string& receipt_json) {
     validate_record_id(job_id, "invalid publish job id");
     require(!json_payload.empty() && json_payload.size() <= 65536, "publish job payload out of bounds");
-    const std::string encoded = "FFPJB001\n" + json_payload;
-    std::vector<unsigned char> payload(encoded.begin(), encoded.end());
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    const std::string h("\0forkfs-history/", 16);
+    std::vector<Mutation> batch;
+    {
+        const std::string encoded = "FFPJB001\n" + json_payload;
+        batch.push_back({h + "publish_job/" + job_id,
+                         std::vector<unsigned char>(encoded.begin(), encoded.end())});
+    }
+    if (!receipt_id.empty()) {
+        validate_record_id(receipt_id, "invalid publish receipt id");
+        require(!receipt_json.empty() && receipt_json.size() <= 65536, "publish receipt payload out of bounds");
+        const std::string encoded = "FFRCP001\n" + receipt_json;
+        batch.push_back({h + "publish_receipt/" + receipt_id,
+                         std::vector<unsigned char>(encoded.begin(), encoded.end())});
+    }
     std::lock_guard lock(mutex_);
-    journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
+    if (!release_pin_id.empty()) {
+        const std::string pin_key = h + "publish_pin/" + release_pin_id;
+        if (journal_->contains(pin_key)) {
+            batch.push_back({pin_key, std::nullopt});
+        }
+    }
+    journal_->transact(journal_->sequence(), batch, true);
 }
 
 std::optional<std::string> Container::get_publish_job(const std::string& job_id) const {

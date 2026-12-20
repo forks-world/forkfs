@@ -1086,6 +1086,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     std::atomic<bool> drop_cas_once{true};
     std::atomic<bool> fail_pack_once{false};
     std::atomic<bool> conflict_cas_once{false};
+    std::atomic<bool> expired_upload_once{false};
     std::atomic<int> uploads_created{0};
     std::atomic<int> uploads_aborted{0};
     std::string committed_receipt_json;
@@ -1185,8 +1186,13 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                 send_json(404, R"({"error":{"code":"NOT_FOUND","message":"not yet uploaded","retryable":false}})");
             } else if (method == "POST" && target.ends_with("/uploads")) {
                 int id = ++uploads_created;
-                send_json(201, "{\"upload_id\":\"upl_" + std::to_string(id) +
-                                   "\",\"state\":\"open\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
+                if (expired_upload_once.exchange(false)) {
+                    send_json(201, "{\"upload_id\":\"upl_expired_" + std::to_string(id) +
+                                       "\",\"state\":\"expired\",\"expires_at\":\"2020-01-01T00:00:00Z\"}");
+                } else {
+                    send_json(201, "{\"upload_id\":\"upl_" + std::to_string(id) +
+                                       "\",\"state\":\"open\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
+                }
             } else if (method == "POST" && target.ends_with("/renew")) {
                 send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
             } else if (method == "POST" && target.ends_with("/objects:missing")) {
@@ -1349,6 +1355,25 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(got_conflict, "409 REF_CONFLICT thrown");
         check(c.list_publish_pins().empty(), "non-retryable 409 immediately releases publish_pin");
+    }
+
+    // (d) Expired upload tombstone on resume triggers fresh upload attempt while preserving original CAS key
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        expired_upload_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_conflict";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-expired-tombstone-test";
+        int before = uploads_created.load();
+        PublishResult ok = remote.publish_revision(local, opts);
+        // Ancestor chain has 3 revisions (r_reconcile -> r_cancel -> r_conflict); first hits expired tombstone and retries => 4 uploads.
+        check(!expired_upload_once.load() && uploads_created.load() == before + 4,
+              "expired upload tombstone triggered fresh upload attempt");
+        check(ok.receipt.request_id == "ikey-expired-tombstone-test",
+              "fresh upload attempt preserved original CAS idempotency key");
+        check(c.list_publish_pins().empty(), "atomic completion released publish_pin");
     }
 
     stop.store(true);
