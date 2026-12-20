@@ -1004,14 +1004,18 @@ ValidatedClosure RevSvcStore::validate_closure(
 
 // ==================== Scope & Ancestry Helpers ====================
 
-std::shared_ptr<const RevSvcStore::RevisionScope> RevSvcStore::load_revision_scope(
+std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nodes(
     RepoState& st,
     const std::string& repo_id,
     const ObjectId& rev_id) {
-    if (auto it = st.scope_cache.find(rev_id); it != st.scope_cache.end()) {
-        st.scope_lru.splice(st.scope_lru.begin(), st.scope_lru, it->second.lru_it);
-        return it->second.scope;
+    {
+        std::lock_guard lock(st.mu);
+        if (auto it = st.inv_node_cache.find(rev_id); it != st.inv_node_cache.end()) {
+            st.inv_node_lru.splice(st.inv_node_lru.begin(), st.inv_node_lru, it->second.lru_it);
+            return it->second.ids;
+        }
     }
+    // Load and verify only inventory tree topology OFF st.mu (never decoding leaf object lists).
     auto meta = read_json_file(revision_path(repo_id, rev_id));
     if (!meta || !meta->is_object()) {
         throw ApiError(404, "NOT_FOUND", "revision not found: " + rev_hex_encode(rev_id));
@@ -1020,12 +1024,85 @@ std::shared_ptr<const RevSvcStore::RevisionScope> RevSvcStore::load_revision_sco
     if (!root_opt) {
         throw ApiError(500, "INTEGRITY_ERROR", "corrupt inventory_root in revision metadata");
     }
-    auto scope = std::make_shared<RevisionScope>();
+    std::set<ObjectId> seen;
     std::vector<ObjectId> stack{*root_opt};
     while (!stack.empty()) {
         ObjectId nh = stack.back();
         stack.pop_back();
-        if (!scope->inv_nodes.insert(nh).second) continue;
+        if (!seen.insert(nh).second) continue;
+        auto raw = read_file_bytes(inventory_path(repo_id, nh));
+        if (!raw) {
+            throw ApiError(500, "INTEGRITY_ERROR", "missing inventory node " + rev_hex_encode(nh));
+        }
+        if (raw->size() < 26 || std::memcmp(raw->data(), "FFIN0001", 8) != 0) {
+            throw ApiError(500, "INTEGRITY_ERROR", "corrupt inventory node header");
+        }
+        // Kind 0 = leaf (no child nodes to traverse); Kind 1 = branch (decode child hashes).
+        if ((*raw)[8] == 0) {
+            if (rev_inventory_node_hash(*raw) != nh) {
+                throw ApiError(500, "INTEGRITY_ERROR", "inventory leaf node hash mismatch");
+            }
+        } else {
+            auto ver = rev_decode_and_verify_inventory_node(*raw, nh);
+            if (!ver.ok) {
+                throw ApiError(500, "INTEGRITY_ERROR", "corrupt inventory node: " + ver.error);
+            }
+            for (const auto& ch : ver.node.child_hashes) stack.push_back(ch);
+        }
+    }
+    auto nodes = std::make_shared<SortedIdList>(seen.begin(), seen.end());
+
+    const size_t max_revs = cfg_.max_inv_node_cache_revisions;
+    if (max_revs > 0) {
+        std::lock_guard lock(st.mu);
+        if (auto it = st.inv_node_cache.find(rev_id); it != st.inv_node_cache.end()) {
+            st.inv_node_lru.splice(st.inv_node_lru.begin(), st.inv_node_lru, it->second.lru_it);
+            return it->second.ids;
+        }
+        while (!st.inv_node_lru.empty() && st.inv_node_cache.size() >= max_revs) {
+            ObjectId victim = st.inv_node_lru.back();
+            st.inv_node_lru.pop_back();
+            st.inv_node_cache.erase(victim);
+        }
+        st.inv_node_lru.push_front(rev_id);
+        st.inv_node_cache.emplace(rev_id, IdListCacheEntry{nodes, st.inv_node_lru.begin(), nodes->size()});
+    }
+    return nodes;
+}
+
+std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_object_scope(
+    RepoState& st,
+    const std::string& repo_id,
+    const ObjectId& rev_id) {
+    {
+        std::lock_guard lock(st.mu);
+        if (auto it = st.scope_cache.find(rev_id); it != st.scope_cache.end()) {
+            st.scope_lru.splice(st.scope_lru.begin(), st.scope_lru, it->second.lru_it);
+            return it->second.ids;
+        }
+    }
+    // Load and verify full closure object IDs OFF st.mu so large inventories never block unrelated repo ops.
+    auto meta = read_json_file(revision_path(repo_id, rev_id));
+    if (!meta || !meta->is_object()) {
+        throw ApiError(404, "NOT_FOUND", "revision not found: " + rev_hex_encode(rev_id));
+    }
+    auto root_opt = rev_hex_decode_32(meta->as_object().at("inventory_root").as_string());
+    if (!root_opt) {
+        throw ApiError(500, "INTEGRITY_ERROR", "corrupt inventory_root in revision metadata");
+    }
+    auto objs = std::make_shared<SortedIdList>();
+    if (auto cit = meta->as_object().find("object_count");
+        cit != meta->as_object().end() && cit->second.is_string()) {
+        if (auto cnt = rev_parse_u64_string(cit->second.as_string()); cnt && *cnt <= 4 * 1024 * 1024) {
+            objs->reserve(static_cast<size_t>(*cnt));
+        }
+    }
+    std::set<ObjectId> seen_nodes;
+    std::vector<ObjectId> stack{*root_opt};
+    while (!stack.empty()) {
+        ObjectId nh = stack.back();
+        stack.pop_back();
+        if (!seen_nodes.insert(nh).second) continue;
         auto raw = read_file_bytes(inventory_path(repo_id, nh));
         if (!raw) {
             throw ApiError(500, "INTEGRITY_ERROR", "missing inventory node " + rev_hex_encode(nh));
@@ -1037,14 +1114,22 @@ std::shared_ptr<const RevSvcStore::RevisionScope> RevSvcStore::load_revision_sco
         if (ver.node.is_branch) {
             for (const auto& ch : ver.node.child_hashes) stack.push_back(ch);
         } else {
-            for (const auto& e : ver.node.entries) scope->objects.insert(e.object_id);
+            for (const auto& e : ver.node.entries) objs->push_back(e.object_id);
         }
     }
+    std::sort(objs->begin(), objs->end());
+    objs->erase(std::unique(objs->begin(), objs->end()), objs->end());
 
-    const size_t entry_count = scope->objects.size() + scope->inv_nodes.size();
+    const size_t entry_count = objs->size();
     const size_t max_revs = cfg_.max_scope_cache_revisions;
     const size_t max_entries = cfg_.max_scope_cache_entries;
-    if (max_revs > 0 && max_entries > 0 && entry_count <= max_entries) {
+    constexpr size_t kMaxSingleOversizedEntries = 4 * 1024 * 1024;
+    if (max_revs > 0 && max_entries > 0 && entry_count <= std::max(max_entries, kMaxSingleOversizedEntries)) {
+        std::lock_guard lock(st.mu);
+        if (auto it = st.scope_cache.find(rev_id); it != st.scope_cache.end()) {
+            st.scope_lru.splice(st.scope_lru.begin(), st.scope_lru, it->second.lru_it);
+            return it->second.ids;
+        }
         while (!st.scope_lru.empty() &&
                (st.scope_cache.size() >= max_revs || st.scope_cache_entries + entry_count > max_entries)) {
             ObjectId victim = st.scope_lru.back();
@@ -1055,11 +1140,15 @@ std::shared_ptr<const RevSvcStore::RevisionScope> RevSvcStore::load_revision_sco
                 st.scope_cache.erase(vit);
             }
         }
-        st.scope_lru.push_front(rev_id);
-        st.scope_cache.emplace(rev_id, ScopeCacheEntry{scope, st.scope_lru.begin(), entry_count});
-        st.scope_cache_entries += entry_count;
+        // Always retain at least the single active revision (evicting all others if oversized)
+        // so streaming a >262k-object revision does not rebuild its object list on every batch-get.
+        if (entry_count <= max_entries || st.scope_cache.empty()) {
+            st.scope_lru.push_front(rev_id);
+            st.scope_cache.emplace(rev_id, IdListCacheEntry{objs, st.scope_lru.begin(), entry_count});
+            st.scope_cache_entries += entry_count;
+        }
     }
-    return scope;
+    return objs;
 }
 
 bool RevSvcStore::is_ancestor(const std::string& repo_id,
@@ -2197,9 +2286,8 @@ Bytes RevSvcStore::get_inventory_node(const std::string& repo_id,
         throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id or node_hash");
     }
     auto st = repo_state(repo_id);
-    std::lock_guard lock(st->mu);
-    auto scope = load_revision_scope(*st, repo_id, *rev_id);
-    if (!scope->inv_nodes.contains(*node_id)) {
+    auto inv_nodes = load_inventory_nodes(*st, repo_id, *rev_id);
+    if (!std::binary_search(inv_nodes->begin(), inv_nodes->end(), *node_id)) {
         throw ApiError(403, "OBJECT_NOT_IN_SCOPE",
                        "inventory node does not belong to revision " + rev_hex);
     }
@@ -2247,7 +2335,6 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
     }
 
     auto st = repo_state(repo_id);
-    std::lock_guard lock(st->mu);
 
     std::string scope_kind;
     std::string scope_id;
@@ -2256,6 +2343,7 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
         if (!so.at("pin_id").is_string()) throw ApiError(400, "INVALID_ARGUMENT", "invalid pin_id");
         scope_kind = "pin";
         scope_id = so.at("pin_id").as_string();
+        std::lock_guard lock(st->mu);
         auto pj = read_json_file(pin_path(repo_id, scope_id));
         if (!pj || !pj->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
         auto po = pj->as_object();
@@ -2282,10 +2370,10 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
         scope_revs.push_back(*h);
     }
 
-    std::vector<std::shared_ptr<const RevisionScope>> scopes;
+    std::vector<std::shared_ptr<const SortedIdList>> scopes;
     scopes.reserve(scope_revs.size());
     for (const auto& r : scope_revs) {
-        scopes.push_back(load_revision_scope(*st, repo_id, r));
+        scopes.push_back(load_object_scope(*st, repo_id, r));
     }
 
     // Strict per-scope membership check: reject any object not belonging to authorized revision closure(s).
@@ -2295,7 +2383,7 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
     for (const auto& oid : req_ids) {
         bool in_scope = false;
         for (const auto& sc : scopes) {
-            if (sc->objects.contains(oid)) {
+            if (std::binary_search(sc->begin(), sc->end(), oid)) {
                 in_scope = true;
                 break;
             }

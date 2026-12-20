@@ -54,6 +54,7 @@ struct StoreConfig {
     size_t max_ref_views_per_repo = 256;
     size_t max_scope_cache_revisions = 32;
     size_t max_scope_cache_entries = 262144;
+    size_t max_inv_node_cache_revisions = 128;
     size_t inventory_leaf_limit = kRevMaxInventoryLeafEntries;
 };
 
@@ -192,13 +193,10 @@ public:
     RevJson delete_pin(const std::string& repo_id, const std::string& pin_id);
 
 private:
-    struct RevisionScope {
-        std::set<ObjectId> objects;
-        std::set<ObjectId> inv_nodes;
-    };
+    using SortedIdList = std::vector<ObjectId>;
 
-    struct ScopeCacheEntry {
-        std::shared_ptr<const RevisionScope> scope;
+    struct IdListCacheEntry {
+        std::shared_ptr<const SortedIdList> ids;
         std::list<ObjectId>::iterator lru_it;
         size_t entry_count = 0;
     };
@@ -212,9 +210,12 @@ private:
 
     struct RepoState {
         std::mutex mu;
-        // Bounded LRU cache of revision closure object sets & inventory node hash sets (reloaded lazily from FFIN0001).
+        // Dedicated lightweight bounded LRU cache of inventory node hashes per revision (for GET inventory).
+        std::list<ObjectId> inv_node_lru;
+        std::map<ObjectId, IdListCacheEntry> inv_node_cache;
+        // Bounded LRU cache of flat sorted closure object IDs per revision (for objects:batch-get).
         std::list<ObjectId> scope_lru;
-        std::map<ObjectId, ScopeCacheEntry> scope_cache;
+        std::map<ObjectId, IdListCacheEntry> scope_cache;
         size_t scope_cache_entries = 0;
         // Ephemeral fixed-name snapshot views for paginated GET /refs (cleared on restart/expiry).
         std::map<std::string, RefListView> ref_views;
@@ -277,9 +278,12 @@ private:
                           const StoredResponse& resp) const;
 
     bool is_revision_verified(const std::string& repo_id, const ObjectId& rev_id) const;
-    std::shared_ptr<const RevisionScope> load_revision_scope(RepoState& st,
+    std::shared_ptr<const SortedIdList> load_inventory_nodes(RepoState& st,
                                                              const std::string& repo_id,
                                                              const ObjectId& rev_id);
+    std::shared_ptr<const SortedIdList> load_object_scope(RepoState& st,
+                                                          const std::string& repo_id,
+                                                          const ObjectId& rev_id);
     bool is_ancestor(const std::string& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
 };
 

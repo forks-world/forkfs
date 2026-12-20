@@ -816,6 +816,24 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
                   "fenced-ref reflog has exactly one generation-1 entry");
         }
     }
+
+    // Oversized revision (> max_scope_cache_entries) MUST still serve inventory nodes via the
+    // separate lightweight inv_node_cache and retain the single active oversized object scope!
+    {
+        StoreConfig tiny_entries = cfg;
+        tiny_entries.max_scope_cache_revisions = 4;
+        tiny_entries.max_scope_cache_entries = 1; // smaller than rev_b's closure
+        RevSvcStore ov_store(tiny_entries);
+        auto m_b = ov_store.get_revision_meta(repo_id, rev_hex_encode(rev_b)).as_object();
+        std::string root_hex = m_b.at("inventory_root").as_string();
+        auto inv_bytes = ov_store.get_inventory_node(repo_id, rev_hex_encode(rev_b), root_hex);
+        check(!inv_bytes.empty(), "get_inventory_node succeeds via lightweight inv_node_cache when entries exceed budget");
+        RevJson::Object bg;
+        bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_b)}};
+        bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
+        check(!ov_store.batch_get_objects(repo_id, RevJson(std::move(bg))).empty(),
+              "batch_get_objects succeeds for single active oversized revision");
+    }
 }
 
 } // namespace
