@@ -66,8 +66,68 @@ std::string bytes_to_str(const Bytes& b) {
     return std::string(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
+std::string encode_tuple_key(std::string_view a, std::string_view b, std::string_view c) {
+    std::string out;
+    out.reserve(a.size() + b.size() + c.size() + 32);
+    out += std::to_string(a.size());
+    out.push_back(':');
+    out.append(a);
+    out.push_back('|');
+    out += std::to_string(b.size());
+    out.push_back(':');
+    out.append(b);
+    out.push_back('|');
+    out += std::to_string(c.size());
+    out.push_back(':');
+    out.append(c);
+    return out;
+}
+
+void fsync_dir(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
+    int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) {
+        throw ApiError(500, "INTEGRITY_ERROR",
+                       "failed opening directory for fsync: " + std::string(std::strerror(errno)));
+    }
+    int r = 0;
+    do {
+        r = ::fsync(dfd);
+    } while (r < 0 && errno == EINTR);
+    int e = errno;
+    ::close(dfd);
+    if (r < 0) {
+        throw ApiError(500, "INTEGRITY_ERROR", "directory fsync failed: " + std::string(std::strerror(e)));
+    }
+}
+
+void create_directories_durable(const std::filesystem::path& dir) {
+    if (dir.empty()) return;
+    std::error_code ec;
+    if (std::filesystem::exists(dir, ec)) return;
+
+    std::vector<std::filesystem::path> missing;
+    std::filesystem::path cur = dir;
+    while (!cur.empty() && !std::filesystem::exists(cur, ec)) {
+        missing.push_back(cur);
+        std::filesystem::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = std::move(parent);
+    }
+    if (!std::filesystem::create_directories(dir, ec) && ec) {
+        throw ApiError(500, "INTEGRITY_ERROR", "create_directories failed: " + ec.message());
+    }
+    // Sync each newly created directory and the existing parent that received the topmost new entry.
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        if (!it->parent_path().empty() && std::filesystem::exists(it->parent_path(), ec)) {
+            fsync_dir(it->parent_path());
+        }
+        fsync_dir(*it);
+    }
+}
+
 void atomic_write_bytes(const std::filesystem::path& path, const unsigned char* data, size_t len) {
-    std::filesystem::create_directories(path.parent_path());
+    create_directories_durable(path.parent_path());
     std::filesystem::path tmp = path;
     tmp += ".tmp." + rev_random_hex(8);
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -101,6 +161,7 @@ void atomic_write_bytes(const std::filesystem::path& path, const unsigned char* 
         std::filesystem::remove(tmp, ec);
         throw ApiError(500, "INTEGRITY_ERROR", "atomic rename failed: " + ec.message());
     }
+    fsync_dir(path.parent_path());
 }
 
 void atomic_write_bytes(const std::filesystem::path& path, const Bytes& b) {
@@ -127,7 +188,9 @@ std::optional<Bytes> read_file_bytes(const std::filesystem::path& path) {
 }
 
 void append_line_durable(const std::filesystem::path& path, std::string_view line) {
-    std::filesystem::create_directories(path.parent_path());
+    create_directories_durable(path.parent_path());
+    std::error_code ec;
+    bool existed = std::filesystem::exists(path, ec);
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) {
         throw ApiError(500, "INTEGRITY_ERROR", "failed opening log file: " + std::string(std::strerror(errno)));
@@ -143,8 +206,15 @@ void append_line_durable(const std::filesystem::path& path, std::string_view lin
         }
         off += static_cast<size_t>(w);
     }
-    (void)::fsync(fd);
+    if (::fsync(fd) != 0) {
+        int e = errno;
+        ::close(fd);
+        throw ApiError(500, "INTEGRITY_ERROR", "log fsync failed: " + std::string(std::strerror(e)));
+    }
     ::close(fd);
+    if (!existed) {
+        fsync_dir(path.parent_path());
+    }
 }
 
 void require_json_object(const RevJson& v, const std::string& ctx) {
@@ -363,7 +433,8 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
         throw std::invalid_argument("RevSvcStore requires non-empty data_dir");
     }
     if (!cfg_.read_only) {
-        std::filesystem::create_directories(cfg_.data_dir / "repos");
+        create_directories_durable(cfg_.data_dir / "repos");
+        recover_pending_transactions();
     }
 }
 
@@ -432,7 +503,7 @@ std::filesystem::path RevSvcStore::receipt_req_path(const std::string& repo_id,
                                                     const std::string& principal_id,
                                                     const std::string& ref_name,
                                                     const std::string& request_id) const {
-    std::string key = principal_id + "\0" + ref_name + "\0" + request_id;
+    std::string key = encode_tuple_key(principal_id, ref_name, request_id);
     std::string h = rev_hex_encode(rev_sha256(key));
     return repo_dir(repo_id) / "receipts" / "by_req" / (h + ".json");
 }
@@ -441,9 +512,101 @@ std::filesystem::path RevSvcStore::idempotency_path(const std::string& repo_id,
                                                     const std::string& principal_id,
                                                     const std::string& scope_key,
                                                     const std::string& idempotency_key) const {
-    std::string key = principal_id + "\0" + scope_key + "\0" + idempotency_key;
+    std::string key = encode_tuple_key(principal_id, scope_key, idempotency_key);
     std::string h = rev_hex_encode(rev_sha256(key));
     return repo_dir(repo_id) / "idempotency" / h.substr(0, 2) / (h + ".json");
+}
+
+std::filesystem::path RevSvcStore::tx_dir(const std::string& repo_id) const {
+    return repo_dir(repo_id) / "tx";
+}
+
+void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const {
+    const std::string& ref_name = tx.at("ref_name").as_string();
+    const std::string& principal_id = tx.at("principal_id").as_string();
+    const std::string& scope_key = tx.at("scope_key").as_string();
+    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
+    const std::string& request_hash = tx.at("request_hash").as_string();
+    const std::string& receipt_id = tx.at("receipt_id").as_string();
+    const RevJson& ref_j = tx.at("ref");
+    const RevJson& rcpt_j = tx.at("receipt");
+    const RevJson& log_entry_j = tx.at("log_entry");
+    const std::string& resp_body_str = tx.at("response_body").as_string();
+
+    // 1. Receipts (idempotent atomic overwrites)
+    write_json_file(receipt_id_path(repo_id, receipt_id), rcpt_j);
+    write_json_file(receipt_req_path(repo_id, principal_id, ref_name, idempotency_key), rcpt_j);
+
+    // 2. Reflog (idempotent append: skip if receipt_id already present in reflog)
+    auto lp = reflog_path(repo_id, ref_name);
+    bool already_logged = false;
+    {
+        std::ifstream in(lp);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            auto p = rev_parse_json_strict(line);
+            if (p.ok && p.value.is_object()) {
+                auto rit = p.value.as_object().find("receipt_id");
+                if (rit != p.value.as_object().end() && rit->second.is_string() &&
+                    rit->second.as_string() == receipt_id) {
+                    already_logged = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!already_logged) {
+        append_line_durable(lp, rev_serialize_json(log_entry_j) + "\n");
+    }
+
+    // 3. Ref head (monotonic: do not regress if a newer generation already landed)
+    uint64_t tx_gen = rev_parse_u64_string(ref_j.as_object().at("generation").as_string()).value_or(0);
+    bool should_write_ref = true;
+    if (auto cur = read_json_file(ref_path(repo_id, ref_name)); cur && cur->is_object()) {
+        uint64_t cur_gen = rev_parse_u64_string(cur->as_object().at("generation").as_string()).value_or(0);
+        if (cur_gen >= tx_gen) should_write_ref = false;
+    }
+    if (should_write_ref) {
+        write_json_file(ref_path(repo_id, ref_name), ref_j);
+    }
+
+    // 4. Idempotency replay record
+    StoredResponse resp;
+    resp.http_status = 200;
+    resp.content_type = "application/json";
+    resp.body = str_to_bytes(resp_body_str);
+    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
+}
+
+void RevSvcStore::recover_pending_transactions() {
+    auto repos_root = cfg_.data_dir / "repos";
+    std::error_code ec;
+    if (!std::filesystem::exists(repos_root, ec)) return;
+    for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
+        if (!rent.is_directory()) continue;
+        std::string repo_id = rent.path().filename().string();
+        auto tdir = tx_dir(repo_id);
+        if (!std::filesystem::exists(tdir, ec)) continue;
+        std::vector<std::filesystem::path> tx_files;
+        for (const auto& tent : std::filesystem::directory_iterator(tdir, ec)) {
+            if (tent.is_regular_file() && tent.path().extension() == ".json") {
+                tx_files.push_back(tent.path());
+            }
+        }
+        std::sort(tx_files.begin(), tx_files.end());
+        for (const auto& tf : tx_files) {
+            auto tx_j = read_json_file(tf);
+            if (!tx_j || !tx_j->is_object()) continue;
+            const auto& txo = tx_j->as_object();
+            auto kind_it = txo.find("kind");
+            if (kind_it != txo.end() && kind_it->second.is_string() && kind_it->second.as_string() == "cas") {
+                apply_cas_tx(repo_id, txo);
+            }
+            std::filesystem::remove(tf, ec);
+            fsync_dir(tdir);
+        }
+    }
 }
 
 std::optional<Bytes> RevSvcStore::read_committed_object(const std::string& repo_id, const ObjectId& oid) const {
@@ -1142,21 +1305,41 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
 
     RevJson ref_j(std::move(ref_obj));
     RevJson rcpt_j(std::move(rcpt_obj));
-
-    write_json_file(receipt_id_path(repo_id, receipt_id), rcpt_j);
-    write_json_file(receipt_req_path(repo_id, principal_id, ref_name, idempotency_key), rcpt_j);
-    append_line_durable(reflog_path(repo_id, ref_name), rev_serialize_json(RevJson(std::move(log_entry))) + "\n");
-    write_json_file(ref_path(repo_id, ref_name), ref_j);
+    RevJson log_j(std::move(log_entry));
 
     RevJson::Object resp_obj;
-    resp_obj["ref"] = std::move(ref_j);
-    resp_obj["receipt"] = std::move(rcpt_j);
+    resp_obj["ref"] = ref_j;
+    resp_obj["receipt"] = rcpt_j;
+    std::string resp_body_str = rev_serialize_json(RevJson(std::move(resp_obj)));
+
+    // Commit CAS intent atomically to tx/ before applying ref, receipts, reflog, and idempotency;
+    // startup recovery replays any surviving tx/ record idempotently on crash.
+    RevJson::Object tx_obj;
+    tx_obj["kind"] = "cas";
+    tx_obj["ref_name"] = ref_name;
+    tx_obj["principal_id"] = principal_id;
+    tx_obj["scope_key"] = scope_key;
+    tx_obj["idempotency_key"] = idempotency_key;
+    tx_obj["request_hash"] = req_hash;
+    tx_obj["receipt_id"] = receipt_id;
+    tx_obj["ref"] = ref_j;
+    tx_obj["receipt"] = rcpt_j;
+    tx_obj["log_entry"] = log_j;
+
+    tx_obj["response_body"] = resp_body_str;
+
+    auto tdir = tx_dir(repo_id);
+    auto tfile = tdir / (std::to_string(new_gen) + "_" + receipt_id + ".json");
+    write_json_file(tfile, RevJson(tx_obj));
+    apply_cas_tx(repo_id, tx_obj);
+    std::error_code ec;
+    std::filesystem::remove(tfile, ec);
+    fsync_dir(tdir);
 
     StoredResponse resp;
     resp.http_status = 200;
     resp.content_type = "application/json";
-    resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(resp_obj))));
-    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    resp.body = str_to_bytes(resp_body_str);
     return resp;
 }
 

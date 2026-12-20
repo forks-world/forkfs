@@ -214,6 +214,10 @@ private:
                                            const std::string& principal_id,
                                            const std::string& scope_key,
                                            const std::string& idempotency_key) const;
+    std::filesystem::path tx_dir(const std::string& repo_id) const;
+
+    void apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const;
+    void recover_pending_transactions();
 
     std::optional<Bytes> read_committed_object(const std::string& repo_id, const ObjectId& oid) const;
     void write_committed_object(const std::string& repo_id, const ObjectId& oid, const Bytes& payload) const;

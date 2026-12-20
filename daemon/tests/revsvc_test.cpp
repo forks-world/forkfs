@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <string>
@@ -445,6 +446,94 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         auto rcpt = reopened.get_receipt_by_request(repo_id, "bob", "main", "ik-cas-1");
         check(rcpt.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b),
               "receipt by request_id survives store restart");
+
+        // Delimiter collision regression: (bob, "delim", "abc") vs (bob, "delima", "bc") MUST NOT collide!
+        RevJson::Object cas_d1;
+        cas_d1["revision_id"] = rev_hex_encode(rev_a);
+        cas_d1["expected_generation"] = nullptr;
+        auto r_d1 = reopened.cas_ref(repo_id, "bob", "delim", "abc", RevJson(cas_d1));
+        RevJson::Object cas_d2;
+        cas_d2["revision_id"] = rev_hex_encode(rev_b);
+        cas_d2["expected_generation"] = nullptr;
+        auto r_d2 = reopened.cas_ref(repo_id, "bob", "delima", "bc", RevJson(cas_d2));
+        check(r_d1.http_status == 200 && r_d2.http_status == 200, "distinct refs created");
+        auto rc_d1 = reopened.get_receipt_by_request(repo_id, "bob", "delim", "abc");
+        auto rc_d2 = reopened.get_receipt_by_request(repo_id, "bob", "delima", "bc");
+        check(rc_d1.as_object().at("revision_id").as_string() == rev_hex_encode(rev_a) &&
+                  rc_d2.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b),
+              "receipt lookup keys use unambiguous delimiters without concatenation collision");
+
+        // Crash recovery regression: plant an uncommitted WAL tx/ record for a new ref and reopen store.
+        auto tdir = cfg.data_dir / "repos" / repo_id / "tx";
+        std::filesystem::create_directories(tdir);
+        RevJson::Object rec_ref;
+        rec_ref["name"] = "recovered-ref";
+        rec_ref["revision_id"] = rev_hex_encode(rev_a);
+        rec_ref["manifest_id"] = std::string(64, 'a');
+        rec_ref["generation"] = "1";
+        rec_ref["updated_at"] = "2026-12-20T00:00:00Z";
+        rec_ref["publisher"] = "bob";
+        rec_ref["durability"] = "service-committed";
+        RevJson::Object rec_rcpt;
+        rec_rcpt["receipt_id"] = "rcpt_recovered_01";
+        rec_rcpt["request_id"] = "ik-recovered-01";
+        rec_rcpt["repository_id"] = repo_id;
+        rec_rcpt["ref"] = "recovered-ref";
+        rec_rcpt["revision_id"] = rev_hex_encode(rev_a);
+        rec_rcpt["manifest_id"] = std::string(64, 'a');
+        rec_rcpt["inventory_root"] = std::string(64, 'b');
+        rec_rcpt["generation"] = "1";
+        rec_rcpt["durability"] = "service-committed";
+        rec_rcpt["committed_at"] = "2026-12-20T00:00:00Z";
+        rec_rcpt["retention_expires_at"] = nullptr;
+        RevJson::Object rec_log;
+        rec_log["generation"] = "1";
+        rec_log["action"] = "cas";
+        rec_log["revision_id"] = rev_hex_encode(rev_a);
+        rec_log["manifest_id"] = std::string(64, 'a');
+        rec_log["previous_revision_id"] = nullptr;
+        rec_log["publisher"] = "bob";
+        rec_log["timestamp"] = "2026-12-20T00:00:00Z";
+        rec_log["receipt_id"] = "rcpt_recovered_01";
+        RevJson::Object rec_resp;
+        rec_resp["ref"] = RevJson(rec_ref);
+        rec_resp["receipt"] = RevJson(rec_rcpt);
+        std::string rec_resp_str = rev_serialize_json(RevJson(std::move(rec_resp)));
+        RevJson::Object cas_req_body;
+        cas_req_body["revision_id"] = rev_hex_encode(rev_a);
+        cas_req_body["expected_generation"] = nullptr;
+        std::string rec_req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(RevJson(cas_req_body))));
+
+        RevJson::Object tx;
+        tx["kind"] = "cas";
+        tx["ref_name"] = "recovered-ref";
+        tx["principal_id"] = "bob";
+        tx["scope_key"] = "POST:/refs/recovered-ref:cas";
+        tx["idempotency_key"] = "ik-recovered-01";
+        tx["request_hash"] = rec_req_hash;
+        tx["receipt_id"] = "rcpt_recovered_01";
+        tx["ref"] = RevJson(std::move(rec_ref));
+        tx["receipt"] = RevJson(std::move(rec_rcpt));
+        tx["log_entry"] = RevJson(std::move(rec_log));
+        tx["response_body"] = rec_resp_str;
+        {
+            std::ofstream out(tdir / "1_rcpt_recovered_01.json", std::ios::binary);
+            std::string s = rev_serialize_json(RevJson(std::move(tx)));
+            out.write(s.data(), static_cast<std::streamsize>(s.size()));
+        }
+
+        RevSvcStore recovered(cfg);
+        check(!std::filesystem::exists(tdir / "1_rcpt_recovered_01.json"),
+              "startup recovery cleaned up applied WAL tx file");
+        auto rr = recovered.get_ref(repo_id, "recovered-ref", "");
+        check(rr.as_object().at("generation").as_string() == "1", "recovered ref installed");
+        auto rrcpt = recovered.get_receipt_by_request(repo_id, "bob", "recovered-ref", "ik-recovered-01");
+        check(rrcpt.as_object().at("receipt_id").as_string() == "rcpt_recovered_01", "recovered receipt installed");
+        auto replay = recovered.cas_ref(repo_id, "bob", "recovered-ref", "ik-recovered-01", RevJson(cas_req_body));
+        check(std::string(replay.body.begin(), replay.body.end()) == rec_resp_str,
+              "recovered idempotency record replays original response instead of REF_CONFLICT");
+        auto rlog = recovered.get_reflog(repo_id, "recovered-ref", "", "", "", 10);
+        check(rlog.as_object().at("items").as_array().size() == 1, "recovered reflog has exactly 1 entry");
     }
 }
 
