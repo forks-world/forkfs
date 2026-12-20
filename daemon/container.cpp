@@ -597,4 +597,89 @@ std::vector<RemoteProfile> Container::list_remotes() const {
     }
     return out;
 }
+
+namespace {
+void validate_record_id(const std::string& id, const char* kind) {
+    require(!id.empty() && id.size() <= 128 && id != "." && id != ".." &&
+            std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+            }),
+            kind);
+}
+
+std::string decode_tagged_json(const std::vector<unsigned char>& raw, std::string_view magic, const char* err) {
+    std::string s(raw.begin(), raw.end());
+    require(s.size() > magic.size() && s.starts_with(magic), err);
+    return s.substr(magic.size());
+}
+} // namespace
+
+void Container::put_publish_job(const std::string& job_id, const std::string& json_payload) {
+    validate_record_id(job_id, "invalid publish job id");
+    require(!json_payload.empty() && json_payload.size() <= 65536, "publish job payload out of bounds");
+    const std::string encoded = "FFPJB001\n" + json_payload;
+    std::vector<unsigned char> payload(encoded.begin(), encoded.end());
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    std::lock_guard lock(mutex_);
+    journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
+}
+
+std::optional<std::string> Container::get_publish_job(const std::string& job_id) const {
+    validate_record_id(job_id, "invalid publish job id");
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    std::lock_guard lock(mutex_);
+    if (!journal_->contains(key)) return std::nullopt;
+    return decode_tagged_json(journal_->get(key), "FFPJB001\n", "corrupt publish job record");
+}
+
+std::vector<std::pair<std::string, std::string>> Container::list_publish_jobs() const {
+    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_job/";
+    std::lock_guard lock(mutex_);
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& key : journal_->keys(pfx)) {
+        std::string id = key.substr(pfx.size());
+        validate_record_id(id, "corrupt publish job key");
+        out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFPJB001\n", "corrupt publish job record"));
+    }
+    return out;
+}
+
+void Container::delete_publish_job(const std::string& job_id) {
+    validate_record_id(job_id, "invalid publish job id");
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    std::lock_guard lock(mutex_);
+    if (!journal_->contains(key)) return;
+    journal_->transact(journal_->sequence(), {{key, std::nullopt}});
+}
+
+void Container::put_publish_receipt(const std::string& receipt_id, const std::string& json_payload) {
+    validate_record_id(receipt_id, "invalid publish receipt id");
+    require(!json_payload.empty() && json_payload.size() <= 65536, "publish receipt payload out of bounds");
+    const std::string encoded = "FFRCP001\n" + json_payload;
+    std::vector<unsigned char> payload(encoded.begin(), encoded.end());
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + receipt_id;
+    std::lock_guard lock(mutex_);
+    journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
+}
+
+std::optional<std::string> Container::get_publish_receipt(const std::string& receipt_id) const {
+    validate_record_id(receipt_id, "invalid publish receipt id");
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + receipt_id;
+    std::lock_guard lock(mutex_);
+    if (!journal_->contains(key)) return std::nullopt;
+    return decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record");
+}
+
+std::vector<std::pair<std::string, std::string>> Container::list_publish_receipts() const {
+    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_receipt/";
+    std::lock_guard lock(mutex_);
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& key : journal_->keys(pfx)) {
+        std::string id = key.substr(pfx.size());
+        validate_record_id(id, "corrupt publish receipt key");
+        out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record"));
+    }
+    return out;
+}
 }

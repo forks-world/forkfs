@@ -41,9 +41,32 @@ struct PublishOptions {
     std::string ref_name;          // target remote ref, e.g. "main" or "release/v1"
     std::optional<uint64_t> expected_generation;
     std::string idempotency_key;   // auto-generated if empty
+    std::string remote_name;       // optional named remote recorded on persisted publish_job
+};
+
+struct PublishJobRecord {
+    std::string job_id;
+    std::string state; // PINNED, UPLOADING, SERVER_VERIFIED, REMOTE_PUBLISHED, FAILED, CANCELLED
+    std::string endpoint;
+    std::string remote_name;
+    std::string repository_id;
+    std::string ref_name;
+    ObjectId revision_id{};
+    std::optional<uint64_t> expected_generation;
+    std::string idempotency_key;
+    std::string publish_pin_id;
+    std::string active_upload_id;
+    std::string receipt_id;
+    std::string last_error;
+    std::string created_at;
+    std::string updated_at;
+
+    RevJson to_json() const;
+    static PublishJobRecord from_json(const RevJson& v);
 };
 
 struct PublishResult {
+    std::string job_id;
     RefHead ref;
     PublishReceipt receipt;
     uint64_t uploaded_revisions = 0;
@@ -208,8 +231,15 @@ public:
     std::optional<int64_t> renew_pin_with_expiry(const std::string& pin_id, int64_t ttl_seconds = 0);
     std::optional<int64_t> renew_upload_with_expiry(const std::string& upload_id, int64_t lease_seconds = 0);
 
-    // End-to-end parent-first publish (acquires local PublishPinGuard during transfer).
+    // End-to-end parent-first publish (persists publish_job + local PublishPinGuard during transfer).
     PublishResult publish_revision(LocalRevisionProvider& local, const PublishOptions& opts);
+    // Resumes a persisted PINNED/UPLOADING/SERVER_VERIFIED/FAILED publish_job (with receipt reconciliation).
+    PublishResult resume_publish_job(LocalRevisionProvider& local, const std::string& job_id);
+    // Cancels a non-published job, optionally aborting its remote staging upload and releasing local publish_pin.
+    static PublishJobRecord cancel_publish_job(Container& container,
+                                               const std::string& job_id,
+                                               RemoteRevisionProvider* remote = nullptr);
+    void abort_upload(const std::string& upload_id);
 
     // End-to-end pull / hydrate with remote Pin + parent-first ancestor hydration + local verification.
     PullResult pull_revision(LocalRevisionProvider& local, const PullOptions& opts);

@@ -74,6 +74,18 @@ public:
     void remove_remote(const std::string& name);
     std::optional<RemoteProfile> get_remote(const std::string& name) const;
     std::vector<RemoteProfile> list_remotes() const;
+
+    // Persistent publish-job state records (`\0forkfs-history/publish_job/<job_id>`) and
+    // durable PublishReceipts (`\0forkfs-history/publish_receipt/<receipt_id>`).
+    // Never stores bearer tokens or credentials.
+    void put_publish_job(const std::string& job_id, const std::string& json_payload);
+    std::optional<std::string> get_publish_job(const std::string& job_id) const;
+    std::vector<std::pair<std::string, std::string>> list_publish_jobs() const;
+    void delete_publish_job(const std::string& job_id);
+
+    void put_publish_receipt(const std::string& receipt_id, const std::string& json_payload);
+    std::optional<std::string> get_publish_receipt(const std::string& receipt_id) const;
+    std::vector<std::pair<std::string, std::string>> list_publish_receipts() const;
 private:
     uint64_t metadata_prepare_ns_=0;
     friend class Namespace;
