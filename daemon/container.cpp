@@ -608,6 +608,57 @@ void validate_record_id(const std::string& id, const char* kind) {
             kind);
 }
 
+// Protocol OpaqueId (§1.2): 1..128 printable ASCII bytes (0x21..0x7e).
+void validate_opaque_id(const std::string& id, const char* kind) {
+    require(!id.empty() && id.size() <= 128 &&
+            std::all_of(id.begin(), id.end(), [](unsigned char c) {
+                return c >= 0x21 && c <= 0x7e;
+            }),
+            kind);
+}
+
+std::string encode_opaque_key(const std::string& id) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(id.size());
+    for (unsigned char c : id) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[c >> 4]);
+            out.push_back(kHex[c & 0x0f]);
+        }
+    }
+    return out;
+}
+
+std::string decode_opaque_key(const std::string& enc, const char* err) {
+    auto hex_val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(enc.size());
+    for (size_t i = 0; i < enc.size(); ++i) {
+        if (enc[i] == '%') {
+            require(i + 2 < enc.size(), err);
+            int hi = hex_val(enc[i + 1]);
+            int lo = hex_val(enc[i + 2]);
+            require(hi >= 0 && lo >= 0, err);
+            out.push_back(static_cast<char>((hi << 4) | lo));
+            i += 2;
+        } else {
+            out.push_back(enc[i]);
+        }
+    }
+    validate_opaque_id(out, err);
+    return out;
+}
+
 std::string decode_tagged_json(const std::vector<unsigned char>& raw, std::string_view magic, const char* err) {
     std::string s(raw.begin(), raw.end());
     require(s.size() > magic.size() && s.starts_with(magic), err);
@@ -634,10 +685,10 @@ void Container::commit_publish_job_transition(const std::string& job_id,
                          std::vector<unsigned char>(encoded.begin(), encoded.end())});
     }
     if (!receipt_id.empty()) {
-        validate_record_id(receipt_id, "invalid publish receipt id");
+        validate_opaque_id(receipt_id, "invalid publish receipt id");
         require(!receipt_json.empty() && receipt_json.size() <= 65536, "publish receipt payload out of bounds");
         const std::string encoded = "FFRCP001\n" + receipt_json;
-        batch.push_back({h + "publish_receipt/" + receipt_id,
+        batch.push_back({h + "publish_receipt/" + encode_opaque_key(receipt_id),
                          std::vector<unsigned char>(encoded.begin(), encoded.end())});
     }
     std::lock_guard lock(mutex_);
@@ -679,18 +730,18 @@ void Container::delete_publish_job(const std::string& job_id) {
 }
 
 void Container::put_publish_receipt(const std::string& receipt_id, const std::string& json_payload) {
-    validate_record_id(receipt_id, "invalid publish receipt id");
+    validate_opaque_id(receipt_id, "invalid publish receipt id");
     require(!json_payload.empty() && json_payload.size() <= 65536, "publish receipt payload out of bounds");
     const std::string encoded = "FFRCP001\n" + json_payload;
     std::vector<unsigned char> payload(encoded.begin(), encoded.end());
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + receipt_id;
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + encode_opaque_key(receipt_id);
     std::lock_guard lock(mutex_);
     journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
 }
 
 std::optional<std::string> Container::get_publish_receipt(const std::string& receipt_id) const {
-    validate_record_id(receipt_id, "invalid publish receipt id");
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + receipt_id;
+    validate_opaque_id(receipt_id, "invalid publish receipt id");
+    const std::string key = std::string("\0forkfs-history/", 16) + "publish_receipt/" + encode_opaque_key(receipt_id);
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return std::nullopt;
     return decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record");
@@ -701,8 +752,7 @@ std::vector<std::pair<std::string, std::string>> Container::list_publish_receipt
     std::lock_guard lock(mutex_);
     std::vector<std::pair<std::string, std::string>> out;
     for (const auto& key : journal_->keys(pfx)) {
-        std::string id = key.substr(pfx.size());
-        validate_record_id(id, "corrupt publish receipt key");
+        std::string id = decode_opaque_key(key.substr(pfx.size()), "corrupt publish receipt key");
         out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record"));
     }
     return out;

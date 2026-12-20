@@ -1049,8 +1049,16 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
         c.put_publish_job(sample.job_id, rev_serialize_json(sample.to_json()));
         c.put_publish_receipt("rcpt_sample_01", R"({"receipt_id":"rcpt_sample_01","ref":"main"})");
+        c.put_publish_receipt("receipt:123/abc+xyz=", R"({"receipt_id":"receipt:123/abc+xyz=","ref":"main"})");
         check(c.get_publish_job("job_sample_01").has_value(), "get_publish_job finds saved job");
         check(c.get_publish_receipt("rcpt_sample_01").has_value(), "get_publish_receipt finds saved receipt");
+        check(c.get_publish_receipt("receipt:123/abc+xyz=").has_value(),
+              "get_publish_receipt accepts protocol-valid opaque ASCII receipt IDs");
+        bool saw_opaque = false;
+        for (const auto& [rid, _] : c.list_publish_receipts()) {
+            if (rid == "receipt:123/abc+xyz=") saw_opaque = true;
+        }
+        check(saw_opaque, "list_publish_receipts decodes opaque ASCII receipt IDs");
     }
 
     // Reopen, GC, verify persistence
