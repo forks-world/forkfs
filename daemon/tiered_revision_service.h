@@ -102,6 +102,10 @@ private:
     void acquire_pin_unlocked(const std::vector<ObjectId>& revs,
                               const std::string& reason,
                               PinEntry& out);
+    void install_pin_entry(const ObjectId& rev_id, PinEntry pe, bool require_existing);
+    void schedule_pin_backoff(const ObjectId& rev_id,
+                              const std::string& expected_pin_id,
+                              const std::string& err);
     void renewal_loop();
     void release_all_pins_best_effort();
 

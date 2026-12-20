@@ -360,13 +360,16 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
               "status JSON reports tiered_remote_attached=true");
 
         // Re-pulling the same lazy revision under a second local label overwrites existing backing
-        // shards cleanly without duplicate root-key transaction errors!
+        // shards cleanly without duplicate root-key transaction errors AND releases the displaced pin!
+        int released_before_dup = pins_released.load();
         PullOptions dup_opts;
         dup_opts.ref_or_revision = "main";
         dup_opts.local_revision_name = "lazy-v2-dup";
         LazyPullResult lazy_dup = tiered->pull_lazy(dup_opts);
         check(lazy_dup.revision_id == rev2_id && lazy_dup.deferred_chunk_objects == 5,
               "re-pulling existing lazy revision under another local label succeeds");
+        check(pins_released.load() >= released_before_dup + 1,
+              "replacing existing revision pin releases displaced remote pin");
 
         // Verify pin_existing_and_find_missing protects an unreferenced local chunk across overlapping online GC!
         {
@@ -502,6 +505,21 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
         short_pin_and_401_renew.store(false);
         check(renew_calls.load() >= 1 && renew_calls.load() <= 2,
               "background pin renewal backed off after persistent 401 instead of spinning");
+
+        // 3c. Verify attach() while offline retries initial pin acquisition in the background once online!
+        offline.store(true);
+        int pins_before_offline_attach = pins_created.load();
+        auto tiered_rec = TieredRevisionService::create(bc, cfg, "origin");
+        tiered_rec->attach();
+        check(pins_created.load() == pins_before_offline_attach, "no pin acquired while offline");
+        offline.store(false);
+        // Backoff after 1 failed initial acquire is 2s; poll up to 3.5s for background recovery.
+        for (int i = 0; i < 35 && pins_created.load() == pins_before_offline_attach; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        check(pins_created.load() > pins_before_offline_attach,
+              "background renewal loop acquired missing pin once remote came back online");
+        tiered_rec->detach();
     }
 
     // 4. Stop server completely, reopen dst offline, verify ALL chunks & GC work 100% offline!

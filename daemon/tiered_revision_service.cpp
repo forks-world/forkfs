@@ -167,16 +167,14 @@ void TieredRevisionService::attach() {
     }
 
     // Best-effort initial pin acquisition (if remote is currently offline, attach still succeeds
-    // so cached reads work offline and uncached misses surface EIO cleanly on demand).
+    // so cached reads work offline, and renewal_loop retries pin acquisition with bounded backoff).
     for (const auto& rev_id : to_pin) {
         try {
             PinEntry pe;
             acquire_pin_unlocked({rev_id}, "fork_lazy", pe);
-            std::lock_guard lock(mu_);
-            rev_pins_[rev_id] = std::move(pe);
+            install_pin_entry(rev_id, std::move(pe), true);
         } catch (const std::exception& e) {
-            std::lock_guard lock(mu_);
-            last_error_ = e.what();
+            schedule_pin_backoff(rev_id, "", e.what());
         }
     }
 
@@ -231,15 +229,9 @@ void TieredRevisionService::refresh_backings() {
         try {
             PinEntry pe;
             acquire_pin_unlocked({rev_id}, "fork_lazy", pe);
-            std::lock_guard lock(mu_);
-            if (rev_pins_.contains(rev_id)) {
-                rev_pins_[rev_id] = std::move(pe);
-            } else if (!pe.pin_id.empty()) {
-                try { remote_.release_pin(pe.pin_id); } catch (...) {}
-            }
+            install_pin_entry(rev_id, std::move(pe), true);
         } catch (const std::exception& e) {
-            std::lock_guard lock(mu_);
-            last_error_ = e.what();
+            schedule_pin_backoff(rev_id, "", e.what());
         }
     }
     renew_cv_.notify_all();
@@ -281,6 +273,43 @@ void TieredRevisionService::release_all_pins_best_effort() {
     }
 }
 
+void TieredRevisionService::install_pin_entry(const ObjectId& rev_id,
+                                              PinEntry pe,
+                                              bool require_existing) {
+    std::string to_release;
+    {
+        std::lock_guard lock(mu_);
+        auto it = rev_pins_.find(rev_id);
+        if (require_existing && it == rev_pins_.end()) {
+            to_release = pe.pin_id;
+        } else {
+            if (it != rev_pins_.end() && !it->second.pin_id.empty() && it->second.pin_id != pe.pin_id) {
+                to_release = it->second.pin_id;
+            }
+            rev_pins_[rev_id] = std::move(pe);
+        }
+    }
+    if (!to_release.empty()) {
+        try {
+            remote_.release_pin(to_release);
+        } catch (...) {
+        }
+    }
+}
+
+void TieredRevisionService::schedule_pin_backoff(const ObjectId& rev_id,
+                                                 const std::string& expected_pin_id,
+                                                 const std::string& err) {
+    std::lock_guard lk(mu_);
+    last_error_ = err;
+    auto it = rev_pins_.find(rev_id);
+    if (it != rev_pins_.end() && it->second.pin_id == expected_pin_id) {
+        it->second.renew_failures = std::min<uint32_t>(it->second.renew_failures + 1, 6);
+        int64_t delay_s = std::min<int64_t>(1LL << it->second.renew_failures, 60LL);
+        it->second.next_renew = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
+    }
+}
+
 void TieredRevisionService::renewal_loop() {
     std::unique_lock lock(mu_);
     while (!stop_renew_) {
@@ -288,7 +317,7 @@ void TieredRevisionService::renewal_loop() {
         auto next_wake = now + std::chrono::seconds(5);
         std::vector<std::pair<ObjectId, std::string>> due;
         for (const auto& [rev_id, pe] : rev_pins_) {
-            if (pe.read_only_fallback || pe.pin_id.empty()) continue;
+            if (pe.read_only_fallback) continue;
             if (pe.next_renew <= now) {
                 due.emplace_back(rev_id, pe.pin_id);
             } else if (pe.next_renew < next_wake) {
@@ -300,17 +329,17 @@ void TieredRevisionService::renewal_loop() {
             continue;
         }
         lock.unlock();
-        auto schedule_backoff = [&](const ObjectId& rid, const std::string& expected_pid, const std::string& err) {
-            std::lock_guard lk(mu_);
-            last_error_ = err;
-            auto it = rev_pins_.find(rid);
-            if (it != rev_pins_.end() && it->second.pin_id == expected_pid) {
-                it->second.renew_failures = std::min<uint32_t>(it->second.renew_failures + 1, 6);
-                int64_t delay_s = std::min<int64_t>(1LL << it->second.renew_failures, 60LL);
-                it->second.next_renew = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
-            }
-        };
         for (const auto& [rev_id, pid] : due) {
+            if (pid.empty()) {
+                try {
+                    PinEntry fresh;
+                    acquire_pin_unlocked({rev_id}, "fork_lazy", fresh);
+                    install_pin_entry(rev_id, std::move(fresh), true);
+                } catch (const std::exception& re) {
+                    schedule_pin_backoff(rev_id, "", re.what());
+                }
+                continue;
+            }
             try {
                 ServiceLimits lim = remote_.negotiate_capabilities();
                 auto exp = remote_.renew_pin_with_expiry(pid);
@@ -325,16 +354,15 @@ void TieredRevisionService::renewal_loop() {
                     try {
                         PinEntry fresh;
                         acquire_pin_unlocked({rev_id}, "fork_lazy", fresh);
-                        std::lock_guard lk(mu_);
-                        rev_pins_[rev_id] = std::move(fresh);
+                        install_pin_entry(rev_id, std::move(fresh), true);
                     } catch (const std::exception& re) {
-                        schedule_backoff(rev_id, pid, re.what());
+                        schedule_pin_backoff(rev_id, pid, re.what());
                     }
                 } else {
-                    schedule_backoff(rev_id, pid, e.what());
+                    schedule_pin_backoff(rev_id, pid, e.what());
                 }
             } catch (const std::exception& e) {
-                schedule_backoff(rev_id, pid, e.what());
+                schedule_pin_backoff(rev_id, pid, e.what());
             }
         }
         lock.lock();
@@ -373,8 +401,7 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
             acquire_pin_unlocked({rev_id}, "fork_lazy", pe);
             pin_id = pe.pin_id;
             ro_fallback = pe.read_only_fallback;
-            std::lock_guard lock(mu_);
-            rev_pins_[rev_id] = std::move(pe);
+            install_pin_entry(rev_id, std::move(pe), false);
         } catch (const std::exception& e) {
             remote_errors_.fetch_add(1, std::memory_order_relaxed);
             {
@@ -401,8 +428,7 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
                     acquire_pin_unlocked({rev_id}, "fork_lazy", pe);
                     pin_id = pe.pin_id;
                     ro_fallback = pe.read_only_fallback;
-                    std::lock_guard lock(mu_);
-                    rev_pins_[rev_id] = std::move(pe);
+                    install_pin_entry(rev_id, std::move(pe), false);
                     continue;
                 } catch (...) {
                 }
@@ -725,16 +751,28 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         Namespace(container_).fork(opts.local_revision_name, opts.fork_world_name);
     }
 
-    // Register remote pin and object mapping in this TieredRevisionService if attached.
+    // Register remote pin and object mapping in this TieredRevisionService if attached,
+    // releasing any displaced previous pin off-lock.
+    std::string displaced_pin;
     {
         std::lock_guard lock(mu_);
         for (const auto& [oid, _] : deferred_objects) {
             object_to_revision_[oid] = target_rev;
         }
-        if (attached_) {
+        if (attached_ && !deferred_objects.empty()) {
+            if (auto it = rev_pins_.find(target_rev);
+                it != rev_pins_.end() && !it->second.pin_id.empty() && it->second.pin_id != pe.pin_id) {
+                displaced_pin = it->second.pin_id;
+            }
             rev_pins_[target_rev] = std::move(pe);
             keep_pin = true;
             renew_cv_.notify_all();
+        }
+    }
+    if (!displaced_pin.empty()) {
+        try {
+            remote_.release_pin(displaced_pin);
+        } catch (...) {
         }
     }
 
