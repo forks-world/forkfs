@@ -869,10 +869,11 @@ void Container::put_remote_backing(const std::string& revision_hex,
     const std::string shd_base = h + "remote_backing_shard/" + revision_hex + "/";
 
     std::lock_guard lock(mutex_);
-    // Clean any previous shards for this revision_hex first.
+    // Overwrite retained shard keys directly and delete only obsolete shards so no root key
+    // ever appears twice in a single LevelStore::transact() batch.
     auto old_shards = journal_->keys(shd_base);
+    std::set<std::string> written_shards;
     std::vector<Mutation> batch;
-    for (const auto& sk : old_shards) batch.push_back({sk, std::nullopt});
 
     std::string encoded_hdr = "FFRBAK01\n" + metadata_json;
     batch.push_back({hdr_key, std::vector<unsigned char>(encoded_hdr.begin(), encoded_hdr.end())});
@@ -893,7 +894,14 @@ void Container::put_remote_backing(const std::string& revision_hex,
             encode_le(sb.data() + pos + 32, items[i].second, 4);
             pos += 36;
         }
-        batch.push_back({shd_base + shard_index_str(shard_idx), std::move(sb)});
+        std::string sk = shd_base + shard_index_str(shard_idx);
+        written_shards.insert(sk);
+        batch.push_back({std::move(sk), std::move(sb)});
+    }
+    for (const auto& sk : old_shards) {
+        if (!written_shards.contains(sk)) {
+            batch.push_back({sk, std::nullopt});
+        }
     }
 
     // Commit in chunks bounded by BOTH mutation count (<= 1024) and cumulative payload bytes (<= 8 MiB,

@@ -300,6 +300,16 @@ void TieredRevisionService::renewal_loop() {
             continue;
         }
         lock.unlock();
+        auto schedule_backoff = [&](const ObjectId& rid, const std::string& expected_pid, const std::string& err) {
+            std::lock_guard lk(mu_);
+            last_error_ = err;
+            auto it = rev_pins_.find(rid);
+            if (it != rev_pins_.end() && it->second.pin_id == expected_pid) {
+                it->second.renew_failures = std::min<uint32_t>(it->second.renew_failures + 1, 6);
+                int64_t delay_s = std::min<int64_t>(1LL << it->second.renew_failures, 60LL);
+                it->second.next_renew = std::chrono::steady_clock::now() + std::chrono::seconds(delay_s);
+            }
+        };
         for (const auto& [rev_id, pid] : due) {
             try {
                 ServiceLimits lim = remote_.negotiate_capabilities();
@@ -307,6 +317,7 @@ void TieredRevisionService::renewal_loop() {
                 std::lock_guard lk(mu_);
                 auto it = rev_pins_.find(rev_id);
                 if (it != rev_pins_.end() && it->second.pin_id == pid) {
+                    it->second.renew_failures = 0;
                     it->second.next_renew = compute_next_renew(exp, lim.default_lease_seconds);
                 }
             } catch (const RevisionServiceError& e) {
@@ -317,16 +328,13 @@ void TieredRevisionService::renewal_loop() {
                         std::lock_guard lk(mu_);
                         rev_pins_[rev_id] = std::move(fresh);
                     } catch (const std::exception& re) {
-                        std::lock_guard lk(mu_);
-                        last_error_ = re.what();
+                        schedule_backoff(rev_id, pid, re.what());
                     }
                 } else {
-                    std::lock_guard lk(mu_);
-                    last_error_ = e.what();
+                    schedule_backoff(rev_id, pid, e.what());
                 }
             } catch (const std::exception& e) {
-                std::lock_guard lk(mu_);
-                last_error_ = e.what();
+                schedule_backoff(rev_id, pid, e.what());
             }
         }
         lock.lock();
@@ -601,7 +609,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     std::vector<ObjectId> frontier{root_node};
     std::set<ObjectId> visited_nodes;
     std::vector<ObjectId> meta_leaf_ids;
-    std::map<ObjectId, uint32_t> deferred_objects;
+    std::map<ObjectId, uint32_t> candidate_chunk_sizes;
 
     while (!frontier.empty()) {
         std::vector<ObjectId> wave;
@@ -632,10 +640,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
                                            "FFTRNO01 value_id missing from verified inventory", false);
             }
             if (key.starts_with(kChunkPrefix)) {
-                // Only defer chunk if not already present locally!
-                if (!local.filter_missing_objects({val_id}).empty()) {
-                    deferred_objects[val_id] = inv_sizes.at(val_id);
-                }
+                candidate_chunk_sizes[val_id] = inv_sizes.at(val_id);
             } else {
                 meta_leaf_ids.push_back(val_id);
             }
@@ -652,19 +657,10 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         fetch_batch(slice);
     }
 
-    // If parent_revision_id is non-zero and not already local, mark it as remote-backed (80B)
-    // so GC knows not to trace into un-hydrated remote history!
-    uint64_t deferred_chunk_count = deferred_objects.size();
-    uint64_t deferred_chunk_bytes = 0;
-    for (const auto& [_, sz] : deferred_objects) deferred_chunk_bytes += sz;
-
-    if (!is_zero_id(desc->parent_revision_id) &&
-        !local.filter_missing_objects({desc->parent_revision_id}).empty()) {
-        deferred_objects[desc->parent_revision_id] = 80;
-    }
-
-    // 5. Import all metadata objects into local LevelStore under HydrationPinGuard,
-    //    persist remote_backing metadata + shards, bind local revision, and verify Namespace!
+    // 5. Import all metadata objects into local LevelStore under HydrationPinGuard, atomically
+    //    pin any locally reused chunks (preventing concurrent online GC from sweeping them before
+    //    bind_local_revision) while classifying all non-local chunks as deferred, persist
+    //    remote_backing metadata + shards, bind local revision, and verify Namespace!
     std::vector<RevPackRecord> to_import;
     to_import.reserve(fetched_meta.size());
     uint64_t meta_bytes = 0;
@@ -675,6 +671,29 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
 
     HydrationPinGuard staging(container_);
     local.import_objects_pinned(to_import, staging.id());
+
+    std::vector<ObjectId> all_chunk_ids;
+    all_chunk_ids.reserve(candidate_chunk_sizes.size());
+    for (const auto& [cid, _] : candidate_chunk_sizes) all_chunk_ids.push_back(cid);
+    auto missing_chunk_ids = local.pin_existing_and_find_missing(all_chunk_ids, staging.id());
+
+    std::map<ObjectId, uint32_t> deferred_objects;
+    uint64_t deferred_chunk_bytes = 0;
+    for (const auto& cid : missing_chunk_ids) {
+        uint32_t sz = candidate_chunk_sizes.at(cid);
+        deferred_objects[cid] = sz;
+        deferred_chunk_bytes += sz;
+    }
+    uint64_t deferred_chunk_count = deferred_objects.size();
+
+    // If parent_revision_id is non-zero and not already local, mark it as remote-backed (80B)
+    // so GC knows not to trace into un-hydrated remote history; if present locally, pin it through bind.
+    if (!is_zero_id(desc->parent_revision_id)) {
+        auto missing_parent = local.pin_existing_and_find_missing({desc->parent_revision_id}, staging.id());
+        if (!missing_parent.empty()) {
+            deferred_objects[desc->parent_revision_id] = 80;
+        }
+    }
 
     std::string target_hex = rev_hex_encode(target_rev);
     if (!deferred_objects.empty()) {

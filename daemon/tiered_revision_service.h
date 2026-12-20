@@ -89,6 +89,7 @@ private:
         std::string pin_id;
         std::vector<ObjectId> revisions;
         std::chrono::steady_clock::time_point next_renew{};
+        uint32_t renew_failures = 0;
         bool read_only_fallback = false;
     };
 

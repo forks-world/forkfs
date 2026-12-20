@@ -410,6 +410,28 @@ size_t LocalRevisionProvider::import_objects_pinned(const std::vector<RevPackRec
     return imported;
 }
 
+std::vector<ObjectId> LocalRevisionProvider::pin_existing_and_find_missing(
+    const std::vector<ObjectId>& candidates,
+    uint64_t hydration_pin_id) {
+    std::lock_guard lock(container_.mutex_);
+    auto& j = *container_.journal_;
+    std::vector<ObjectId> present;
+    std::vector<ObjectId> missing;
+    present.reserve(candidates.size());
+    for (const auto& oid : candidates) {
+        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
+        if (j.contains(key)) {
+            present.push_back(oid);
+        } else {
+            missing.push_back(oid);
+        }
+    }
+    if (hydration_pin_id != 0 && !present.empty()) {
+        container_.add_hydration_pin_objects_locked(hydration_pin_id, present);
+    }
+    return missing;
+}
+
 std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
     const std::vector<RevPackRecord>& records,
     const std::vector<ObjectId>& required_ids,

@@ -147,9 +147,11 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
     RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
     std::atomic<bool> stop{false};
     std::atomic<bool> offline{false};
+    std::atomic<bool> short_pin_and_401_renew{false};
     std::atomic<int> batch_get_calls{0};
     std::atomic<int> pins_created{0};
     std::atomic<int> pins_released{0};
+    std::atomic<int> renew_calls{0};
     std::mutex srv_mu;
 
     std::thread server([&]() {
@@ -279,10 +281,16 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 }
             } else if (method == "POST" && target.ends_with("/pins")) {
                 int id = ++pins_created;
+                std::string exp = short_pin_and_401_renew.load() ? "2020-01-01T00:00:00Z" : "2099-01-01T00:00:00Z";
                 send_json(201, "{\"pin_id\":\"pin_" + std::to_string(id) +
-                                   "\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
+                                   "\",\"expires_at\":\"" + exp + "\"}");
             } else if (method == "POST" && target.ends_with("/renew")) {
-                send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
+                ++renew_calls;
+                if (short_pin_and_401_renew.load()) {
+                    send_json(401, R"({"error":{"code":"UNAUTHORIZED","message":"token revoked","retryable":false}})");
+                } else {
+                    send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
+                }
             } else if (method == "DELETE" && target.find("/pins/") != std::string::npos) {
                 ++pins_released;
                 send_json(200, R"({"state":"released"})");
@@ -350,6 +358,36 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
               "status JSON explicitly reports offline_complete=false");
         check(dst.status().find("\"tiered_remote_attached\":true") != std::string::npos,
               "status JSON reports tiered_remote_attached=true");
+
+        // Re-pulling the same lazy revision under a second local label overwrites existing backing
+        // shards cleanly without duplicate root-key transaction errors!
+        PullOptions dup_opts;
+        dup_opts.ref_or_revision = "main";
+        dup_opts.local_revision_name = "lazy-v2-dup";
+        LazyPullResult lazy_dup = tiered->pull_lazy(dup_opts);
+        check(lazy_dup.revision_id == rev2_id && lazy_dup.deferred_chunk_objects == 5,
+              "re-pulling existing lazy revision under another local label succeeds");
+
+        // Verify pin_existing_and_find_missing protects an unreferenced local chunk across overlapping online GC!
+        {
+            Bytes orphan_chunk(4096, 'Z');
+            ObjectId orphan_id = Journal::object_id(orphan_chunk);
+            LocalRevisionProvider local_dst(dst);
+            local_dst.import_objects({{orphan_id, orphan_chunk}});
+            // Start online GC and step past initial root scan before pinning the orphan chunk.
+            (void)dst.gc_start();
+            (void)dst.gc_step();
+            {
+                HydrationPinGuard pin(dst);
+                auto missing = local_dst.pin_existing_and_find_missing({orphan_id}, pin.id());
+                check(missing.empty(), "orphan chunk present locally and pinned under HydrationPinGuard");
+                while (dst.gc_status().active) {
+                    (void)dst.gc_step();
+                }
+                check(local_dst.has_object(orphan_id),
+                      "pin_existing_and_find_missing protected unreferenced chunk across overlapping online GC");
+            }
+        }
 
         // Metadata operations + inline file + symlink + xattr succeed 100% locally with ZERO network calls!
         int gets_after_pull = batch_get_calls.load();
@@ -435,6 +473,35 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
 
         tiered->detach();
         check(pins_released.load() >= 1, "detach/hydrate released remote pins");
+    }
+
+    // 3b. Verify background pin renewal backs off on persistent 401 instead of spinning in a tight loop!
+    {
+        auto backoff_dir = tmp / "dst_backoff";
+        Container::create(backoff_dir.string());
+        Container bc(backoff_dir.string());
+        Namespace(bc).initialize();
+
+        // First lazy-pull normally so bc has a persisted remote backing.
+        {
+            auto t1 = TieredRevisionService::create(bc, cfg, "origin");
+            PullOptions bo_opts;
+            bo_opts.ref_or_revision = "main";
+            bo_opts.local_revision_name = "bo-v2";
+            (void)t1->pull_lazy(bo_opts);
+        }
+
+        // Now attach with a 1s-due pin whose /renew returns persistent 401;
+        // after 1.5s, exactly 1 attempt should have run (backed off by >=2s instead of spinning!).
+        short_pin_and_401_renew.store(true);
+        renew_calls.store(0);
+        auto tiered_bo = TieredRevisionService::create(bc, cfg, "origin");
+        tiered_bo->attach();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        tiered_bo->detach();
+        short_pin_and_401_renew.store(false);
+        check(renew_calls.load() >= 1 && renew_calls.load() <= 2,
+              "background pin renewal backed off after persistent 401 instead of spinning");
     }
 
     // 4. Stop server completely, reopen dst offline, verify ALL chunks & GC work 100% offline!
