@@ -563,6 +563,15 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             std::string s = rev_serialize_json(RevJson(std::move(tx)));
             out.write(s.data(), static_cast<std::streamsize>(s.size()));
         }
+        // Plant a torn/incomplete JSON fragment at the end of recovered-ref's reflog to verify
+        // WAL recovery repairs torn reflog tails before appending the recovered entry!
+        {
+            auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+            std::filesystem::create_directories(rldir);
+            std::ofstream rlout(rldir / "recovered-ref.jsonl", std::ios::binary);
+            std::string torn = "{\"generation\":\"0\",\"torn_partial_entry";
+            rlout.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+        }
     }
 
     std::string cur;
@@ -578,7 +587,31 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         check(std::string(replay.body.begin(), replay.body.end()) == rec_resp_str,
               "recovered idempotency record replays original response instead of REF_CONFLICT");
         auto rlog = recovered.get_reflog(repo_id, "recovered-ref", "", "", "", 10);
-        check(rlog.as_object().at("items").as_array().size() == 1, "recovered reflog has exactly 1 entry");
+        check(rlog.as_object().at("items").as_array().size() == 1 &&
+                  rlog.as_object().at("items").as_array()[0].as_object().at("receipt_id").as_string() ==
+                      "rcpt_recovered_01",
+              "recovered reflog repaired torn tail and has exactly 1 readable entry");
+
+        // Idempotent replay of a failed upload:commit MUST replay the original 422 INVALID_CLOSURE
+        // instead of returning 409 UPLOAD_CLOSED!
+        {
+            Bytes missing_dummy(16, 0x99);
+            ObjectId bad_rev = rev_canonical_object_id(missing_dummy);
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(bad_rev);
+            auto uresp = recovered.create_upload(repo_id, "bob", "ik-u-fail-replay", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            std::string uid = uj.at("upload_id").as_string();
+
+            auto c1 = recovered.commit_upload(repo_id, "bob", uid, "ik-c-fail-replay", RevJson(RevJson::Object{}));
+            auto c2 = recovered.commit_upload(repo_id, "bob", uid, "ik-c-fail-replay", RevJson(RevJson::Object{}));
+            check(c1.http_status == 422 && c2.http_status == 422 && c1.body == c2.body,
+                  "failed upload:commit replays identical 422 status and error body for same Idempotency-Key");
+            auto cj = rev_parse_json_strict(std::string(c1.body.begin(), c1.body.end())).value.as_object();
+            check(cj.at("error").as_object().at("code").as_string() == "MISSING_OBJECT" ||
+                      cj.at("error").as_object().at("code").as_string() == "INVALID_CLOSURE",
+                  "replayed failed commit preserves original validation error code");
+        }
 
         // Renew upload & pin extend-only contract: renewing with a smaller lease/ttl MUST NOT shorten expires_at.
         {

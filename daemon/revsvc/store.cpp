@@ -589,9 +589,54 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     write_json_file(receipt_id_path(repo_id, receipt_id), rcpt_j);
     write_json_file(receipt_req_path(repo_id, principal_id, ref_name, idempotency_key), rcpt_j);
 
-    // 2. Reflog (idempotent append: skip if receipt_id already present in reflog)
+    // 2. Reflog (repair any torn/incomplete tail before idempotent append, and verify readable!)
     auto lp = reflog_path(repo_id, ref_name);
     bool already_logged = false;
+    bool needs_repair = false;
+    std::vector<std::string> valid_lines;
+    if (auto existing = read_file_bytes(lp)) {
+        std::string raw(existing->begin(), existing->end());
+        if (!raw.empty() && raw.back() != '\n') {
+            needs_repair = true;
+        }
+        size_t pos = 0;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            bool has_nl = (nl != std::string::npos);
+            std::string line = has_nl ? raw.substr(pos, nl - pos) : raw.substr(pos);
+            pos = has_nl ? (nl + 1) : raw.size();
+            if (line.empty()) continue;
+            auto p = rev_parse_json_strict(line);
+            if (p.ok && p.value.is_object()) {
+                auto rit = p.value.as_object().find("receipt_id");
+                if (rit != p.value.as_object().end() && rit->second.is_string() &&
+                    rit->second.as_string() == receipt_id) {
+                    already_logged = true;
+                }
+                valid_lines.push_back(std::move(line));
+            } else {
+                needs_repair = true;
+            }
+        }
+    }
+    const std::string new_line = rev_serialize_json(log_entry_j);
+    if (needs_repair) {
+        std::string rebuilt;
+        for (const auto& vl : valid_lines) {
+            rebuilt.append(vl);
+            rebuilt.push_back('\n');
+        }
+        if (!already_logged) {
+            rebuilt.append(new_line);
+            rebuilt.push_back('\n');
+        }
+        atomic_write_bytes(lp, str_to_bytes(rebuilt));
+    } else if (!already_logged) {
+        append_line_durable(lp, new_line + "\n");
+    }
+
+    // Verify that the reflog entry is durably readable as valid JSON before continuing / deleting WAL tx.
+    bool verified_logged = false;
     {
         std::ifstream in(lp);
         std::string line;
@@ -602,14 +647,14 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
                 auto rit = p.value.as_object().find("receipt_id");
                 if (rit != p.value.as_object().end() && rit->second.is_string() &&
                     rit->second.as_string() == receipt_id) {
-                    already_logged = true;
+                    verified_logged = true;
                     break;
                 }
             }
         }
     }
-    if (!already_logged) {
-        append_line_durable(lp, rev_serialize_json(log_entry_j) + "\n");
+    if (!verified_logged) {
+        throw ApiError(500, "INTEGRITY_ERROR", "reflog entry verification failed after WAL apply");
     }
 
     // 3. Ref head (monotonic: do not regress if a newer generation already landed)
@@ -1900,7 +1945,26 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         err_o["message"] = std::string(e.what());
         uo["error"] = RevJson(std::move(err_o));
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
-        throw;
+
+        // Persist the terminal failure response for idempotent replay (§1.3) so retrying with the
+        // same Idempotency-Key returns the original status & diagnosis instead of 409 UPLOAD_CLOSED.
+        RevJson::Object body_err;
+        body_err["code"] = e.code;
+        body_err["message"] = std::string(e.what());
+        body_err["retryable"] = e.retryable;
+        if (e.details) body_err["details"] = *e.details;
+        RevJson::Object envelope;
+        envelope["error"] = RevJson(std::move(body_err));
+
+        StoredResponse err_resp;
+        err_resp.http_status = e.http_status;
+        err_resp.content_type = "application/json";
+        err_resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(envelope))));
+        if (e.retry_after_seconds > 0) {
+            err_resp.extra_headers["Retry-After"] = std::to_string(e.retry_after_seconds);
+        }
+        save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, err_resp);
+        return err_resp;
     }
 
     // Persist all staged objects in the validated closure to committed object store atomically.
