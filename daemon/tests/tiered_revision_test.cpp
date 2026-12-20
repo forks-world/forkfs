@@ -392,6 +392,32 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
             }
         }
 
+        // Verify read_and_pin_existing_objects atomically reads + pins unreferenced metadata
+        // while classifying swept objects as missing across overlapping online GC!
+        {
+            Bytes orphan_meta(128, 'M');
+            ObjectId orphan_meta_id = Journal::object_id(orphan_meta);
+            ObjectId absent_id = Journal::object_id(to_bytes("definitely-not-local"));
+            LocalRevisionProvider local_dst(dst);
+            local_dst.import_objects({{orphan_meta_id, orphan_meta}});
+            (void)dst.gc_start();
+            (void)dst.gc_step();
+            {
+                HydrationPinGuard pin(dst);
+                auto [found, missing] =
+                    local_dst.read_and_pin_existing_objects({orphan_meta_id, absent_id}, pin.id());
+                check(found.size() == 1 && found[0].object_id == orphan_meta_id && found[0].payload == orphan_meta,
+                      "read_and_pin_existing_objects atomically read and pinned present metadata");
+                check(missing.size() == 1 && missing[0] == absent_id,
+                      "read_and_pin_existing_objects returned absent object as missing");
+                while (dst.gc_status().active) {
+                    (void)dst.gc_step();
+                }
+                check(local_dst.has_object(orphan_meta_id),
+                      "read_and_pin_existing_objects protected unreferenced metadata across online GC");
+            }
+        }
+
         // Metadata operations + inline file + symlink + xattr + full revision_history succeed 100% locally with ZERO network calls!
         int gets_after_pull = batch_get_calls.load();
         {

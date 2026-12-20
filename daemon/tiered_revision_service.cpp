@@ -84,16 +84,22 @@ TieredRevisionService::~TieredRevisionService() {
 
 TieredRevisionService::BackingSnapshot TieredRevisionService::read_backing_snapshot_unlocked() const {
     // Acquire ONLY Container::mutex_ (never mu_) to preserve strict lock order: Container::mutex_ -> mu_.
+    // Reads both headers and shards plus journal sequence under one Container::mutex_ lock.
     BackingSnapshot snap;
     const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_pfx = h + "remote_backing/";
     const std::string shd_pfx = h + "remote_backing_shard/";
-    auto backings = container_.list_remote_backings();
 
     std::lock_guard clock(container_.mutex_);
-    for (const auto& [rhex, meta_raw] : backings) {
+    snap.journal_sequence = container_.journal_->sequence();
+    for (const auto& hdr_key : container_.journal_->keys(hdr_pfx)) {
+        std::string rhex = hdr_key.substr(hdr_pfx.size());
         auto rev_opt = rev_hex_decode_32(rhex);
         if (!rev_opt) continue;
-        auto parsed = rev_parse_json_strict(meta_raw);
+        auto hraw = container_.journal_->get(hdr_key);
+        std::string hs(hraw.begin(), hraw.end());
+        if (hs.size() <= 9 || !hs.starts_with("FFRBAK01\n")) continue;
+        auto parsed = rev_parse_json_strict(hs.substr(9));
         if (parsed.ok && parsed.value.is_object()) {
             auto rit = parsed.value.as_object().find("repository_id");
             if (rit != parsed.value.as_object().end() && rit->second.is_string() &&
@@ -143,27 +149,32 @@ void TieredRevisionService::acquire_pin_unlocked(const std::vector<ObjectId>& re
 }
 
 void TieredRevisionService::attach() {
-    {
-        std::lock_guard lock(mu_);
-        if (attached_) return;
-    }
-    // Read persisted backings WITHOUT holding mu_ to respect Container::mutex_ -> mu_ lock order.
-    BackingSnapshot snap = read_backing_snapshot_unlocked();
     std::vector<ObjectId> to_pin;
     {
-        std::lock_guard lock(mu_);
-        if (attached_) return;
-        object_to_revision_ = std::move(snap.object_to_revision);
-        for (const auto& rev_id : snap.active_revisions) {
-            if (!rev_pins_.contains(rev_id)) {
-                PinEntry pe;
-                pe.revisions = {rev_id};
-                rev_pins_[rev_id] = std::move(pe);
-            }
+        std::lock_guard rlock(refresh_mu_);
+        {
+            std::lock_guard lock(mu_);
+            if (attached_) return;
         }
-        for (const auto& [rev_id, _] : rev_pins_) to_pin.push_back(rev_id);
-        attached_ = true;
-        stop_renew_ = false;
+        // Read persisted backings WITHOUT holding mu_ to respect refresh_mu_ -> Container::mutex_ -> mu_.
+        BackingSnapshot snap = read_backing_snapshot_unlocked();
+        {
+            std::lock_guard lock(mu_);
+            if (attached_) return;
+            object_to_revision_ = std::move(snap.object_to_revision);
+            applied_backing_seq_ = snap.journal_sequence;
+            has_applied_backing_seq_ = true;
+            for (const auto& rev_id : snap.active_revisions) {
+                if (!rev_pins_.contains(rev_id)) {
+                    PinEntry pe;
+                    pe.revisions = {rev_id};
+                    rev_pins_[rev_id] = std::move(pe);
+                }
+            }
+            for (const auto& [rev_id, _] : rev_pins_) to_pin.push_back(rev_id);
+            attached_ = true;
+            stop_renew_ = false;
+        }
     }
 
     // Best-effort initial pin acquisition (if remote is currently offline, attach still succeeds
@@ -185,36 +196,45 @@ void TieredRevisionService::attach() {
 }
 
 void TieredRevisionService::refresh_backings() {
-    {
-        std::lock_guard lock(mu_);
-        if (!attached_) return;
-    }
-    // Read persisted backings WITHOUT holding mu_ to prevent lock-order inversion with Container::mutex_.
-    BackingSnapshot snap = read_backing_snapshot_unlocked();
-
     std::vector<ObjectId> newly_backed;
     std::vector<std::string> stale_pins;
     {
-        std::lock_guard lock(mu_);
-        if (!attached_) return;
-
-        object_to_revision_ = std::move(snap.object_to_revision);
-
-        for (auto it = rev_pins_.begin(); it != rev_pins_.end();) {
-            if (!snap.active_revisions.contains(it->first)) {
-                if (!it->second.pin_id.empty()) stale_pins.push_back(it->second.pin_id);
-                it = rev_pins_.erase(it);
-            } else {
-                ++it;
-            }
+        // Serialize snapshot capture + installation under refresh_mu_ (strict lock order:
+        // refresh_mu_ -> Container::mutex_ -> mu_) and reject any stale journal_sequence so
+        // concurrent refreshes can never replace newer mappings with an older snapshot.
+        std::lock_guard rlock(refresh_mu_);
+        {
+            std::lock_guard lock(mu_);
+            if (!attached_) return;
         }
-        for (const auto& rev_id : snap.active_revisions) {
-            if (!rev_pins_.contains(rev_id) ||
-                (rev_pins_[rev_id].pin_id.empty() && !rev_pins_[rev_id].read_only_fallback)) {
-                PinEntry pe;
-                pe.revisions = {rev_id};
-                rev_pins_[rev_id] = std::move(pe);
-                newly_backed.push_back(rev_id);
+        BackingSnapshot snap = read_backing_snapshot_unlocked();
+        {
+            std::lock_guard lock(mu_);
+            if (!attached_) return;
+            if (has_applied_backing_seq_ && snap.journal_sequence < applied_backing_seq_) {
+                return;
+            }
+            applied_backing_seq_ = snap.journal_sequence;
+            has_applied_backing_seq_ = true;
+
+            object_to_revision_ = std::move(snap.object_to_revision);
+
+            for (auto it = rev_pins_.begin(); it != rev_pins_.end();) {
+                if (!snap.active_revisions.contains(it->first)) {
+                    if (!it->second.pin_id.empty()) stale_pins.push_back(it->second.pin_id);
+                    it = rev_pins_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (const auto& rev_id : snap.active_revisions) {
+                if (!rev_pins_.contains(rev_id) ||
+                    (rev_pins_[rev_id].pin_id.empty() && !rev_pins_[rev_id].read_only_fallback)) {
+                    PinEntry pe;
+                    pe.revisions = {rev_id};
+                    rev_pins_[rev_id] = std::move(pe);
+                    newly_backed.push_back(rev_id);
+                }
             }
         }
     }
@@ -560,8 +580,11 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     for (const auto& e : inv_entries) inv_sizes[e.object_id] = e.payload_len;
 
     // Helper to fetch a batch of objects by ID using verified inventory lengths, renewing/reacquiring pin.
+    // Acquire HydrationPinGuard before reading any local metadata so reused objects are atomically
+    // read + pinned under Container::mutex_ and cannot be swept by overlapping online GC.
     std::map<ObjectId, Bytes> fetched_meta;
     LocalRevisionProvider local(container_);
+    HydrationPinGuard staging(container_);
 
     auto fetch_batch = [&](const std::vector<ObjectId>& ids) {
         std::vector<ObjectId> need;
@@ -577,16 +600,9 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         std::sort(need.begin(), need.end());
         need.erase(std::unique(need.begin(), need.end()), need.end());
 
-        std::vector<ObjectId> missing = local.filter_missing_objects(need);
-        std::set<ObjectId> missing_set(missing.begin(), missing.end());
-        std::vector<ObjectId> local_present;
-        for (const auto& id : need) {
-            if (!missing_set.contains(id)) local_present.push_back(id);
-        }
-        if (!local_present.empty()) {
-            for (auto& rec : local.read_objects_batch(local_present)) {
-                fetched_meta[rec.object_id] = std::move(rec.payload);
-            }
+        auto [local_recs, missing] = local.read_and_pin_existing_objects(need, staging.id());
+        for (auto& rec : local_recs) {
+            fetched_meta[rec.object_id] = std::move(rec.payload);
         }
         if (!missing.empty()) {
             std::vector<RevInventoryEntry> req;
@@ -695,8 +711,9 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
             if (anc_id == target_rev) continue;
             if (is_zero_id(expected_parent) || anc_id != expected_parent) break;
             Bytes anc_bytes;
-            if (local.has_object(anc_id)) {
-                anc_bytes = local.get_object(anc_id);
+            auto anc_res = local.read_and_pin_existing_objects({anc_id}, staging.id());
+            if (!anc_res.first.empty()) {
+                anc_bytes = std::move(anc_res.first[0].payload);
             } else {
                 maybe_renew_pull_pin();
                 anc_bytes = remote_.get_object_scoped("revision", rev_hex_encode(anc_id), anc_id);
@@ -728,7 +745,6 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         to_import.push_back({oid, std::move(bytes)});
     }
 
-    HydrationPinGuard staging(container_);
     local.import_objects_pinned(to_import, staging.id());
 
     std::vector<ObjectId> all_chunk_ids;

@@ -94,6 +94,7 @@ private:
     };
 
     struct BackingSnapshot {
+        uint64_t journal_sequence = 0;
         std::map<ObjectId, ObjectId> object_to_revision;
         std::set<ObjectId> active_revisions;
     };
@@ -113,8 +114,12 @@ private:
     RemoteRevisionProvider remote_;
     std::string remote_name_;
 
+    // Serializes backing snapshot capture+application (strict lock order: refresh_mu_ -> Container::mutex_ -> mu_).
+    std::mutex refresh_mu_;
     mutable std::mutex mu_;
     bool attached_ = false;
+    bool has_applied_backing_seq_ = false;
+    uint64_t applied_backing_seq_ = 0;
     bool stop_renew_ = false;
     std::condition_variable renew_cv_;
     std::thread renew_thread_;

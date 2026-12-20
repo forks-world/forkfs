@@ -432,6 +432,31 @@ std::vector<ObjectId> LocalRevisionProvider::pin_existing_and_find_missing(
     return missing;
 }
 
+std::pair<std::vector<RevPackRecord>, std::vector<ObjectId>>
+LocalRevisionProvider::read_and_pin_existing_objects(const std::vector<ObjectId>& ids,
+                                                     uint64_t hydration_pin_id) {
+    std::lock_guard lock(container_.mutex_);
+    auto& j = *container_.journal_;
+    std::vector<RevPackRecord> found;
+    std::vector<ObjectId> present_ids;
+    std::vector<ObjectId> missing;
+    found.reserve(ids.size());
+    present_ids.reserve(ids.size());
+    for (const auto& oid : ids) {
+        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
+        if (j.contains(key)) {
+            found.push_back({oid, j.get_object(oid)});
+            present_ids.push_back(oid);
+        } else {
+            missing.push_back(oid);
+        }
+    }
+    if (hydration_pin_id != 0 && !present_ids.empty()) {
+        container_.add_hydration_pin_objects_locked(hydration_pin_id, present_ids);
+    }
+    return {std::move(found), std::move(missing)};
+}
+
 std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
     const std::vector<RevPackRecord>& records,
     const std::vector<ObjectId>& required_ids,
