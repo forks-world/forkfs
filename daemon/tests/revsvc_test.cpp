@@ -563,13 +563,19 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             std::string s = rev_serialize_json(RevJson(std::move(tx)));
             out.write(s.data(), static_cast<std::streamsize>(s.size()));
         }
-        // Plant a torn/incomplete JSON fragment at the end of recovered-ref's reflog to verify
-        // WAL recovery repairs torn reflog tails before appending the recovered entry!
+        // Plant a valid prior entry PLUS a torn/incomplete JSON tail in recovered-ref's reflog
+        // to verify O(1) tail repair preserves valid prior history and strips only the torn tail!
         {
             auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
             std::filesystem::create_directories(rldir);
             std::ofstream rlout(rldir / "recovered-ref.jsonl", std::ios::binary);
-            std::string torn = "{\"generation\":\"0\",\"torn_partial_entry";
+            std::string prior =
+                "{\"generation\":\"0\",\"action\":\"cas\",\"revision_id\":\"" + rev_hex_encode(rev_a) +
+                "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                "\",\"previous_revision_id\":null,\"publisher\":\"bob\","
+                "\"timestamp\":\"2026-12-19T00:00:00Z\",\"receipt_id\":\"rcpt_prior_00\"}\n";
+            std::string torn = "{\"generation\":\"1\",\"torn_partial_entry";
+            rlout.write(prior.data(), static_cast<std::streamsize>(prior.size()));
             rlout.write(torn.data(), static_cast<std::streamsize>(torn.size()));
         }
     }
@@ -587,10 +593,12 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         check(std::string(replay.body.begin(), replay.body.end()) == rec_resp_str,
               "recovered idempotency record replays original response instead of REF_CONFLICT");
         auto rlog = recovered.get_reflog(repo_id, "recovered-ref", "", "", "", 10);
-        check(rlog.as_object().at("items").as_array().size() == 1 &&
+        check(rlog.as_object().at("items").as_array().size() == 2 &&
                   rlog.as_object().at("items").as_array()[0].as_object().at("receipt_id").as_string() ==
-                      "rcpt_recovered_01",
-              "recovered reflog repaired torn tail and has exactly 1 readable entry");
+                      "rcpt_recovered_01" &&
+                  rlog.as_object().at("items").as_array()[1].as_object().at("receipt_id").as_string() ==
+                      "rcpt_prior_00",
+              "recovered reflog repaired torn tail while preserving prior valid entry");
 
         // Idempotent replay of a failed upload:commit MUST replay the original 422 INVALID_CLOSURE
         // instead of returning 409 UPLOAD_CLOSED!
@@ -711,6 +719,29 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             got_expired_ttl = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
         }
         check(got_expired_ttl, "expired ref view cursor returns 410 REF_VIEW_EXPIRED");
+    }
+
+    // Bounded scope cache eviction + reload regression (max_scope_cache_revisions = 1):
+    {
+        StoreConfig tiny_cfg = cfg;
+        tiny_cfg.max_scope_cache_revisions = 1;
+        RevSvcStore tiny_store(tiny_cfg);
+        auto fetch_ok = [&](const ObjectId& rev, const ObjectId& obj) {
+            RevJson::Object bg;
+            bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev)}};
+            bg["object_ids"] = RevJson::Array{rev_hex_encode(obj)};
+            return tiny_store.batch_get_objects(repo_id, RevJson(std::move(bg)));
+        };
+        check(!fetch_ok(rev_a, rev_a).empty(), "load rev_a into 1-slot scope cache");
+        check(!fetch_ok(rev_b, unique_to_b).empty(), "load rev_b evicting rev_a from 1-slot scope cache");
+        check(!fetch_ok(rev_a, rev_a).empty(), "evicted rev_a cleanly reloaded from persisted inventory");
+        bool still_isolated = false;
+        try {
+            (void)fetch_ok(rev_a, unique_to_b);
+        } catch (const ApiError& e) {
+            still_isolated = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
+        }
+        check(still_isolated, "reloaded rev_a scope still enforces 403 OBJECT_NOT_IN_SCOPE");
     }
 }
 

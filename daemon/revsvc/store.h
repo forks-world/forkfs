@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +52,8 @@ struct StoreConfig {
     int64_t idempotency_ttl_seconds = 2592000;
     int64_t ref_view_ttl_seconds = 1800;
     size_t max_ref_views_per_repo = 256;
+    size_t max_scope_cache_revisions = 32;
+    size_t max_scope_cache_entries = 262144;
     size_t inventory_leaf_limit = kRevMaxInventoryLeafEntries;
 };
 
@@ -189,6 +192,17 @@ public:
     RevJson delete_pin(const std::string& repo_id, const std::string& pin_id);
 
 private:
+    struct RevisionScope {
+        std::set<ObjectId> objects;
+        std::set<ObjectId> inv_nodes;
+    };
+
+    struct ScopeCacheEntry {
+        std::shared_ptr<const RevisionScope> scope;
+        std::list<ObjectId>::iterator lru_it;
+        size_t entry_count = 0;
+    };
+
     struct RefListView {
         std::string prefix;
         std::vector<std::string> names;
@@ -198,9 +212,10 @@ private:
 
     struct RepoState {
         std::mutex mu;
-        // Cached revision closure object sets & inventory node hash sets (loaded lazily from FFIN0001).
-        std::map<ObjectId, std::set<ObjectId>> closure_cache;
-        std::map<ObjectId, std::set<ObjectId>> inv_node_cache;
+        // Bounded LRU cache of revision closure object sets & inventory node hash sets (reloaded lazily from FFIN0001).
+        std::list<ObjectId> scope_lru;
+        std::map<ObjectId, ScopeCacheEntry> scope_cache;
+        size_t scope_cache_entries = 0;
         // Ephemeral fixed-name snapshot views for paginated GET /refs (cleared on restart/expiry).
         std::map<std::string, RefListView> ref_views;
         uint64_t next_ref_view_seq = 1;
@@ -259,7 +274,9 @@ private:
                           const StoredResponse& resp) const;
 
     bool is_revision_verified(const std::string& repo_id, const ObjectId& rev_id) const;
-    void ensure_revision_scope_loaded(RepoState& st, const std::string& repo_id, const ObjectId& rev_id);
+    std::shared_ptr<const RevisionScope> load_revision_scope(RepoState& st,
+                                                             const std::string& repo_id,
+                                                             const ObjectId& rev_id);
     bool is_ancestor(const std::string& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
 };
 

@@ -188,36 +188,6 @@ std::optional<Bytes> read_file_bytes(const std::filesystem::path& path) {
     return b;
 }
 
-void append_line_durable(const std::filesystem::path& path, std::string_view line) {
-    create_directories_durable(path.parent_path());
-    std::error_code ec;
-    bool existed = std::filesystem::exists(path, ec);
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        throw ApiError(500, "INTEGRITY_ERROR", "failed opening log file: " + std::string(std::strerror(errno)));
-    }
-    size_t off = 0;
-    while (off < line.size()) {
-        ssize_t w = ::write(fd, line.data() + off, line.size() - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) {
-            int e = errno;
-            ::close(fd);
-            throw ApiError(500, "INTEGRITY_ERROR", "failed appending log line: " + std::string(std::strerror(e)));
-        }
-        off += static_cast<size_t>(w);
-    }
-    if (::fsync(fd) != 0) {
-        int e = errno;
-        ::close(fd);
-        throw ApiError(500, "INTEGRITY_ERROR", "log fsync failed: " + std::string(std::strerror(e)));
-    }
-    ::close(fd);
-    if (!existed) {
-        fsync_dir(path.parent_path());
-    }
-}
-
 void require_json_object(const RevJson& v, const std::string& ctx) {
     if (!v.is_object()) {
         throw ApiError(400, "INVALID_ARGUMENT", ctx + ": JSON body must be an object");
@@ -589,72 +559,125 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     write_json_file(receipt_id_path(repo_id, receipt_id), rcpt_j);
     write_json_file(receipt_req_path(repo_id, principal_id, ref_name, idempotency_key), rcpt_j);
 
-    // 2. Reflog (repair any torn/incomplete tail before idempotent append, and verify readable!)
+    // 2. Reflog (O(1) tail-only torn-line repair, duplicate-receipt check, durable append, and 1-line verification)
     auto lp = reflog_path(repo_id, ref_name);
-    bool already_logged = false;
-    bool needs_repair = false;
-    std::vector<std::string> valid_lines;
-    if (auto existing = read_file_bytes(lp)) {
-        std::string raw(existing->begin(), existing->end());
-        if (!raw.empty() && raw.back() != '\n') {
-            needs_repair = true;
-        }
-        size_t pos = 0;
-        while (pos < raw.size()) {
-            size_t nl = raw.find('\n', pos);
-            bool has_nl = (nl != std::string::npos);
-            std::string line = has_nl ? raw.substr(pos, nl - pos) : raw.substr(pos);
-            pos = has_nl ? (nl + 1) : raw.size();
-            if (line.empty()) continue;
-            auto p = rev_parse_json_strict(line);
-            if (p.ok && p.value.is_object()) {
-                auto rit = p.value.as_object().find("receipt_id");
-                if (rit != p.value.as_object().end() && rit->second.is_string() &&
-                    rit->second.as_string() == receipt_id) {
-                    already_logged = true;
-                }
-                valid_lines.push_back(std::move(line));
-            } else {
-                needs_repair = true;
-            }
-        }
+    create_directories_durable(lp.parent_path());
+    int rfd = ::open(lp.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (rfd < 0) {
+        throw ApiError(500, "INTEGRITY_ERROR", "failed to open reflog " + lp.string());
     }
-    const std::string new_line = rev_serialize_json(log_entry_j);
-    if (needs_repair) {
-        std::string rebuilt;
-        for (const auto& vl : valid_lines) {
-            rebuilt.append(vl);
-            rebuilt.push_back('\n');
+    struct FdClose {
+        int fd;
+        ~FdClose() {
+            if (fd >= 0) ::close(fd);
         }
-        if (!already_logged) {
-            rebuilt.append(new_line);
-            rebuilt.push_back('\n');
+    } rfd_guard{rfd};
+
+    auto pread_exact = [&](off_t off, size_t len) -> std::string {
+        std::string out(len, '\0');
+        size_t got = 0;
+        while (got < len) {
+            ssize_t n = ::pread(rfd, out.data() + got, len - got, off + static_cast<off_t>(got));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
         }
-        atomic_write_bytes(lp, str_to_bytes(rebuilt));
-    } else if (!already_logged) {
-        append_line_durable(lp, new_line + "\n");
+        out.resize(got);
+        return out;
+    };
+
+    off_t fsize = ::lseek(rfd, 0, SEEK_END);
+    if (fsize < 0) {
+        throw ApiError(500, "INTEGRITY_ERROR", "failed to stat reflog size " + lp.string());
     }
 
-    // Verify that the reflog entry is durably readable as valid JSON before continuing / deleting WAL tx.
-    bool verified_logged = false;
-    {
-        std::ifstream in(lp);
-        std::string line;
-        while (std::getline(in, line)) {
-            if (line.empty()) continue;
-            auto p = rev_parse_json_strict(line);
+    // Inspect only the tail window (bounded O(1) I/O regardless of total reflog length):
+    // strip any torn/incomplete trailing fragment via ftruncate() and check the last valid entry.
+    bool already_logged = false;
+    if (fsize > 0) {
+        constexpr off_t kTailChunk = 64 * 1024;
+        off_t scan_end = fsize;
+        while (scan_end > 0) {
+            off_t win_start = std::max<off_t>(0, scan_end - kTailChunk);
+            std::string tail = pread_exact(win_start, static_cast<size_t>(scan_end - win_start));
+            // Locate the last non-empty line in [win_start, scan_end).
+            bool ends_with_nl = (!tail.empty() && tail.back() == '\n');
+            size_t line_end = ends_with_nl ? (tail.size() - 1) : tail.size();
+            size_t prev_nl = (line_end == 0) ? std::string::npos : tail.rfind('\n', line_end - 1);
+
+            if (prev_nl == std::string::npos && win_start > 0) {
+                // Single trailing fragment exceeds window; continue stepping back to find its start.
+                scan_end = win_start;
+                continue;
+            }
+
+            size_t line_start = (prev_nl == std::string::npos) ? 0 : (prev_nl + 1);
+            std::string last_line = tail.substr(line_start, line_end - line_start);
+            bool valid_last = false;
+            if (ends_with_nl && !last_line.empty()) {
+                auto p = rev_parse_json_strict(last_line);
+                if (p.ok && p.value.is_object()) {
+                    valid_last = true;
+                    auto rit = p.value.as_object().find("receipt_id");
+                    if (rit != p.value.as_object().end() && rit->second.is_string() &&
+                        rit->second.as_string() == receipt_id) {
+                        already_logged = true;
+                    }
+                }
+            }
+            if (valid_last) {
+                if (scan_end != fsize) {
+                    if (::ftruncate(rfd, scan_end) != 0 || ::fsync(rfd) != 0) {
+                        throw ApiError(500, "INTEGRITY_ERROR", "failed to truncate torn reflog tail");
+                    }
+                    fsize = scan_end;
+                }
+                break;
+            }
+            // Truncate the torn/invalid trailing fragment and re-check the preceding line.
+            off_t cut_off = win_start + static_cast<off_t>(line_start);
+            if (::ftruncate(rfd, cut_off) != 0 || ::fsync(rfd) != 0) {
+                throw ApiError(500, "INTEGRITY_ERROR", "failed to repair torn reflog tail");
+            }
+            fsize = cut_off;
+            scan_end = cut_off;
+        }
+    }
+
+    if (!already_logged) {
+        const std::string line = rev_serialize_json(log_entry_j) + "\n";
+        off_t append_off = ::lseek(rfd, 0, SEEK_END);
+        if (append_off < 0) {
+            throw ApiError(500, "INTEGRITY_ERROR", "failed to seek reflog end");
+        }
+        size_t off = 0;
+        while (off < line.size()) {
+            ssize_t n = ::write(rfd, line.data() + off, line.size() - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) throw ApiError(500, "INTEGRITY_ERROR", "failed to append reflog " + lp.string());
+            off += static_cast<size_t>(n);
+        }
+        if (::fsync(rfd) != 0) {
+            throw ApiError(500, "INTEGRITY_ERROR", "failed to fsync reflog " + lp.string());
+        }
+        fsync_dir(lp.parent_path());
+
+        // Verify the just-appended tail line is durably readable as valid JSON with matching receipt_id.
+        std::string written = pread_exact(append_off, line.size());
+        bool verified_logged = false;
+        if (written.size() == line.size() && !written.empty() && written.back() == '\n') {
+            auto p = rev_parse_json_strict(written.substr(0, written.size() - 1));
             if (p.ok && p.value.is_object()) {
                 auto rit = p.value.as_object().find("receipt_id");
                 if (rit != p.value.as_object().end() && rit->second.is_string() &&
                     rit->second.as_string() == receipt_id) {
                     verified_logged = true;
-                    break;
                 }
             }
         }
-    }
-    if (!verified_logged) {
-        throw ApiError(500, "INTEGRITY_ERROR", "reflog entry verification failed after WAL apply");
+        if (!verified_logged) {
+            throw ApiError(500, "INTEGRITY_ERROR", "reflog entry verification failed after WAL apply");
+        }
     }
 
     // 3. Ref head (monotonic: do not regress if a newer generation already landed)
@@ -967,10 +990,14 @@ ValidatedClosure RevSvcStore::validate_closure(
 
 // ==================== Scope & Ancestry Helpers ====================
 
-void RevSvcStore::ensure_revision_scope_loaded(RepoState& st,
-                                               const std::string& repo_id,
-                                               const ObjectId& rev_id) {
-    if (st.closure_cache.contains(rev_id) && st.inv_node_cache.contains(rev_id)) return;
+std::shared_ptr<const RevSvcStore::RevisionScope> RevSvcStore::load_revision_scope(
+    RepoState& st,
+    const std::string& repo_id,
+    const ObjectId& rev_id) {
+    if (auto it = st.scope_cache.find(rev_id); it != st.scope_cache.end()) {
+        st.scope_lru.splice(st.scope_lru.begin(), st.scope_lru, it->second.lru_it);
+        return it->second.scope;
+    }
     auto meta = read_json_file(revision_path(repo_id, rev_id));
     if (!meta || !meta->is_object()) {
         throw ApiError(404, "NOT_FOUND", "revision not found: " + rev_hex_encode(rev_id));
@@ -979,13 +1006,12 @@ void RevSvcStore::ensure_revision_scope_loaded(RepoState& st,
     if (!root_opt) {
         throw ApiError(500, "INTEGRITY_ERROR", "corrupt inventory_root in revision metadata");
     }
-    std::set<ObjectId> objs;
-    std::set<ObjectId> nodes;
+    auto scope = std::make_shared<RevisionScope>();
     std::vector<ObjectId> stack{*root_opt};
     while (!stack.empty()) {
         ObjectId nh = stack.back();
         stack.pop_back();
-        if (!nodes.insert(nh).second) continue;
+        if (!scope->inv_nodes.insert(nh).second) continue;
         auto raw = read_file_bytes(inventory_path(repo_id, nh));
         if (!raw) {
             throw ApiError(500, "INTEGRITY_ERROR", "missing inventory node " + rev_hex_encode(nh));
@@ -997,11 +1023,29 @@ void RevSvcStore::ensure_revision_scope_loaded(RepoState& st,
         if (ver.node.is_branch) {
             for (const auto& ch : ver.node.child_hashes) stack.push_back(ch);
         } else {
-            for (const auto& e : ver.node.entries) objs.insert(e.object_id);
+            for (const auto& e : ver.node.entries) scope->objects.insert(e.object_id);
         }
     }
-    st.closure_cache[rev_id] = std::move(objs);
-    st.inv_node_cache[rev_id] = std::move(nodes);
+
+    const size_t entry_count = scope->objects.size() + scope->inv_nodes.size();
+    const size_t max_revs = cfg_.max_scope_cache_revisions;
+    const size_t max_entries = cfg_.max_scope_cache_entries;
+    if (max_revs > 0 && max_entries > 0 && entry_count <= max_entries) {
+        while (!st.scope_lru.empty() &&
+               (st.scope_cache.size() >= max_revs || st.scope_cache_entries + entry_count > max_entries)) {
+            ObjectId victim = st.scope_lru.back();
+            st.scope_lru.pop_back();
+            auto vit = st.scope_cache.find(victim);
+            if (vit != st.scope_cache.end()) {
+                st.scope_cache_entries -= vit->second.entry_count;
+                st.scope_cache.erase(vit);
+            }
+        }
+        st.scope_lru.push_front(rev_id);
+        st.scope_cache.emplace(rev_id, ScopeCacheEntry{scope, st.scope_lru.begin(), entry_count});
+        st.scope_cache_entries += entry_count;
+    }
+    return scope;
 }
 
 bool RevSvcStore::is_ancestor(const std::string& repo_id,
@@ -2011,11 +2055,8 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     RevJson meta_j(std::move(meta));
     write_json_file(revision_path(repo_id, *rev_id), meta_j);
 
-    // Populate in-memory scope caches immediately.
-    std::set<ObjectId> closure_ids;
-    for (const auto& e : closure.sorted_entries) closure_ids.insert(e.object_id);
-    st->closure_cache[*rev_id] = std::move(closure_ids);
-    st->inv_node_cache[*rev_id] = std::move(inv_node_hashes);
+    // Scope caches are populated lazily on read under bounded LRU limits rather than retaining
+    // every published revision's closure permanently in memory.
 
     uo["state"] = "committed";
     uo["revision"] = meta_j;
@@ -2117,8 +2158,8 @@ Bytes RevSvcStore::get_inventory_node(const std::string& repo_id,
     }
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
-    ensure_revision_scope_loaded(*st, repo_id, *rev_id);
-    if (!st->inv_node_cache.at(*rev_id).contains(*node_id)) {
+    auto scope = load_revision_scope(*st, repo_id, *rev_id);
+    if (!scope->inv_nodes.contains(*node_id)) {
         throw ApiError(403, "OBJECT_NOT_IN_SCOPE",
                        "inventory node does not belong to revision " + rev_hex);
     }
@@ -2201,8 +2242,10 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
         scope_revs.push_back(*h);
     }
 
+    std::vector<std::shared_ptr<const RevisionScope>> scopes;
+    scopes.reserve(scope_revs.size());
     for (const auto& r : scope_revs) {
-        ensure_revision_scope_loaded(*st, repo_id, r);
+        scopes.push_back(load_revision_scope(*st, repo_id, r));
     }
 
     // Strict per-scope membership check: reject any object not belonging to authorized revision closure(s).
@@ -2211,8 +2254,8 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
     uint64_t total_payload = 0;
     for (const auto& oid : req_ids) {
         bool in_scope = false;
-        for (const auto& r : scope_revs) {
-            if (st->closure_cache.at(r).contains(oid)) {
+        for (const auto& sc : scopes) {
+            if (sc->objects.contains(oid)) {
                 in_scope = true;
                 break;
             }
