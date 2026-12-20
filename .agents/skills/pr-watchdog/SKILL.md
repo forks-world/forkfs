@@ -1,6 +1,6 @@
 ---
 name: pr-watchdog
-description: Monitor a specified GitHub pull request until it is ready by handling actionable reviews, fixing CI failures, rebasing conflicts, pushing scoped changes, and requesting a fresh Codex review after every push. Use in Antigravity (agy) when the user explicitly asks to watch or babysit a PR; never merge automatically.
+description: Monitor a specified GitHub pull request until it is ready by handling actionable reviews, fixing CI failures, rebasing conflicts, pushing scoped changes, and requesting a Codex review initially when missing and after every push. Use in Antigravity (agy) when the user explicitly asks to watch or babysit a PR; never merge automatically.
 ---
 
 # PR Watchdog (Antigravity / agy)
@@ -25,8 +25,10 @@ on that PR's head branch:
 - retarget a stacked PR's base branch to `main` when its explicitly documented
   preceding feature branch has already been merged into `main` (and then rebase
   the PR head onto `main`);
-- post the exact PR comment `@codex, review` after each successful push (to
-  trigger the repository's external GitHub review bot).
+- post the exact PR comment `@codex, review` when the current head/base pair
+  has no Codex review (and no prior trigger for that pair) yet, and again
+  after each successful push (to trigger the repository's external GitHub
+  review bot).
 
 It does not authorize merging or closing the PR, changing its base to an
 arbitrary branch (outside retargeting a merged-predecessor stacked PR to
