@@ -176,6 +176,96 @@ void TieredRevisionService::attach() {
     renew_thread_ = std::thread(&TieredRevisionService::renewal_loop, this);
 }
 
+void TieredRevisionService::refresh_backings() {
+    std::vector<ObjectId> newly_backed;
+    std::vector<std::string> stale_pins;
+    {
+        std::lock_guard lock(mu_);
+        if (!attached_) return;
+
+        std::map<ObjectId, ObjectId> fresh_map;
+        std::set<ObjectId> active_revs;
+        const std::string h("\0forkfs-history/", 16);
+        const std::string shd_pfx = h + "remote_backing_shard/";
+        auto backings = container_.list_remote_backings();
+
+        {
+            std::lock_guard clock(container_.mutex_);
+            for (const auto& [rhex, meta_raw] : backings) {
+                auto rev_opt = rev_hex_decode_32(rhex);
+                if (!rev_opt) continue;
+                auto parsed = rev_parse_json_strict(meta_raw);
+                if (parsed.ok && parsed.value.is_object()) {
+                    auto rit = parsed.value.as_object().find("repository_id");
+                    if (rit != parsed.value.as_object().end() && rit->second.is_string() &&
+                        !remote_.config().repository_id.empty() &&
+                        rit->second.as_string() != remote_.config().repository_id) {
+                        continue;
+                    }
+                }
+                active_revs.insert(*rev_opt);
+                const std::string rev_shd_pfx = shd_pfx + rhex + "/";
+                for (const auto& sk : container_.journal_->keys(rev_shd_pfx)) {
+                    auto raw = container_.journal_->get(sk);
+                    if (raw.size() < 12 || std::memcmp(raw.data(), "FFRSHD01", 8) != 0) continue;
+                    uint32_t cnt = load_le32(raw.data() + 8);
+                    if (raw.size() != 12 + static_cast<size_t>(cnt) * 36) continue;
+                    size_t pos = 12;
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        ObjectId oid{};
+                        std::memcpy(oid.data(), raw.data() + pos, 32);
+                        fresh_map[oid] = *rev_opt;
+                        pos += 36;
+                    }
+                }
+            }
+        }
+
+        object_to_revision_ = std::move(fresh_map);
+
+        for (auto it = rev_pins_.begin(); it != rev_pins_.end();) {
+            if (!active_revs.contains(it->first)) {
+                if (!it->second.pin_id.empty()) stale_pins.push_back(it->second.pin_id);
+                it = rev_pins_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto& rev_id : active_revs) {
+            if (!rev_pins_.contains(rev_id) ||
+                (rev_pins_[rev_id].pin_id.empty() && !rev_pins_[rev_id].read_only_fallback)) {
+                PinEntry pe;
+                pe.revisions = {rev_id};
+                rev_pins_[rev_id] = std::move(pe);
+                newly_backed.push_back(rev_id);
+            }
+        }
+    }
+
+    for (const auto& pid : stale_pins) {
+        try {
+            remote_.release_pin(pid);
+        } catch (...) {
+        }
+    }
+    for (const auto& rev_id : newly_backed) {
+        try {
+            PinEntry pe;
+            acquire_pin_unlocked({rev_id}, "fork_lazy", pe);
+            std::lock_guard lock(mu_);
+            if (rev_pins_.contains(rev_id)) {
+                rev_pins_[rev_id] = std::move(pe);
+            } else if (!pe.pin_id.empty()) {
+                try { remote_.release_pin(pe.pin_id); } catch (...) {}
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard lock(mu_);
+            last_error_ = e.what();
+        }
+    }
+    renew_cv_.notify_all();
+}
+
 void TieredRevisionService::detach() {
     std::thread to_join;
     {
@@ -418,6 +508,31 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         }
     } cleanup{remote_, pe.pin_id, keep_pin};
 
+    auto reacquire_pull_pin = [&]() {
+        if (!pe.pin_id.empty()) {
+            try { remote_.release_pin(pe.pin_id); } catch (...) {}
+            pe.pin_id.clear();
+        }
+        acquire_pin_unlocked({target_rev}, pin_reason, pe);
+        scope_kind = (!pe.pin_id.empty() && !pe.read_only_fallback) ? "pin" : "revision";
+        scope_id = (!pe.pin_id.empty() && !pe.read_only_fallback) ? pe.pin_id : rev_hex_encode(target_rev);
+    };
+
+    auto maybe_renew_pull_pin = [&]() {
+        if (pe.read_only_fallback || pe.pin_id.empty()) return;
+        if (std::chrono::steady_clock::now() < pe.next_renew) return;
+        try {
+            auto exp = remote_.renew_pin_with_expiry(pe.pin_id);
+            pe.next_renew = compute_next_renew(exp, limits.default_lease_seconds);
+        } catch (const RevisionServiceError& e) {
+            if (e.code == "PIN_EXPIRED" || e.http_status == 410 || e.http_status == 404) {
+                reacquire_pull_pin();
+            } else {
+                throw;
+            }
+        }
+    };
+
     auto meta_opt = remote_.get_revision_meta(target_rev);
     if (!meta_opt) {
         throw RevisionServiceError(404, "NOT_FOUND",
@@ -425,14 +540,13 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     }
     const auto& meta = *meta_opt;
 
-    // 2. Walk & cryptographically verify complete FFIN0001 Merkle inventory to obtain
-    //    authoritative (object_id -> payload_len) for every object in the closure!
-    std::vector<RevInventoryEntry> inv_entries =
-        remote_.walk_inventory(target_rev, meta.inventory_root, meta.object_count, meta.payload_bytes);
+    // 2. Walk & cryptographically verify complete FFIN0001 Merkle inventory (renewing pin on large trees).
+    std::vector<RevInventoryEntry> inv_entries = remote_.walk_inventory(
+        target_rev, meta.inventory_root, meta.object_count, meta.payload_bytes, maybe_renew_pull_pin);
     std::map<ObjectId, uint32_t> inv_sizes;
     for (const auto& e : inv_entries) inv_sizes[e.object_id] = e.payload_len;
 
-    // Helper to fetch a batch of objects by ID using verified inventory lengths.
+    // Helper to fetch a batch of objects by ID using verified inventory lengths, renewing/reacquiring pin.
     std::map<ObjectId, Bytes> fetched_meta;
     LocalRevisionProvider local(container_);
 
@@ -465,9 +579,22 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
             std::vector<RevInventoryEntry> req;
             req.reserve(missing.size());
             for (const auto& id : missing) req.push_back({id, inv_sizes.at(id)});
-            auto recs = remote_.batch_get_objects(scope_kind, scope_id, req);
-            for (auto& rec : recs) {
-                fetched_meta[rec.object_id] = std::move(rec.payload);
+            for (int pin_attempt = 0; pin_attempt < 2; ++pin_attempt) {
+                maybe_renew_pull_pin();
+                try {
+                    auto recs = remote_.batch_get_objects(scope_kind, scope_id, req);
+                    for (auto& rec : recs) {
+                        fetched_meta[rec.object_id] = std::move(rec.payload);
+                    }
+                    break;
+                } catch (const RevisionServiceError& e) {
+                    if (pin_attempt == 0 && scope_kind == "pin" &&
+                        (e.code == "PIN_EXPIRED" || e.http_status == 410)) {
+                        reacquire_pull_pin();
+                        continue;
+                    }
+                    throw;
+                }
             }
         }
     };

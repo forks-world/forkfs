@@ -75,6 +75,7 @@ public:
     // RemoteObjectSource interface (invoked by Journal::get_object on local miss).
     std::optional<Bytes> fetch_object(const ObjectId& id) override;
     RemoteTierStats stats() const override;
+    void refresh_backings() override;
 
     RemoteRevisionProvider& remote() { return remote_; }
     const RemoteRevisionProvider& remote() const { return remote_; }

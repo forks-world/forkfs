@@ -1,9 +1,11 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #include <set>
@@ -44,6 +46,8 @@ public:
     // Throws std::system_error(EIO, std::generic_category(), "REMOTE_UNAVAILABLE: ...") on offline/network/integrity errors.
     virtual std::optional<std::vector<unsigned char>> fetch_object(const std::array<unsigned char,32>& id) = 0;
     virtual RemoteTierStats stats() const = 0;
+    // Refreshes in-memory remote-backing mappings and active pins after a lazy pull or hydration.
+    virtual void refresh_backings() {}
 };
 
 class Journal {
@@ -72,10 +76,14 @@ public:
     bool has_local_object(const std::array<unsigned char,32>& id) const;
     bool is_remote_backed(const std::array<unsigned char,32>& id) const;
     std::optional<uint32_t> remote_object_size(const std::array<unsigned char,32>& id) const;
+    std::set<std::array<unsigned char,32>> snapshot_remote_backed_ids() const;
     void set_remote_backing_index(std::map<std::array<unsigned char,32>, uint32_t> sizes);
     void set_remote_source(std::shared_ptr<RemoteObjectSource> source);
-    std::shared_ptr<RemoteObjectSource> remote_source() const { return remote_source_; }
-    bool has_remote_backing_entries() const { return !remote_object_sizes_.empty(); }
+    std::shared_ptr<RemoteObjectSource> remote_source() const {
+        std::shared_lock lock(remote_backing_mu_);
+        return remote_source_;
+    }
+    bool has_remote_backing_entries() const { return has_remote_backings_.load(std::memory_order_acquire); }
     bool requires_reopen() const;
     static std::array<unsigned char,32> object_id(const std::vector<unsigned char>& value);
     std::vector<std::string> keys(const std::string& prefix) const;
@@ -101,6 +109,8 @@ private:
     std::vector<unsigned char> read_object(const std::array<unsigned char,32>& id) const;
     bool tail_ = false;
     bool poisoned_ = false;
+    mutable std::shared_mutex remote_backing_mu_;
+    std::atomic<bool> has_remote_backings_{false};
     std::map<std::array<unsigned char,32>, uint32_t> remote_object_sizes_;
     std::shared_ptr<RemoteObjectSource> remote_source_;
 };

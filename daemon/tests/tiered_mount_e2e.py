@@ -180,6 +180,50 @@ def main():
         run([forkfsd, "request", str(sock), "fs-write", "/local.txt", str(f_local), "--world", "work"])
         assert run([forkfsd, "request", str(sock), "fs-cat", "/local.txt", "--world", "work"]).stdout == b"written-locally-in-mode-a"
 
+        # Publish a new v2 revision with a distinct chunk, then run fs-pull --lazy OVER RPC on the already-running daemon!
+        chunk0_v2 = b"V" * 65536
+        f_c0_v2 = tmp / "c0_v2.bin"
+        f_c0_v2.write_bytes(chunk0_v2)
+        run([forkfsd, "fs-write-at", repo_a, "/big.bin", "0", str(f_c0_v2)])
+        run([forkfsd, "fs-snapshot", repo_a, "v2"])
+        run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v2",
+                "main",
+                "--expected-generation",
+                "1",
+                "--remote",
+                "origin",
+                "--token-env",
+                "FORKFS_TEST_TOK",
+            ],
+            env=env_tok,
+        )
+        rpc_lazy = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "request",
+                    str(sock),
+                    "fs-pull",
+                    "main",
+                    "lazy-v2",
+                    "--lazy",
+                    "--fork",
+                    "work-v2",
+                    "--remote",
+                    "origin",
+                    "--token",
+                    rev_e2e.TOKEN,
+                ]
+            ).stdout
+        )
+        assert rpc_lazy["offline_complete"] is False, rpc_lazy
+        assert run([forkfsd, "request", str(sock), "fs-read-at", "/big.bin", "0", "65536", "--world", "work-v2"]).stdout == chunk0_v2
+
         # Stop remote server -> cached chunk 0 & local file STILL work, uncached chunk 2 fails with EIO!
         server.shutdown()
         server.server_close()
@@ -206,7 +250,7 @@ def main():
         try:
             run([forkfsd, "fs-remote-set", repo_b, "origin", ep2, "--repo-id", shared_repo_id])
             run(
-                [forkfsd, "fs-hydrate", repo_b, v1_id, "lazy-main", "--remote", "origin", "--token-env", "FORKFS_TEST_TOK"],
+                [forkfsd, "fs-hydrate", repo_b, rpc_lazy["revision_id"], "lazy-v2", "--remote", "origin", "--token-env", "FORKFS_TEST_TOK"],
                 env=env_tok,
             )
         finally:

@@ -3654,10 +3654,18 @@ std::string run_remote_revision_command(Container& container,
     if (lazy_mode) {
         auto tiered = TieredRevisionService::create(container, remote.config(),
                                                     has_remote_flag ? remote_name : "");
-        return tiered->pull_lazy(opts).to_json();
+        auto json = tiered->pull_lazy(opts).to_json();
+        if (auto attached = container.remote_source()) {
+            attached->refresh_backings();
+        }
+        return json;
     }
     LocalRevisionProvider local(container);
-    return remote.pull_revision(local, opts).to_json();
+    auto json = remote.pull_revision(local, opts).to_json();
+    if (auto attached = container.remote_source()) {
+        attached->refresh_backings();
+    }
+    return json;
 }
 
 } // namespace forkfs

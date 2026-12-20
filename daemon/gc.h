@@ -117,6 +117,7 @@ private:
     LevelStore::Snapshot start_snap_{};
     LevelStore::Snapshot remark_snap_{};
     std::set<Id> live_;
+    std::set<Id> remote_backed_ids_;
     std::set<std::pair<Id, int>> expanded_;
     std::vector<std::pair<Id, int>> pending_;
     std::vector<Id> pending_sweep_objects_;
