@@ -744,11 +744,6 @@ public:
                                                   std::chrono::steady_clock::time_point deadline,
                                                   std::string& err,
                                                   bool& client_err_out) {
-        ScopedFd sock;
-        if (!connect_tcp_socket(ep.host, ep.port, deadline, sock, err)) {
-            return nullptr;
-        }
-
         SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) {
             err = openssl_last_error("SSL_CTX_new failed");
@@ -838,6 +833,12 @@ public:
                 free_all();
                 return nullptr;
             }
+        }
+
+        ScopedFd sock;
+        if (!connect_tcp_socket(ep.host, ep.port, deadline, sock, err)) {
+            free_all();
+            return nullptr;
         }
 
         if (SSL_set_fd(ssl, sock.fd) != 1) {
