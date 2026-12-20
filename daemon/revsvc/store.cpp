@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -428,13 +429,64 @@ int64_t now_utc_seconds() {
     return static_cast<int64_t>(std::time(nullptr));
 }
 
+namespace {
+std::mutex g_locked_data_dirs_mu;
+std::set<std::string> g_locked_data_dirs;
+} // namespace
+
 RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
     if (cfg_.data_dir.empty()) {
         throw std::invalid_argument("RevSvcStore requires non-empty data_dir");
     }
     if (!cfg_.read_only) {
-        create_directories_durable(cfg_.data_dir / "repos");
-        recover_pending_transactions();
+        create_directories_durable(cfg_.data_dir);
+        std::error_code ec;
+        auto canon_path = std::filesystem::weakly_canonical(cfg_.data_dir, ec);
+        std::string canon = ec ? cfg_.data_dir.lexically_normal().string() : canon_path.string();
+        {
+            std::lock_guard lk(g_locked_data_dirs_mu);
+            if (!g_locked_data_dirs.insert(canon).second) {
+                throw std::runtime_error("data_dir is already locked by another writable RevSvcStore: " + canon);
+            }
+            locked_data_dir_key_ = canon;
+        }
+        try {
+            auto lock_path = cfg_.data_dir / ".revsvc.lock";
+            int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+            if (fd < 0) {
+                throw std::runtime_error("failed to open storage lock file " + lock_path.string() + ": " +
+                                         std::strerror(errno));
+            }
+            if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+                int err = errno;
+                ::close(fd);
+                throw std::runtime_error("data_dir is already locked by another writable RevSvcStore (" +
+                                         lock_path.string() + "): " + std::strerror(err));
+            }
+            data_dir_lock_fd_ = fd;
+            create_directories_durable(cfg_.data_dir / "repos");
+            recover_pending_transactions();
+        } catch (...) {
+            release_data_dir_lock();
+            throw;
+        }
+    }
+}
+
+RevSvcStore::~RevSvcStore() {
+    release_data_dir_lock();
+}
+
+void RevSvcStore::release_data_dir_lock() noexcept {
+    if (data_dir_lock_fd_ >= 0) {
+        (void)::flock(data_dir_lock_fd_, LOCK_UN);
+        ::close(data_dir_lock_fd_);
+        data_dir_lock_fd_ = -1;
+    }
+    if (!locked_data_dir_key_.empty()) {
+        std::lock_guard lk(g_locked_data_dirs_mu);
+        g_locked_data_dirs.erase(locked_data_dir_key_);
+        locked_data_dir_key_.clear();
     }
 }
 
@@ -1788,11 +1840,31 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
 
     if (state == "committed") {
         auto meta = read_json_file(revision_path(repo_id, *rev_id));
+        if (!meta || !meta->is_object()) {
+            throw ApiError(500, "INTEGRITY_ERROR", "verified revision metadata missing for committed upload");
+        }
+        const auto& mo = meta->as_object();
+        if (exp_count) {
+            auto actual_count = mo.contains("object_count") && mo.at("object_count").is_string()
+                                    ? rev_parse_u64_string(mo.at("object_count").as_string())
+                                    : std::nullopt;
+            if (!actual_count || *actual_count != *exp_count) {
+                throw ApiError(422, "INVALID_CLOSURE", "expected_object_count mismatch on committed upload");
+            }
+        }
+        if (exp_bytes) {
+            auto actual_bytes = mo.contains("payload_bytes") && mo.at("payload_bytes").is_string()
+                                    ? rev_parse_u64_string(mo.at("payload_bytes").as_string())
+                                    : std::nullopt;
+            if (!actual_bytes || *actual_bytes != *exp_bytes) {
+                throw ApiError(422, "INVALID_CLOSURE", "expected_payload_bytes mismatch on committed upload");
+            }
+        }
         RevJson::Object out;
         out["upload_id"] = upload_id;
         out["revision_id"] = rev_hex;
         out["state"] = "committed";
-        if (meta) out["revision"] = *meta;
+        out["revision"] = *meta;
         StoredResponse resp;
         resp.http_status = 200;
         resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(out))));

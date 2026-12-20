@@ -81,6 +81,12 @@ int64_t now_utc_seconds();
 class RevSvcStore {
 public:
     explicit RevSvcStore(StoreConfig cfg);
+    ~RevSvcStore();
+
+    RevSvcStore(const RevSvcStore&) = delete;
+    RevSvcStore& operator=(const RevSvcStore&) = delete;
+    RevSvcStore(RevSvcStore&&) = delete;
+    RevSvcStore& operator=(RevSvcStore&&) = delete;
 
     const StoreConfig& config() const { return cfg_; }
 
@@ -201,8 +207,12 @@ private:
     };
 
     StoreConfig cfg_;
+    int data_dir_lock_fd_ = -1;
+    std::string locked_data_dir_key_;
     std::mutex repos_mu_;
     std::map<std::string, std::shared_ptr<RepoState>> repos_;
+
+    void release_data_dir_lock() noexcept;
 
     std::shared_ptr<RepoState> repo_state(const std::string& repo_id);
     void require_writable() const;

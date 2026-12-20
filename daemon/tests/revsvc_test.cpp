@@ -364,79 +364,123 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
 
     StoreConfig cfg;
     cfg.data_dir = tmp / "revsvc_data";
-    RevSvcStore store(cfg);
     RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
 
-    auto upload_and_commit = [&](const ObjectId& rid, const std::vector<RevPackRecord>& recs, const std::string& tag) {
-        RevJson::Object ureq;
-        ureq["revision_id"] = rev_hex_encode(rid);
-        auto uresp = store.create_upload(repo_id, "bob", "ik-u-" + tag, RevJson(ureq));
-        auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value;
-        std::string uid = uj.as_object().at("upload_id").as_string();
+    {
+        RevSvcStore store(cfg);
 
-        Bytes pack = rev_encode_pack(rev_pack_context_hash(repo_bytes, "upload", uid), recs);
-        (void)store.upload_pack(repo_id, "bob", uid, "ik-p-" + tag, pack);
-        (void)store.commit_upload(repo_id, "bob", uid, "ik-c-" + tag, RevJson(RevJson::Object{}));
-    };
+        // Concurrent writable writer sharing the same data_dir MUST be rejected by exclusive lock!
+        bool second_writer_rejected = false;
+        try {
+            RevSvcStore conflict_writer(cfg);
+            (void)conflict_writer;
+        } catch (const std::runtime_error&) {
+            second_writer_rejected = true;
+        }
+        check(second_writer_rejected, "concurrent writable RevSvcStore on same data_dir rejected");
 
-    upload_and_commit(rev_a, recs_a, "a");
-    upload_and_commit(rev_b, recs_b, "b");
+        auto upload_and_commit = [&](const ObjectId& rid, const std::vector<RevPackRecord>& recs, const std::string& tag) {
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(rid);
+            auto uresp = store.create_upload(repo_id, "bob", "ik-u-" + tag, RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value;
+            std::string uid = uj.as_object().at("upload_id").as_string();
 
-    // Reject unknown JSON field with 400 INVALID_ARGUMENT
-    bool rejected_unknown = false;
-    try {
-        RevJson::Object bad_req;
-        bad_req["revision_id"] = rev_hex_encode(rev_a);
-        bad_req["unknown_extra_field"] = true;
-        (void)store.create_upload(repo_id, "bob", "ik-unk", RevJson(std::move(bad_req)));
-    } catch (const ApiError& e) {
-        rejected_unknown = (e.http_status == 400 && e.code == "INVALID_ARGUMENT");
+            Bytes pack = rev_encode_pack(rev_pack_context_hash(repo_bytes, "upload", uid), recs);
+            (void)store.upload_pack(repo_id, "bob", uid, "ik-p-" + tag, pack);
+            (void)store.commit_upload(repo_id, "bob", uid, "ik-c-" + tag, RevJson(RevJson::Object{}));
+        };
+
+        upload_and_commit(rev_a, recs_a, "a");
+        upload_and_commit(rev_b, recs_b, "b");
+
+        // Already-verified upload:commit MUST still validate expected_object_count & expected_payload_bytes!
+        {
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(rev_a);
+            auto uresp = store.create_upload(repo_id, "bob", "ik-u-already", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            check(uj.at("state").as_string() == "committed", "create_upload on verified rev returns committed");
+            std::string uid = uj.at("upload_id").as_string();
+
+            bool rejected_bad_totals = false;
+            try {
+                RevJson::Object bad_commit;
+                bad_commit["expected_object_count"] = "0";
+                bad_commit["expected_payload_bytes"] = "0";
+                (void)store.commit_upload(repo_id, "bob", uid, "ik-c-already-bad", RevJson(std::move(bad_commit)));
+            } catch (const ApiError& e) {
+                rejected_bad_totals = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+            }
+            check(rejected_bad_totals, "committed upload:commit rejects mismatched expected totals with 422 INVALID_CLOSURE");
+
+            const auto& rmeta = uj.at("revision").as_object();
+            RevJson::Object good_commit;
+            good_commit["expected_object_count"] = rmeta.at("object_count").as_string();
+            good_commit["expected_payload_bytes"] = rmeta.at("payload_bytes").as_string();
+            auto ok_commit = store.commit_upload(repo_id, "bob", uid, "ik-c-already-ok", RevJson(std::move(good_commit)));
+            check(ok_commit.http_status == 200, "committed upload:commit accepts exact expected totals");
+        }
+
+        // Reject unknown JSON field with 400 INVALID_ARGUMENT
+        bool rejected_unknown = false;
+        try {
+            RevJson::Object bad_req;
+            bad_req["revision_id"] = rev_hex_encode(rev_a);
+            bad_req["unknown_extra_field"] = true;
+            (void)store.create_upload(repo_id, "bob", "ik-unk", RevJson(std::move(bad_req)));
+        } catch (const ApiError& e) {
+            rejected_unknown = (e.http_status == 400 && e.code == "INVALID_ARGUMENT");
+        }
+        check(rejected_unknown, "unknown JSON field rejected with 400 INVALID_ARGUMENT");
+
+        // Scope isolation: requesting unique_to_b under revision scope rev_a MUST fail with 403 OBJECT_NOT_IN_SCOPE!
+        bool blocked_probe = false;
+        try {
+            RevJson::Object bg;
+            bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}};
+            bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
+            (void)store.batch_get_objects(repo_id, RevJson(std::move(bg)));
+        } catch (const ApiError& e) {
+            blocked_probe = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
+        }
+        check(blocked_probe, "out-of-scope object probe rejected with 403 OBJECT_NOT_IN_SCOPE");
+
+        // CAS create + idempotent replay + 409 IDEMPOTENCY_CONFLICT + 409 NON_FAST_FORWARD
+        RevJson::Object cas1;
+        cas1["revision_id"] = rev_hex_encode(rev_b);
+        cas1["expected_generation"] = nullptr;
+        auto cresp1 = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+        auto cresp1_replay = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+        check(cresp1.body == cresp1_replay.body, "idempotent CAS replay returns identical response");
+
+        bool got_idem_conflict = false;
+        try {
+            RevJson::Object cas_diff = cas1;
+            cas_diff["revision_id"] = rev_hex_encode(rev_a);
+            (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas_diff));
+        } catch (const ApiError& e) {
+            got_idem_conflict = (e.http_status == 409 && e.code == "IDEMPOTENCY_CONFLICT");
+        }
+        check(got_idem_conflict, "different body with same Idempotency-Key returns 409 IDEMPOTENCY_CONFLICT");
+
+        // Moving main backwards from rev_b -> rev_a with allow_non_fast_forward=false returns 409 NON_FAST_FORWARD!
+        bool got_nff = false;
+        try {
+            RevJson::Object cas_back;
+            cas_back["revision_id"] = rev_hex_encode(rev_a);
+            cas_back["expected_generation"] = "1";
+            (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-back", RevJson(cas_back));
+        } catch (const ApiError& e) {
+            got_nff = (e.http_status == 409 && e.code == "NON_FAST_FORWARD");
+        }
+        check(got_nff, "non-fast-forward CAS rejected with 409 NON_FAST_FORWARD");
     }
-    check(rejected_unknown, "unknown JSON field rejected with 400 INVALID_ARGUMENT");
-
-    // Scope isolation: requesting unique_to_b under revision scope rev_a MUST fail with 403 OBJECT_NOT_IN_SCOPE!
-    bool blocked_probe = false;
-    try {
-        RevJson::Object bg;
-        bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}};
-        bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
-        (void)store.batch_get_objects(repo_id, RevJson(std::move(bg)));
-    } catch (const ApiError& e) {
-        blocked_probe = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
-    }
-    check(blocked_probe, "out-of-scope object probe rejected with 403 OBJECT_NOT_IN_SCOPE");
-
-    // CAS create + idempotent replay + 409 IDEMPOTENCY_CONFLICT + 409 NON_FAST_FORWARD
-    RevJson::Object cas1;
-    cas1["revision_id"] = rev_hex_encode(rev_b);
-    cas1["expected_generation"] = nullptr;
-    auto cresp1 = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
-    auto cresp1_replay = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
-    check(cresp1.body == cresp1_replay.body, "idempotent CAS replay returns identical response");
-
-    bool got_idem_conflict = false;
-    try {
-        RevJson::Object cas_diff = cas1;
-        cas_diff["revision_id"] = rev_hex_encode(rev_a);
-        (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas_diff));
-    } catch (const ApiError& e) {
-        got_idem_conflict = (e.http_status == 409 && e.code == "IDEMPOTENCY_CONFLICT");
-    }
-    check(got_idem_conflict, "different body with same Idempotency-Key returns 409 IDEMPOTENCY_CONFLICT");
-
-    // Moving main backwards from rev_b -> rev_a with allow_non_fast_forward=false returns 409 NON_FAST_FORWARD!
-    bool got_nff = false;
-    try {
-        RevJson::Object cas_back;
-        cas_back["revision_id"] = rev_hex_encode(rev_a);
-        cas_back["expected_generation"] = "1";
-        (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-back", RevJson(cas_back));
-    } catch (const ApiError& e) {
-        got_nff = (e.http_status == 409 && e.code == "NON_FAST_FORWARD");
-    }
-    check(got_nff, "non-fast-forward CAS rejected with 409 NON_FAST_FORWARD");
 
     // Restart durability: open brand-new RevSvcStore on same data_dir and verify ref & receipt survive!
+    std::string rec_resp_str;
+    RevJson::Object cas_req_body;
+    auto tdir = cfg.data_dir / "repos" / repo_id / "tx";
     {
         RevSvcStore reopened(cfg);
         auto r = reopened.get_ref(repo_id, "main", "");
@@ -464,7 +508,6 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
               "receipt lookup keys use unambiguous delimiters without concatenation collision");
 
         // Crash recovery regression: plant an uncommitted WAL tx/ record for a new ref and reopen store.
-        auto tdir = cfg.data_dir / "repos" / repo_id / "tx";
         std::filesystem::create_directories(tdir);
         RevJson::Object rec_ref;
         rec_ref["name"] = "recovered-ref";
@@ -498,8 +541,7 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         RevJson::Object rec_resp;
         rec_resp["ref"] = RevJson(rec_ref);
         rec_resp["receipt"] = RevJson(rec_rcpt);
-        std::string rec_resp_str = rev_serialize_json(RevJson(std::move(rec_resp)));
-        RevJson::Object cas_req_body;
+        rec_resp_str = rev_serialize_json(RevJson(std::move(rec_resp)));
         cas_req_body["revision_id"] = rev_hex_encode(rev_a);
         cas_req_body["expected_generation"] = nullptr;
         std::string rec_req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(RevJson(cas_req_body))));
@@ -521,7 +563,10 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             std::string s = rev_serialize_json(RevJson(std::move(tx)));
             out.write(s.data(), static_cast<std::streamsize>(s.size()));
         }
+    }
 
+    std::string cur;
+    {
         RevSvcStore recovered(cfg);
         check(!std::filesystem::exists(tdir / "1_rcpt_recovered_01.json"),
               "startup recovery cleaned up applied WAL tx file");
@@ -538,7 +583,6 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         // Renew upload & pin extend-only contract: renewing with a smaller lease/ttl MUST NOT shorten expires_at.
         {
             RevJson::Object ureq;
-            ureq["revision_id"] = rev_hex_encode(rev_a);
             ureq["lease_seconds"] = "900";
             // Create a fresh upload for an uncommitted revision_id so it stays open for renewal.
             Bytes raw_dummy(16, 0x42);
@@ -575,7 +619,6 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
 
         // Ref pagination snapshot & expiry regression:
         // Create "pg/a" and "pg/c", list with limit=1, then create "pg/b" before page 2 -> page 2 must return "pg/c" (not "pg/b").
-        // Reopening store (restart) or expiring view_ttl must reject the cursor with 410 REF_VIEW_EXPIRED.
         {
             RevJson::Object c_a;
             c_a["revision_id"] = rev_hex_encode(rev_a);
@@ -591,7 +634,7 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
                       p1.at("refs").as_array()[0].as_object().at("name").as_string() == "pg/a",
                   "page 1 returns pg/a");
             check(p1.at("next_cursor").is_string(), "page 1 emits opaque cursor");
-            std::string cur = p1.at("next_cursor").as_string();
+            cur = p1.at("next_cursor").as_string();
             std::string view_exp = p1.at("view_expires_at").as_string();
 
             // Create pg/b between pages.
@@ -606,31 +649,35 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
                   "page 2 uses fixed names snapshot and skips newly created pg/b");
             check(p2.at("next_cursor").is_null(), "page 2 ends snapshot pagination");
             check(p2.at("view_expires_at").as_string() == view_exp, "page 2 preserves snapshot view_expires_at");
-
-            // After restart (new RevSvcStore instance), old cursor must fail with 410 REF_VIEW_EXPIRED.
-            RevSvcStore restarted(cfg);
-            bool got_expired_restart = false;
-            try {
-                (void)restarted.list_refs(repo_id, "pg/", cur, 1);
-            } catch (const ApiError& e) {
-                got_expired_restart = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
-            }
-            check(got_expired_restart, "cursor from before restart returns 410 REF_VIEW_EXPIRED");
-
-            // Expired TTL cursor returns 410 REF_VIEW_EXPIRED.
-            StoreConfig short_cfg = cfg;
-            short_cfg.ref_view_ttl_seconds = 0;
-            RevSvcStore short_store(short_cfg);
-            auto sp1 = short_store.list_refs(repo_id, "pg/", "", 1).as_object();
-            check(sp1.at("next_cursor").is_string(), "short-ttl page 1 emits cursor");
-            bool got_expired_ttl = false;
-            try {
-                (void)short_store.list_refs(repo_id, "pg/", sp1.at("next_cursor").as_string(), 1);
-            } catch (const ApiError& e) {
-                got_expired_ttl = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
-            }
-            check(got_expired_ttl, "expired ref view cursor returns 410 REF_VIEW_EXPIRED");
         }
+    }
+
+    // After restart (new RevSvcStore instance), old cursor must fail with 410 REF_VIEW_EXPIRED.
+    {
+        RevSvcStore restarted(cfg);
+        bool got_expired_restart = false;
+        try {
+            (void)restarted.list_refs(repo_id, "pg/", cur, 1);
+        } catch (const ApiError& e) {
+            got_expired_restart = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+        }
+        check(got_expired_restart, "cursor from before restart returns 410 REF_VIEW_EXPIRED");
+    }
+
+    // Expired TTL cursor returns 410 REF_VIEW_EXPIRED.
+    {
+        StoreConfig short_cfg = cfg;
+        short_cfg.ref_view_ttl_seconds = 0;
+        RevSvcStore short_store(short_cfg);
+        auto sp1 = short_store.list_refs(repo_id, "pg/", "", 1).as_object();
+        check(sp1.at("next_cursor").is_string(), "short-ttl page 1 emits cursor");
+        bool got_expired_ttl = false;
+        try {
+            (void)short_store.list_refs(repo_id, "pg/", sp1.at("next_cursor").as_string(), 1);
+        } catch (const ApiError& e) {
+            got_expired_ttl = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+        }
+        check(got_expired_ttl, "expired ref view cursor returns 410 REF_VIEW_EXPIRED");
     }
 }
 
