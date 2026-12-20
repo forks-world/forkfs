@@ -1050,15 +1050,26 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         c.put_publish_job(sample.job_id, rev_serialize_json(sample.to_json()));
         c.put_publish_receipt("rcpt_sample_01", R"({"receipt_id":"rcpt_sample_01","ref":"main"})");
         c.put_publish_receipt("receipt:123/abc+xyz=", R"({"receipt_id":"receipt:123/abc+xyz=","ref":"main"})");
+        // Same opaque receipt_id across two distinct remote destinations MUST NOT overwrite each other!
+        c.put_publish_receipt("rcpt_shared", R"({"receipt_id":"rcpt_shared","ref":"dest1"})", "dest1-scope");
+        c.put_publish_receipt("rcpt_shared", R"({"receipt_id":"rcpt_shared","ref":"dest2"})", "dest2-scope");
+        auto r_d1 = c.get_publish_receipt("rcpt_shared", "dest1-scope");
+        auto r_d2 = c.get_publish_receipt("rcpt_shared", "dest2-scope");
+        check(r_d1.has_value() && r_d1->find("dest1") != std::string::npos &&
+                  r_d2.has_value() && r_d2->find("dest2") != std::string::npos,
+              "destination-scoped receipts with identical receipt_id stay isolated");
         check(c.get_publish_job("job_sample_01").has_value(), "get_publish_job finds saved job");
         check(c.get_publish_receipt("rcpt_sample_01").has_value(), "get_publish_receipt finds saved receipt");
         check(c.get_publish_receipt("receipt:123/abc+xyz=").has_value(),
               "get_publish_receipt accepts protocol-valid opaque ASCII receipt IDs");
         bool saw_opaque = false;
+        int shared_count = 0;
         for (const auto& [rid, _] : c.list_publish_receipts()) {
             if (rid == "receipt:123/abc+xyz=") saw_opaque = true;
+            if (rid == "rcpt_shared") ++shared_count;
         }
         check(saw_opaque, "list_publish_receipts decodes opaque ASCII receipt IDs");
+        check(shared_count == 2, "list_publish_receipts returns both destination-scoped receipts");
     }
 
     // Reopen, GC, verify persistence
@@ -1092,6 +1103,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     std::atomic<bool> stop{false};
     std::atomic<bool> drop_cas_once{true};
+    std::atomic<bool> corrupt_cas_json_once{false};
     std::atomic<bool> fail_pack_once{false};
     std::atomic<bool> conflict_cas_once{false};
     std::atomic<bool> expired_upload_once{false};
@@ -1241,6 +1253,9 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                     committed_rev_hex = rhex;
                     if (drop_cas_once.exchange(false)) {
                         send_json(503, R"({"error":{"code":"TRANSIENT_DROP","message":"response lost after commit","retryable":true}})");
+                    } else if (corrupt_cas_json_once.exchange(false)) {
+                        // Simulates a non-retryable 502/parse failure AFTER the service committed CAS!
+                        send_json(200, "not-valid-json-after-cas-commit");
                     } else {
                         send_json(200,
                                   "{\"ref\":{\"name\":\"main\",\"revision_id\":\"" + rhex +
@@ -1316,10 +1331,44 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(uploads_created.load() == uploads_before_resume,
               "reconciled resume performed zero redundant uploads");
         check(c.list_publish_pins().empty(), "successful resume releases publish_pin");
-        check(c.get_publish_receipt("rcpt_001").has_value(), "reconciled receipt persisted locally");
+        std::string status_json = run_remote_revision_command(c, {"fs-publish-status", job.job_id});
+        check(status_json.find("\"receipt_id\":\"rcpt_001\"") != std::string::npos &&
+                  status_json.find("\"receipt\":{") != std::string::npos,
+              "reconciled destination-scoped receipt persisted and returned by fs-publish-status");
         auto done_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
         check(done_job.state == "REMOTE_PUBLISHED" && done_job.receipt_id == "rcpt_001",
               "resumed job transitioned to REMOTE_PUBLISHED");
+    }
+
+    // (a1b) Non-retryable parse/502 error AFTER CAS commits MUST retain publish_pin and still reconcile!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        corrupt_cas_json_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-corrupt-cas-json";
+        bool got_proto_err = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            got_proto_err = (!e.retryable && e.code == "PROTOCOL_ERROR");
+        }
+        check(got_proto_err, "corrupt CAS response produces non-retryable PROTOCOL_ERROR");
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-corrupt-cas-json") {
+                jid = id;
+                check(j.state == "FAILED" && j.cas_attempted && !j.publish_pin_id.empty(),
+                      "non-retryable error during uncertain CAS retains publish_pin");
+            }
+        }
+        check(!jid.empty() && c.list_publish_pins().size() == 1, "uncertain CAS pin still active");
+        PublishResult rec = remote.resume_publish_job(local, jid);
+        check(rec.receipt.receipt_id == "rcpt_001" && c.list_publish_pins().empty(),
+              "resume reconciles uncertain CAS after non-retryable parse error and releases pin");
     }
 
     // (a2) Cancelling a job whose CAS committed remotely reconciles REMOTE_PUBLISHED & refuses CANCELLED!

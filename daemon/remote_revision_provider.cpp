@@ -1352,6 +1352,11 @@ PublishJobRecord load_publish_job(Container& container, const std::string& job_i
     return PublishJobRecord::from_json(parsed.value);
 }
 
+std::string publish_receipt_scope(const PublishJobRecord& job) {
+    return std::to_string(job.endpoint.size()) + ":" + job.endpoint + "|" +
+           std::to_string(job.repository_id.size()) + ":" + job.repository_id;
+}
+
 void save_publish_job(Container& container,
                       PublishJobRecord& job,
                       const std::string& release_pin_id = "",
@@ -1359,7 +1364,8 @@ void save_publish_job(Container& container,
                       const std::string& receipt_json = "") {
     job.updated_at = utc_now_rfc3339();
     container.commit_publish_job_transition(job.job_id, rev_serialize_json(job.to_json()),
-                                            release_pin_id, receipt_id, receipt_json);
+                                            release_pin_id, receipt_id, receipt_json,
+                                            receipt_id.empty() ? std::string{} : publish_receipt_scope(job));
 }
 
 bool has_local_pin(const Container& container, const std::string& pin_id) {
@@ -1420,7 +1426,9 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         PublishResult done;
         done.job_id = job.job_id;
         if (!job.receipt_id.empty()) {
-            if (auto rraw = local.container().get_publish_receipt(job.receipt_id)) {
+            auto rraw = local.container().get_publish_receipt(job.receipt_id, publish_receipt_scope(job));
+            if (!rraw) rraw = local.container().get_publish_receipt(job.receipt_id);
+            if (rraw) {
                 auto rp = rev_parse_json_strict(*rraw);
                 if (rp.ok && rp.value.is_object()) {
                     done.receipt = parse_receipt_json(rp.value);
@@ -1442,12 +1450,6 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     std::string ikey_prefix = (base_ikey.size() <= 64)
                                   ? base_ikey
                                   : ("ik-" + rev_hex_encode(rev_sha256(base_ikey)).substr(0, 32));
-
-    // Ensure local publish_pin is active before resuming network transfer.
-    if (!has_local_pin(local.container(), job.publish_pin_id)) {
-        job.publish_pin_id = local.container().acquire_publish_pin(target_rev);
-        save_publish_job(local.container(), job);
-    }
 
     auto finalize_published = [&](const RefHead& ref, const PublishReceipt& receipt, PublishResult& res) {
         res.job_id = job.job_id;
@@ -1512,8 +1514,9 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         // Negotiate service capabilities and limits before constructing any transfer batches (§4.1).
         const ServiceLimits limits = negotiate_capabilities();
 
-        // If a previous attempt may have committed CAS before response loss, reconcile by request_id first.
-        if (job.state == "UPLOADING" || job.state == "SERVER_VERIFIED" || job.state == "FAILED") {
+        // If a previous attempt may have committed CAS before response loss, reconcile by request_id
+        // BEFORE requiring the local revision/pin so an already-committed job always recovers.
+        if (job.cas_attempted || job.state == "UPLOADING" || job.state == "SERVER_VERIFIED" || job.state == "FAILED") {
             if (auto existing_rc = get_receipt_by_request(job.ref_name, base_ikey)) {
                 if (existing_rc->revision_id == target_rev) {
                     RefHead ref;
@@ -1533,6 +1536,12 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
                     return reconciled;
                 }
             }
+        }
+
+        // Ensure local publish_pin is active before resuming network transfer.
+        if (!has_local_pin(local.container(), job.publish_pin_id)) {
+            job.publish_pin_id = local.container().acquire_publish_pin(target_rev);
+            save_publish_job(local.container(), job);
         }
 
         // Parent-first ancestor chain: oldest ancestor -> ... -> target_rev.
@@ -1839,13 +1848,13 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     } catch (const PublishJobCancelledError&) {
         throw;
     } catch (const RevisionServiceError& e) {
-        // Keep publish_pin alive for retryable/transient failures so GC cannot collect before resume;
-        // release pin atomically on non-retryable terminal rejections (e.g. 409 REF_CONFLICT, 403, 422).
-        // A definitive non-retryable 4xx proves CAS did not commit on the service.
+        // Keep publish_pin alive for retryable/transient failures AND whenever CAS outcome is uncertain
+        // (e.g., proxy 502/504 or malformed CAS response after commit) so GC cannot collect before resume;
+        // release pin atomically only on definitive non-retryable rejections where CAS did not commit.
         if (!e.retryable && e.http_status >= 400 && e.http_status < 500) {
             job.cas_attempted = false;
         }
-        record_failure(e.what(), !e.retryable);
+        record_failure(e.what(), !e.retryable && !job.cas_attempted);
         throw;
     } catch (const std::exception& e) {
         record_failure(e.what(), false);
@@ -3113,7 +3122,9 @@ std::string run_remote_revision_command(Container& container,
         PublishJobRecord job = load_publish_job(container, positional[0]);
         RevJson::Object out = job.to_json().as_object();
         if (!job.receipt_id.empty()) {
-            if (auto rraw = container.get_publish_receipt(job.receipt_id)) {
+            auto rraw = container.get_publish_receipt(job.receipt_id, publish_receipt_scope(job));
+            if (!rraw) rraw = container.get_publish_receipt(job.receipt_id);
+            if (rraw) {
                 auto rp = rev_parse_json_strict(*rraw);
                 if (rp.ok) out["receipt"] = std::move(rp.value);
             }
