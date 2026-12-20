@@ -408,12 +408,47 @@ std::array<unsigned char,32> Journal::root_object(const std::string& key) const 
     auto it=roots_.find(key);need(it!=roots_.end(),"object root not found");return it->second;
 }
 Bytes Journal::get_object(const Hash& id) const {
-    if(leveldb_)return leveldb_->object(id);
+    if(leveldb_) {
+        if(remote_object_sizes_.empty()) return leveldb_->object(id);
+        if(auto local=leveldb_->try_object(id)) return std::move(*local);
+        if(remote_object_sizes_.contains(id)) {
+            if(remote_source_) {
+                if(auto fetched=remote_source_->fetch_object(id)) return std::move(*fetched);
+            }
+            throw std::system_error(EIO,std::generic_category(),
+                                    "REMOTE_UNAVAILABLE: remote-backed object requires active Revision Service");
+        }
+        throw std::runtime_error("object not indexed");
+    }
     need(!poisoned_,"journal requires reopen after write failure");return read_object(id);
 }
 uint64_t Journal::object_size(const Hash& id) const {
-    if(leveldb_)return leveldb_->object_size(id);
+    if(leveldb_) {
+        if(remote_object_sizes_.empty()) return leveldb_->object_size(id);
+        if(auto sz=leveldb_->try_object_size(id)) return *sz;
+        if(auto it=remote_object_sizes_.find(id); it!=remote_object_sizes_.end()) return it->second;
+        throw std::runtime_error("object not indexed");
+    }
     need(!poisoned_,"journal requires reopen after write failure");return read_object(id).size();
+}
+bool Journal::has_local_object(const Hash& id) const {
+    if(leveldb_) return leveldb_->has_object(id);
+    need(!poisoned_,"journal requires reopen after write failure");
+    return objects_.contains(id);
+}
+bool Journal::is_remote_backed(const Hash& id) const {
+    return remote_object_sizes_.contains(id);
+}
+std::optional<uint32_t> Journal::remote_object_size(const Hash& id) const {
+    auto it=remote_object_sizes_.find(id);
+    if(it==remote_object_sizes_.end()) return std::nullopt;
+    return it->second;
+}
+void Journal::set_remote_backing_index(std::map<Hash, uint32_t> sizes) {
+    remote_object_sizes_=std::move(sizes);
+}
+void Journal::set_remote_source(std::shared_ptr<RemoteObjectSource> source) {
+    remote_source_=std::move(source);
 }
 bool Journal::requires_reopen() const {return leveldb_?leveldb_->requires_reopen():poisoned_;}
 bool Journal::contains(const std::string& key) const {

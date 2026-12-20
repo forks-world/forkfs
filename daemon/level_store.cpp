@@ -226,6 +226,11 @@ Bytes LevelStore::decode_object_value(const Id& object_id,const std::string& val
     return result;
 }
 Bytes LevelStore::object(const Id& object_id) const {
+    auto res=try_object(object_id);
+    need(res.has_value(),"object not indexed");
+    return std::move(*res);
+}
+std::optional<Bytes> LevelStore::try_object(const Id& object_id) const {
     healthy();auto key=bytes(object_id);
     // Only verified immutable payloads enter this repository-local cache.
     // RAII releases the pin even if copying the payload throws.
@@ -239,7 +244,8 @@ Bytes LevelStore::object(const Id& object_id) const {
     Bytes result;
     {
         std::shared_lock seg_lock(segment_read_mutex_);
-        std::string value;need(read("O/"+bytes(object_id),value),"object not indexed");
+        std::string value;
+        if(!read("O/"+bytes(object_id),value))return std::nullopt;
         result=decode_object_value(object_id,value);
     }
     size_t charge=result.size()+sizeof(Bytes)+32;
@@ -253,16 +259,28 @@ Bytes LevelStore::object(const Id& object_id) const {
     }
     return result;
 }
+bool LevelStore::has_object(const Id& object_id) const {
+    healthy();
+    std::string value;
+    return read("O/"+bytes(object_id),value);
+}
 LevelStore::CacheStats LevelStore::cache_stats() const {
     return {cache_hits_.load(),cache_misses_.load(),object_cache_->TotalCharge()};
 }
-uint64_t LevelStore::object_size(const Id& object_id) const {
+std::optional<uint64_t> LevelStore::try_object_size(const Id& object_id) const {
     healthy();std::string value;
     if(indexed_sizes_ && read("S/"+bytes(object_id),value)) {
         auto length=number(value);need(length<=256*1024,"invalid object size index");return length;
     }
     // Version-1 payloads remain readable without an eager whole-store rewrite.
-    return object(object_id).size();
+    auto b=try_object(object_id);
+    if(!b)return std::nullopt;
+    return b->size();
+}
+uint64_t LevelStore::object_size(const Id& object_id) const {
+    auto sz=try_object_size(object_id);
+    need(sz.has_value(),"object not indexed");
+    return *sz;
 }
 std::vector<std::string> LevelStore::keys(const std::string& prefix) const {
     healthy();std::vector<std::string> result;auto search="R/"+prefix;
@@ -483,6 +501,18 @@ Bytes LevelStore::object_at(const Snapshot& snap,const Id& object_id) const {
     if(s.IsNotFound())throw std::runtime_error("GC object not indexed");
     status(s,"read GC snapshot object");
     return decode_object_value(object_id,value);
+}
+bool LevelStore::has_object_at(const Snapshot& snap,const Id& object_id) const {
+    healthy();need(bool(snap.handle),"missing GC snapshot");
+    leveldb::ReadOptions options;
+    options.verify_checksums=true;
+    options.fill_cache=false;
+    options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
+    std::string value;
+    auto s=db_->Get(options,"O/"+bytes(object_id),&value);
+    if(s.IsNotFound())return false;
+    status(s,"check GC snapshot object");
+    return true;
 }
 std::optional<Id> LevelStore::root_at(const Snapshot& snap,const std::string& key) const {
     healthy();need(bool(snap.handle),"missing GC snapshot");

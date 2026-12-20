@@ -97,12 +97,28 @@ public:
     std::optional<std::string> get_publish_receipt(const std::string& receipt_id,
                                                    const std::string& receipt_scope = "") const;
     std::vector<std::pair<std::string, std::string>> list_publish_receipts() const;
+
+    // Persistent lazy remote-backing metadata (`\0forkfs-history/remote_backing/<rev_hex>` + compact shards)
+    // and live RemoteObjectSource attachment for TieredRevisionService.
+    void put_remote_backing(const std::string& revision_hex,
+                            const std::string& metadata_json,
+                            const std::map<std::array<unsigned char,32>, uint32_t>& deferred_objects);
+    void remove_remote_backing(const std::string& revision_hex);
+    std::optional<std::string> get_remote_backing(const std::string& revision_hex) const;
+    std::vector<std::pair<std::string, std::string>> list_remote_backings() const;
+    bool has_remote_backings() const;
+    bool is_offline_complete() const;
+    void set_remote_source(std::shared_ptr<RemoteObjectSource> source);
+    std::shared_ptr<RemoteObjectSource> remote_source() const;
 private:
     uint64_t metadata_prepare_ns_=0;
     friend class Namespace;
     friend class GcEngine;
     friend class LocalRevisionProvider;
     friend class HydrationPinGuard;
+    friend class TieredRevisionService;
+    void reload_remote_backings_locked();
+    bool is_remote_backed_object_locked(const std::array<unsigned char,32>& id) const;
     std::string acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id);
     uint64_t begin_hydration_pin();
     void add_hydration_pin_objects_locked(uint64_t pin_id, const std::vector<std::array<unsigned char,32>>& objects);
@@ -157,5 +173,6 @@ private:
     bool flush_stop_ = false;
     uint32_t flush_interval_ms_ = 50;
     std::unique_ptr<GcEngine> gc_;
+    size_t remote_backing_count_ = 0;
 };
 }

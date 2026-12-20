@@ -174,7 +174,9 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
             auto manifest = extract_id(b, 8);
             auto parent = extract_id(b, 40);
             if (manifest != Id{}) pending_.emplace_back(manifest, 1);
-            if (parent != Id{}) pending_.emplace_back(parent, 0);
+            if (parent != Id{} && (store.has_object_at(snap, parent) || !container_.is_remote_backed_object_locked(parent))) {
+                pending_.emplace_back(parent, 0);
+            }
         } else if (kind == 1) {
             require(b.size() == 40 && !memcmp(b.data(), "FFTREE01", 8), "GC requires CoW tree manifests");
             auto root_node = extract_id(b, 8);
@@ -184,8 +186,10 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
                     decode_le(b.data() + 8, 4) == b.size() - 108, "invalid GC tree node");
             auto value_id = extract_id(b, 12);
             if (!live_.contains(value_id)) {
-                (void)store.object_at(snap, value_id);
-                live_.insert(value_id);
+                if (store.has_object_at(snap, value_id) || !container_.is_remote_backed_object_locked(value_id)) {
+                    (void)store.object_at(snap, value_id);
+                    live_.insert(value_id);
+                }
             }
             auto left = extract_id(b, 44);
             auto right = extract_id(b, 76);

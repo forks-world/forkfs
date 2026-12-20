@@ -52,7 +52,10 @@ public:
     DurabilityMode durability() const {return durability_.load(std::memory_order_acquire);}
     void sync();
     std::vector<unsigned char> object(const Id& id) const;
+    std::optional<std::vector<unsigned char>> try_object(const Id& id) const;
+    bool has_object(const Id& id) const;
     uint64_t object_size(const Id& id) const;
+    std::optional<uint64_t> try_object_size(const Id& id) const;
     Id root(const std::string& key) const;
     bool contains(const std::string& key) const;
     std::vector<std::string> keys(const std::string& prefix) const;
@@ -64,6 +67,7 @@ public:
                    const std::vector<std::string>& obsolete_roots);
     Snapshot gc_snapshot() const;
     std::vector<unsigned char> object_at(const Snapshot& snap,const Id& id) const;
+    bool has_object_at(const Snapshot& snap,const Id& id) const;
     std::optional<Id> root_at(const Snapshot& snap,const std::string& key) const;
     std::vector<std::pair<std::string,Id>> roots_at(const Snapshot& snap,const std::string& prefix) const;
     ObjectScanPage scan_objects_at(const Snapshot& snap,const std::string& after_raw_id,size_t limit) const;
