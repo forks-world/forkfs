@@ -499,6 +499,28 @@ void test_http_client_loopback() {
         bad_url_threw = true;
     }
     check(bad_url_threw, "query string in endpoint URL rejected");
+
+    // Native https:// URL parsing (default port 443, explicit port, IPv6 literal)
+    auto https_def = rev_parse_http_endpoint("https://revsvc.example.com/api/");
+    check(https_def.tls && https_def.host == "revsvc.example.com" && https_def.port == 443 &&
+              https_def.base_path == "/api",
+          "https default port and base path parsed");
+    auto https_v6 = rev_parse_http_endpoint("https://[::1]:8443");
+    check(https_v6.tls && https_v6.host == "::1" && https_v6.port == 8443 && https_v6.base_path.empty(),
+          "https IPv6 literal with explicit port parsed");
+
+    // Partial mTLS config and missing CA file fail closed as non-retryable client_error
+    RevHttpClient::Options half_mtls;
+    half_mtls.client_cert_path = "/nonexistent/client.pem";
+    auto r_half = RevHttpClient("https://127.0.0.1:443", half_mtls).request("GET", "/");
+    check(!r_half.transport_error.empty() && r_half.client_error,
+          "partial mTLS config rejected as client_error");
+
+    RevHttpClient::Options missing_ca;
+    missing_ca.ca_cert_path = "/nonexistent/ca-bundle-does-not-exist.pem";
+    auto r_ca = RevHttpClient("https://127.0.0.1:443", missing_ca).request("GET", "/");
+    check(!r_ca.transport_error.empty() && r_ca.client_error,
+          "missing CA bundle rejected as client_error");
 }
 
 void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tmp) {

@@ -236,7 +236,8 @@ std::string PullResult::to_json() const {
 RemoteRevisionProvider::RemoteRevisionProvider(RemoteServiceConfig config)
     : cfg_(std::move(config)),
       http_(cfg_.endpoint,
-            RevHttpClient::Options{cfg_.connect_timeout_ms, cfg_.io_timeout_ms, 32 * 1024 * 1024}),
+            RevHttpClient::Options{cfg_.connect_timeout_ms, cfg_.io_timeout_ms, 32 * 1024 * 1024,
+                                   cfg_.ca_cert_path, cfg_.client_cert_path, cfg_.client_key_path}),
       cache_(cfg_.read_cache_bytes) {
     auto rb = rev_hex_decode_16(cfg_.repository_id);
     if (!rb) {
@@ -2374,6 +2375,9 @@ std::string run_remote_revision_command(Container& container,
     std::string token;
     bool has_token = false;
     bool has_token_env = false;
+    std::string ca_cert_path;
+    std::string client_cert_path;
+    std::string client_key_path;
     std::optional<uint64_t> expected_gen;
     bool has_expected_gen = false;
     std::string idempotency_key;
@@ -2442,6 +2446,27 @@ std::string run_remote_revision_command(Container& container,
             }
             token = env_val;
             has_token_env = true;
+        } else if (a == "--ca-cert") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--ca-cert is not valid for " + op);
+            if (!allow_token_env_flag) {
+                throw std::runtime_error("--ca-cert is not supported over RPC");
+            }
+            if (!ca_cert_path.empty()) throw std::runtime_error("duplicate --ca-cert flag");
+            ca_cert_path = next_val(i, a);
+        } else if (a == "--client-cert") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--client-cert is not valid for " + op);
+            if (!allow_token_env_flag) {
+                throw std::runtime_error("--client-cert is not supported over RPC");
+            }
+            if (!client_cert_path.empty()) throw std::runtime_error("duplicate --client-cert flag");
+            client_cert_path = next_val(i, a);
+        } else if (a == "--client-key") {
+            if (is_local_remote_mgmt) throw std::runtime_error("--client-key is not valid for " + op);
+            if (!allow_token_env_flag) {
+                throw std::runtime_error("--client-key is not supported over RPC");
+            }
+            if (!client_key_path.empty()) throw std::runtime_error("duplicate --client-key flag");
+            client_key_path = next_val(i, a);
         } else if (a == "--expected-generation") {
             if (op != "fs-publish") throw std::runtime_error("--expected-generation is only valid for fs-publish");
             if (has_expected_gen) throw std::runtime_error("duplicate --expected-generation flag");
@@ -2622,6 +2647,21 @@ std::string run_remote_revision_command(Container& container,
                 token = env_tok;
             }
         }
+        if (ca_cert_path.empty()) {
+            if (const char* env_ca = std::getenv("FORKFS_CA_CERT"); env_ca && *env_ca != '\0') {
+                ca_cert_path = env_ca;
+            }
+        }
+        if (client_cert_path.empty()) {
+            if (const char* env_cc = std::getenv("FORKFS_CLIENT_CERT"); env_cc && *env_cc != '\0') {
+                client_cert_path = env_cc;
+            }
+        }
+        if (client_key_path.empty()) {
+            if (const char* env_ck = std::getenv("FORKFS_CLIENT_KEY"); env_ck && *env_ck != '\0') {
+                client_key_path = env_ck;
+            }
+        }
     }
     if (endpoint.empty()) {
         throw std::runtime_error(op + " requires --remote NAME or --endpoint URL");
@@ -2634,6 +2674,9 @@ std::string run_remote_revision_command(Container& container,
     cfg.endpoint = std::move(endpoint);
     cfg.repository_id = std::move(repo_id);
     cfg.bearer_token = std::move(token);
+    cfg.ca_cert_path = std::move(ca_cert_path);
+    cfg.client_cert_path = std::move(client_cert_path);
+    cfg.client_key_path = std::move(client_key_path);
 
     RemoteRevisionProvider remote(std::move(cfg));
 
