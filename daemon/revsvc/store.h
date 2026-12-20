@@ -219,6 +219,8 @@ private:
         // Ephemeral fixed-name snapshot views for paginated GET /refs (cleared on restart/expiry).
         std::map<std::string, RefListView> ref_views;
         uint64_t next_ref_view_seq = 1;
+        // Set when an apply_cas_tx() fails mid-flight so subsequent ops replay pending WAL before proceeding.
+        bool has_pending_tx = false;
     };
 
     StoreConfig cfg_;
@@ -254,6 +256,7 @@ private:
     std::filesystem::path tx_dir(const std::string& repo_id) const;
 
     void apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const;
+    void recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const;
     void recover_pending_transactions();
 
     std::optional<Bytes> read_committed_object(const std::string& repo_id, const ObjectId& oid) const;

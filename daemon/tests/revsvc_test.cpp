@@ -568,7 +568,8 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
         {
             auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
             std::filesystem::create_directories(rldir);
-            std::ofstream rlout(rldir / "recovered-ref.jsonl", std::ios::binary);
+            std::string hname = rev_hex_encode(rev_sha256("recovered-ref"));
+            std::ofstream rlout(rldir / (hname + ".jsonl"), std::ios::binary);
             std::string prior =
                 "{\"generation\":\"0\",\"action\":\"cas\",\"revision_id\":\"" + rev_hex_encode(rev_a) +
                 "\",\"manifest_id\":\"" + std::string(64, 'a') +
@@ -742,6 +743,78 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             still_isolated = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
         }
         check(still_isolated, "reloaded rev_a scope still enforces 403 OBJECT_NOT_IN_SCOPE");
+
+        // Case-insensitive filesystem safety: distinct-case refs ("caseRef" vs "CaseRef") MUST stay isolated!
+        {
+            RevJson::Object cas_lo;
+            cas_lo["revision_id"] = rev_hex_encode(rev_a);
+            cas_lo["expected_generation"] = nullptr;
+            auto r_lo = tiny_store.cas_ref(repo_id, "bob", "caseRef", "ik-case-lo", RevJson(cas_lo));
+            RevJson::Object cas_hi;
+            cas_hi["revision_id"] = rev_hex_encode(rev_b);
+            cas_hi["expected_generation"] = nullptr;
+            auto r_hi = tiny_store.cas_ref(repo_id, "bob", "CaseRef", "ik-case-hi", RevJson(cas_hi));
+            check(r_lo.http_status == 200 && r_hi.http_status == 200,
+                  "distinct-case ref names create independently on case-insensitive volumes");
+            check(tiny_store.get_ref(repo_id, "caseRef", "").as_object().at("revision_id").as_string() ==
+                      rev_hex_encode(rev_a) &&
+                      tiny_store.get_ref(repo_id, "CaseRef", "").as_object().at("revision_id").as_string() ==
+                          rev_hex_encode(rev_b),
+                  "distinct-case ref heads do not overwrite each other");
+            check(tiny_store.get_reflog(repo_id, "caseRef", "", "", "", 10).as_object().at("items").as_array().size() == 1 &&
+                      tiny_store.get_reflog(repo_id, "CaseRef", "", "", "", 10).as_object().at("items").as_array().size() == 1,
+                  "distinct-case reflogs stay separate");
+        }
+
+        // Pending WAL fencing regression: obstruct reflog creation so first create-only CAS fails after writing WAL,
+        // clear obstruction, then verify a second create-only CAS sees generation 1 (409 REF_CONFLICT) instead of
+        // producing two generation-1 commits, while replaying the first CAS returns its original 200 response!
+        {
+            auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+            std::filesystem::create_directories(rldir);
+            auto obstructed = rldir / (rev_hex_encode(rev_sha256("fenced-ref")) + ".jsonl");
+            std::filesystem::create_directory(obstructed); // directory at reflog file path forces open() EISDIR
+
+            RevJson::Object cas_f1;
+            cas_f1["revision_id"] = rev_hex_encode(rev_a);
+            cas_f1["expected_generation"] = nullptr;
+            bool first_failed = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-1", RevJson(cas_f1));
+            } catch (const ApiError&) {
+                first_failed = true;
+            }
+            check(first_failed, "obstructed reflog caused apply_cas_tx failure leaving pending WAL");
+
+            // While obstruction persists, a second CAS MUST also be fenced (cannot bypass pending WAL).
+            RevJson::Object cas_f2;
+            cas_f2["revision_id"] = rev_hex_encode(rev_b);
+            cas_f2["expected_generation"] = nullptr;
+            bool second_fenced = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-2", RevJson(cas_f2));
+            } catch (const ApiError& e) {
+                second_fenced = (e.http_status == 500);
+            }
+            check(second_fenced, "second CAS fenced while pending WAL cannot be applied");
+
+            // Remove obstruction: second create-only CAS now recovers first WAL tx first, then gets 409 REF_CONFLICT!
+            std::filesystem::remove(obstructed);
+            bool second_conflict = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-2", RevJson(cas_f2));
+            } catch (const ApiError& e) {
+                second_conflict = (e.http_status == 409 && e.code == "REF_CONFLICT");
+            }
+            check(second_conflict, "pending WAL recovered before admitting second create-only CAS -> 409 REF_CONFLICT");
+
+            // Replaying the first CAS succeeds idempotently and reflog has exactly one generation-1 entry!
+            auto f1_replay = tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-1", RevJson(cas_f1));
+            check(f1_replay.http_status == 200, "first CAS replays 200 after inline WAL recovery");
+            auto flog = tiny_store.get_reflog(repo_id, "fenced-ref", "", "", "", 10);
+            check(flog.as_object().at("items").as_array().size() == 1,
+                  "fenced-ref reflog has exactly one generation-1 entry");
+        }
     }
 }
 

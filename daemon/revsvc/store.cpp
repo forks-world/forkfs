@@ -498,11 +498,13 @@ std::filesystem::path RevSvcStore::inventory_path(const std::string& repo_id, co
 }
 
 std::filesystem::path RevSvcStore::ref_path(const std::string& repo_id, const std::string& ref_name) const {
-    return repo_dir(repo_id) / "refs" / (rev_url_encode(ref_name) + ".json");
+    // Use lowercase SHA-256 hex of exact ref_name bytes so distinct-case ref names (e.g. main vs Main)
+    // never collide on case-insensitive filesystems such as macOS APFS.
+    return repo_dir(repo_id) / "refs" / (rev_hex_encode(rev_sha256(ref_name)) + ".json");
 }
 
 std::filesystem::path RevSvcStore::reflog_path(const std::string& repo_id, const std::string& ref_name) const {
-    return repo_dir(repo_id) / "reflogs" / (rev_url_encode(ref_name) + ".jsonl");
+    return repo_dir(repo_id) / "reflogs" / (rev_hex_encode(rev_sha256(ref_name)) + ".jsonl");
 }
 
 std::filesystem::path RevSvcStore::upload_meta_path(const std::string& repo_id, const std::string& upload_id) const {
@@ -699,6 +701,35 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
 }
 
+void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const {
+    if (cfg_.read_only) return;
+    auto tdir = tx_dir(repo_id);
+    std::error_code ec;
+    if (!std::filesystem::exists(tdir, ec)) {
+        st.has_pending_tx = false;
+        return;
+    }
+    std::vector<std::filesystem::path> tx_files;
+    for (const auto& tent : std::filesystem::directory_iterator(tdir, ec)) {
+        if (tent.is_regular_file() && tent.path().extension() == ".json") {
+            tx_files.push_back(tent.path());
+        }
+    }
+    std::sort(tx_files.begin(), tx_files.end());
+    for (const auto& tf : tx_files) {
+        auto tx_j = read_json_file(tf);
+        if (!tx_j || !tx_j->is_object()) continue;
+        const auto& txo = tx_j->as_object();
+        auto kind_it = txo.find("kind");
+        if (kind_it != txo.end() && kind_it->second.is_string() && kind_it->second.as_string() == "cas") {
+            apply_cas_tx(repo_id, txo);
+        }
+        std::filesystem::remove(tf, ec);
+        fsync_dir(tdir);
+    }
+    st.has_pending_tx = false;
+}
+
 void RevSvcStore::recover_pending_transactions() {
     auto repos_root = cfg_.data_dir / "repos";
     std::error_code ec;
@@ -706,26 +737,9 @@ void RevSvcStore::recover_pending_transactions() {
     for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
         if (!rent.is_directory()) continue;
         std::string repo_id = rent.path().filename().string();
-        auto tdir = tx_dir(repo_id);
-        if (!std::filesystem::exists(tdir, ec)) continue;
-        std::vector<std::filesystem::path> tx_files;
-        for (const auto& tent : std::filesystem::directory_iterator(tdir, ec)) {
-            if (tent.is_regular_file() && tent.path().extension() == ".json") {
-                tx_files.push_back(tent.path());
-            }
-        }
-        std::sort(tx_files.begin(), tx_files.end());
-        for (const auto& tf : tx_files) {
-            auto tx_j = read_json_file(tf);
-            if (!tx_j || !tx_j->is_object()) continue;
-            const auto& txo = tx_j->as_object();
-            auto kind_it = txo.find("kind");
-            if (kind_it != txo.end() && kind_it->second.is_string() && kind_it->second.as_string() == "cas") {
-                apply_cas_tx(repo_id, txo);
-            }
-            std::filesystem::remove(tf, ec);
-            fsync_dir(tdir);
-        }
+        auto st = repo_state(repo_id);
+        std::lock_guard lock(st->mu);
+        recover_repo_pending_transactions_locked(*st, repo_id);
     }
 }
 
@@ -1445,6 +1459,12 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
 
+    // Resolve any pending WAL transaction left by an earlier apply failure before admitting
+    // another CAS (fencing out new writes if recovery still fails).
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
+
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
     }
@@ -1550,10 +1570,12 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     auto tdir = tx_dir(repo_id);
     auto tfile = tdir / (std::to_string(new_gen) + "_" + receipt_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
+    st->has_pending_tx = true;
     apply_cas_tx(repo_id, tx_obj);
     std::error_code ec;
     std::filesystem::remove(tfile, ec);
     fsync_dir(tdir);
+    st->has_pending_tx = false;
 
     StoredResponse resp;
     resp.http_status = 200;
@@ -1624,6 +1646,12 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+
+    // Resolve any pending WAL transaction left by an earlier apply failure before admitting
+    // another CAS (fencing out new writes if recovery still fails).
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
 
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
@@ -1824,6 +1852,12 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
 
+    // Resolve any pending WAL transaction left by an earlier apply failure before admitting
+    // another CAS (fencing out new writes if recovery still fails).
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
+
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
     }
@@ -1914,6 +1948,12 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+
+    // Resolve any pending WAL transaction left by an earlier apply failure before admitting
+    // another CAS (fencing out new writes if recovery still fails).
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
 
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
@@ -2317,6 +2357,12 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+
+    // Resolve any pending WAL transaction left by an earlier apply failure before admitting
+    // another CAS (fencing out new writes if recovery still fails).
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
 
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
