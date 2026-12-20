@@ -988,6 +988,71 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
 
+    const int64_t now = now_utc_seconds();
+    // Prune expired ref list views opportunistically.
+    for (auto it = st->ref_views.begin(); it != st->ref_views.end(); ) {
+        if (now >= it->second.expires_at) {
+            it = st->ref_views.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (!cursor.empty()) {
+        for (unsigned char c : cursor) {
+            if (c < 0x21 || c > 0x7e) {
+                throw ApiError(400, "INVALID_ARGUMENT", "invalid refs cursor");
+            }
+        }
+        auto sep = cursor.rfind(':');
+        if (sep == std::string::npos || sep == 0 || sep + 1 >= cursor.size()) {
+            throw ApiError(410, "REF_VIEW_EXPIRED", "ref pagination cursor expired or unrecognized");
+        }
+        std::string view_id = cursor.substr(0, sep);
+        auto offset_opt = rev_parse_u64_string(cursor.substr(sep + 1));
+        if (!offset_opt) {
+            throw ApiError(410, "REF_VIEW_EXPIRED", "ref pagination cursor expired or unrecognized");
+        }
+        auto vit = st->ref_views.find(view_id);
+        if (vit == st->ref_views.end() || now >= vit->second.expires_at) {
+            if (vit != st->ref_views.end()) st->ref_views.erase(vit);
+            throw ApiError(410, "REF_VIEW_EXPIRED", "ref pagination view expired");
+        }
+        const auto& view = vit->second;
+        if (view.prefix != prefix) {
+            throw ApiError(400, "INVALID_ARGUMENT", "cursor does not match requested prefix");
+        }
+        if (*offset_opt > view.names.size()) {
+            throw ApiError(400, "INVALID_ARGUMENT", "cursor offset out of range");
+        }
+
+        size_t i = static_cast<size_t>(*offset_opt);
+        RevJson::Array arr;
+        arr.reserve(limit);
+        while (i < view.names.size() && arr.size() < limit) {
+            if (auto j = read_json_file(ref_path(repo_id, view.names[i])); j && j->is_object()) {
+                arr.push_back(std::move(*j));
+            }
+            ++i;
+        }
+        while (i < view.names.size()) {
+            std::error_code ec;
+            if (std::filesystem::exists(ref_path(repo_id, view.names[i]), ec)) break;
+            ++i;
+        }
+
+        RevJson::Object out;
+        out["repository_id"] = repo_id;
+        out["refs"] = RevJson(std::move(arr));
+        if (i < view.names.size()) {
+            out["next_cursor"] = view_id + ":" + std::to_string(i);
+        } else {
+            out["next_cursor"] = nullptr;
+        }
+        out["view_expires_at"] = format_rfc3339_utc(view.expires_at);
+        return RevJson(std::move(out));
+    }
+
     std::vector<std::pair<std::string, RevJson>> matched;
     auto dir = repo_dir(repo_id) / "refs";
     std::error_code ec;
@@ -1004,25 +1069,38 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
     }
     std::sort(matched.begin(), matched.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    size_t start = 0;
-    if (!cursor.empty()) {
-        while (start < matched.size() && matched[start].first <= cursor) ++start;
-    }
-    size_t end = std::min(matched.size(), start + limit);
-
+    size_t end = std::min(matched.size(), limit);
     RevJson::Array arr;
-    arr.reserve(end - start);
-    for (size_t i = start; i < end; ++i) arr.push_back(std::move(matched[i].second));
+    arr.reserve(end);
+    for (size_t i = 0; i < end; ++i) arr.push_back(std::move(matched[i].second));
 
+    int64_t view_expires_at = now + cfg_.ref_view_ttl_seconds;
     RevJson::Object out;
     out["repository_id"] = repo_id;
     out["refs"] = RevJson(std::move(arr));
     if (end < matched.size()) {
-        out["next_cursor"] = matched[end - 1].first;
+        size_t max_views = std::max<size_t>(1, cfg_.max_ref_views_per_repo);
+        while (st->ref_views.size() >= max_views) {
+            auto oldest = st->ref_views.begin();
+            for (auto it = st->ref_views.begin(); it != st->ref_views.end(); ++it) {
+                if (it->second.seq < oldest->second.seq) oldest = it;
+            }
+            st->ref_views.erase(oldest);
+        }
+        RefListView view;
+        view.prefix = prefix;
+        view.expires_at = view_expires_at;
+        view.seq = st->next_ref_view_seq++;
+        view.names.reserve(matched.size());
+        for (auto& kv : matched) view.names.push_back(std::move(kv.first));
+
+        std::string view_id = "rv_" + rev_random_hex(12);
+        st->ref_views.emplace(view_id, std::move(view));
+        out["next_cursor"] = view_id + ":" + std::to_string(end);
     } else {
         out["next_cursor"] = nullptr;
     }
-    out["view_expires_at"] = format_rfc3339_utc(now_utc_seconds() + 1800);
+    out["view_expires_at"] = format_rfc3339_utc(view_expires_at);
     return RevJson(std::move(out));
 }
 
@@ -1421,8 +1499,10 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     upl["state"] = already_verified ? "committed" : "open";
     upl["received_objects"] = "0";
     upl["received_payload_bytes"] = "0";
-    upl["expires_at"] = format_rfc3339_utc(now + lease_s);
-    upl["max_expires_at"] = format_rfc3339_utc(now + cfg_.max_upload_lifetime_seconds);
+    int64_t max_exp = now + cfg_.max_upload_lifetime_seconds;
+    int64_t exp = std::min<int64_t>(now + lease_s, max_exp);
+    upl["expires_at"] = format_rfc3339_utc(exp);
+    upl["max_expires_at"] = format_rfc3339_utc(max_exp);
     if (already_verified) {
         if (auto meta = read_json_file(revision_path(repo_id, *rev_id))) {
             upl["revision"] = *meta;
@@ -1493,7 +1573,8 @@ RevJson RevSvcStore::renew_upload(const std::string& repo_id,
         throw ApiError(410, "UPLOAD_EXPIRED", "upload lease expired");
     }
     auto max_exp = parse_rfc3339_utc_seconds(o.at("max_expires_at").as_string()).value_or(now + cfg_.max_upload_lifetime_seconds);
-    int64_t new_exp = std::min<int64_t>(now + static_cast<int64_t>(lease_s), max_exp);
+    int64_t requested_exp = std::min<int64_t>(now + static_cast<int64_t>(lease_s), max_exp);
+    int64_t new_exp = cur_exp ? std::max<int64_t>(*cur_exp, requested_exp) : requested_exp;
     o["expires_at"] = format_rfc3339_utc(new_exp);
     RevJson updated(std::move(o));
     write_json_file(upload_meta_path(repo_id, upload_id), updated);
@@ -2113,8 +2194,10 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     pin["state"] = "active";
     pin["revision_ids"] = RevJson(std::move(revs_arr));
     pin["reason"] = reason;
-    pin["expires_at"] = format_rfc3339_utc(now + static_cast<int64_t>(ttl_s));
-    pin["max_expires_at"] = format_rfc3339_utc(now + cfg_.max_upload_lifetime_seconds);
+    int64_t max_exp = now + cfg_.max_upload_lifetime_seconds;
+    int64_t exp = std::min<int64_t>(now + static_cast<int64_t>(ttl_s), max_exp);
+    pin["expires_at"] = format_rfc3339_utc(exp);
+    pin["max_expires_at"] = format_rfc3339_utc(max_exp);
 
     RevJson pin_j(std::move(pin));
     write_json_file(pin_path(repo_id, pin_id), pin_j);
@@ -2175,7 +2258,8 @@ RevJson RevSvcStore::renew_pin(const std::string& repo_id,
         throw ApiError(410, "PIN_EXPIRED", "pin has expired");
     }
     auto max_exp = parse_rfc3339_utc_seconds(o.at("max_expires_at").as_string()).value_or(now + cfg_.max_upload_lifetime_seconds);
-    int64_t new_exp = std::min<int64_t>(now + static_cast<int64_t>(ttl_s), max_exp);
+    int64_t requested_exp = std::min<int64_t>(now + static_cast<int64_t>(ttl_s), max_exp);
+    int64_t new_exp = cur_exp ? std::max<int64_t>(*cur_exp, requested_exp) : requested_exp;
     o["expires_at"] = format_rfc3339_utc(new_exp);
     RevJson updated(std::move(o));
     write_json_file(pin_path(repo_id, pin_id), updated);

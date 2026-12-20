@@ -49,6 +49,8 @@ struct StoreConfig {
     int64_t max_lease_seconds = 3600;
     int64_t max_upload_lifetime_seconds = 86400;
     int64_t idempotency_ttl_seconds = 2592000;
+    int64_t ref_view_ttl_seconds = 1800;
+    size_t max_ref_views_per_repo = 256;
     size_t inventory_leaf_limit = kRevMaxInventoryLeafEntries;
 };
 
@@ -181,11 +183,21 @@ public:
     RevJson delete_pin(const std::string& repo_id, const std::string& pin_id);
 
 private:
+    struct RefListView {
+        std::string prefix;
+        std::vector<std::string> names;
+        int64_t expires_at = 0;
+        uint64_t seq = 0;
+    };
+
     struct RepoState {
         std::mutex mu;
         // Cached revision closure object sets & inventory node hash sets (loaded lazily from FFIN0001).
         std::map<ObjectId, std::set<ObjectId>> closure_cache;
         std::map<ObjectId, std::set<ObjectId>> inv_node_cache;
+        // Ephemeral fixed-name snapshot views for paginated GET /refs (cleared on restart/expiry).
+        std::map<std::string, RefListView> ref_views;
+        uint64_t next_ref_view_seq = 1;
     };
 
     StoreConfig cfg_;

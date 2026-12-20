@@ -534,6 +534,103 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
               "recovered idempotency record replays original response instead of REF_CONFLICT");
         auto rlog = recovered.get_reflog(repo_id, "recovered-ref", "", "", "", 10);
         check(rlog.as_object().at("items").as_array().size() == 1, "recovered reflog has exactly 1 entry");
+
+        // Renew upload & pin extend-only contract: renewing with a smaller lease/ttl MUST NOT shorten expires_at.
+        {
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(rev_a);
+            ureq["lease_seconds"] = "900";
+            // Create a fresh upload for an uncommitted revision_id so it stays open for renewal.
+            Bytes raw_dummy(16, 0x42);
+            ObjectId fake_rev = rev_canonical_object_id(raw_dummy);
+            ureq["revision_id"] = rev_hex_encode(fake_rev);
+            auto uresp = recovered.create_upload(repo_id, "bob", "ik-renew-upl", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            std::string uid = uj.at("upload_id").as_string();
+            auto exp0 = parse_rfc3339_utc_seconds(uj.at("expires_at").as_string());
+            check(exp0.has_value(), "upload initial expires_at parsed");
+
+            RevJson::Object rreq;
+            rreq["lease_seconds"] = "1";
+            auto rj = recovered.renew_upload(repo_id, uid, RevJson(rreq)).as_object();
+            auto exp1 = parse_rfc3339_utc_seconds(rj.at("expires_at").as_string());
+            check(exp1.has_value() && *exp1 >= *exp0, "renew_upload with smaller lease_seconds preserves expires_at");
+
+            RevJson::Object preq;
+            preq["selectors"] = RevJson::Array{RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}}};
+            preq["ttl_seconds"] = "900";
+            preq["reason"] = "mount_ro";
+            auto presp = recovered.create_pin(repo_id, "bob", "ik-renew-pin", RevJson(preq));
+            auto pj = rev_parse_json_strict(std::string(presp.body.begin(), presp.body.end())).value.as_object();
+            std::string pid = pj.at("pin_id").as_string();
+            auto pexp0 = parse_rfc3339_utc_seconds(pj.at("expires_at").as_string());
+            check(pexp0.has_value(), "pin initial expires_at parsed");
+
+            RevJson::Object prreq;
+            prreq["ttl_seconds"] = "1";
+            auto prj = recovered.renew_pin(repo_id, pid, RevJson(prreq)).as_object();
+            auto pexp1 = parse_rfc3339_utc_seconds(prj.at("expires_at").as_string());
+            check(pexp1.has_value() && *pexp1 >= *pexp0, "renew_pin with smaller ttl_seconds preserves expires_at");
+        }
+
+        // Ref pagination snapshot & expiry regression:
+        // Create "pg/a" and "pg/c", list with limit=1, then create "pg/b" before page 2 -> page 2 must return "pg/c" (not "pg/b").
+        // Reopening store (restart) or expiring view_ttl must reject the cursor with 410 REF_VIEW_EXPIRED.
+        {
+            RevJson::Object c_a;
+            c_a["revision_id"] = rev_hex_encode(rev_a);
+            c_a["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/a", "ik-pg-a", RevJson(c_a));
+            RevJson::Object c_c;
+            c_c["revision_id"] = rev_hex_encode(rev_a);
+            c_c["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/c", "ik-pg-c", RevJson(c_c));
+
+            auto p1 = recovered.list_refs(repo_id, "pg/", "", 1).as_object();
+            check(p1.at("refs").as_array().size() == 1 &&
+                      p1.at("refs").as_array()[0].as_object().at("name").as_string() == "pg/a",
+                  "page 1 returns pg/a");
+            check(p1.at("next_cursor").is_string(), "page 1 emits opaque cursor");
+            std::string cur = p1.at("next_cursor").as_string();
+            std::string view_exp = p1.at("view_expires_at").as_string();
+
+            // Create pg/b between pages.
+            RevJson::Object c_b;
+            c_b["revision_id"] = rev_hex_encode(rev_a);
+            c_b["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/b", "ik-pg-b", RevJson(c_b));
+
+            auto p2 = recovered.list_refs(repo_id, "pg/", cur, 1).as_object();
+            check(p2.at("refs").as_array().size() == 1 &&
+                      p2.at("refs").as_array()[0].as_object().at("name").as_string() == "pg/c",
+                  "page 2 uses fixed names snapshot and skips newly created pg/b");
+            check(p2.at("next_cursor").is_null(), "page 2 ends snapshot pagination");
+            check(p2.at("view_expires_at").as_string() == view_exp, "page 2 preserves snapshot view_expires_at");
+
+            // After restart (new RevSvcStore instance), old cursor must fail with 410 REF_VIEW_EXPIRED.
+            RevSvcStore restarted(cfg);
+            bool got_expired_restart = false;
+            try {
+                (void)restarted.list_refs(repo_id, "pg/", cur, 1);
+            } catch (const ApiError& e) {
+                got_expired_restart = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+            }
+            check(got_expired_restart, "cursor from before restart returns 410 REF_VIEW_EXPIRED");
+
+            // Expired TTL cursor returns 410 REF_VIEW_EXPIRED.
+            StoreConfig short_cfg = cfg;
+            short_cfg.ref_view_ttl_seconds = 0;
+            RevSvcStore short_store(short_cfg);
+            auto sp1 = short_store.list_refs(repo_id, "pg/", "", 1).as_object();
+            check(sp1.at("next_cursor").is_string(), "short-ttl page 1 emits cursor");
+            bool got_expired_ttl = false;
+            try {
+                (void)short_store.list_refs(repo_id, "pg/", sp1.at("next_cursor").as_string(), 1);
+            } catch (const ApiError& e) {
+                got_expired_ttl = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+            }
+            check(got_expired_ttl, "expired ref view cursor returns 410 REF_VIEW_EXPIRED");
+        }
     }
 }
 
