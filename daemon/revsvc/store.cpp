@@ -174,6 +174,8 @@ void atomic_write_string(const std::filesystem::path& path, std::string_view s) 
 }
 
 std::optional<Bytes> read_file_bytes(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) return std::nullopt;
     std::ifstream in(path, std::ios::binary);
     if (!in) return std::nullopt;
     in.seekg(0, std::ios::end);
