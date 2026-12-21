@@ -1108,6 +1108,8 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     std::atomic<bool> conflict_cas_once{false};
     std::atomic<bool> expired_upload_once{false};
     std::atomic<bool> unauth_caps_once{false};
+    std::atomic<bool> hold_caps{false};
+    std::atomic<bool> caps_entered{false};
     std::atomic<bool> hold_delete_upload{false};
     std::atomic<bool> delete_upload_entered{false};
     std::atomic<int> uploads_created{0};
@@ -1177,6 +1179,12 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
             std::lock_guard<std::mutex> lk(srv_mu);
             if (method == "GET" && target.ends_with("/capabilities")) {
+                if (hold_caps.load()) {
+                    caps_entered.store(true);
+                    delete_hold_cv.notify_all();
+                    std::unique_lock<std::mutex> hlk(delete_hold_mu);
+                    delete_hold_cv.wait(hlk, [&] { return !hold_caps.load() || stop.load(); });
+                }
                 if (unauth_caps_once.exchange(false)) {
                     send_json(401, R"({"error":{"code":"UNAUTHORIZED","message":"expired token","retryable":false}})");
                 } else {
@@ -1680,6 +1688,93 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         PublishResult rec = remote.resume_publish_job(local, jid);
         check(rec.receipt.receipt_id == "rcpt_001" && c.list_publish_pins().empty(),
               "authenticated resume after pre-CAS 401 reconciles receipt and releases pin");
+    }
+
+    // (g) Cancelling an active resume of an uncertain-CAS job MUST NOT finalize CANCELLED in the worker;
+    // the worker exits preserving cas_attempted & pin, and cancel_publish_job reconciles the committed receipt!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-active-cancel-uncertain-cas";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "setup uncertain-CAS job for active resume cancel test");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-active-cancel-uncertain-cas") jid = id;
+        }
+        check(!jid.empty(), "found uncertain-CAS job for active resume cancel test");
+
+        // Launch an active resume worker on a fresh RemoteRevisionProvider and pause it inside GET /capabilities.
+        RemoteRevisionProvider fresh_remote(cfg);
+        caps_entered.store(false);
+        hold_caps.store(true);
+        std::string resume_err;
+        std::thread resume_thr([&]() {
+            try {
+                (void)fresh_remote.resume_publish_job(local, jid);
+            } catch (const std::exception& e) {
+                resume_err = e.what();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> hlk(delete_hold_mu);
+            bool entered = delete_hold_cv.wait_for(hlk, std::chrono::seconds(5),
+                                                   [&] { return caps_entered.load(); });
+            check(entered, "active resume entered GET /capabilities");
+        }
+
+        // Start offline cancel_publish_job(c, jid, nullptr): it signals cancel_requested and waits for the worker.
+        std::string offline_cancel_err;
+        std::thread cancel_thr([&]() {
+            try {
+                (void)RemoteRevisionProvider::cancel_publish_job(c, jid, nullptr);
+            } catch (const std::exception& e) {
+                offline_cancel_err = e.what();
+            }
+        });
+
+        // Give cancel_publish_job a moment to register cancel_requested on the coordinator slot, then unblock caps.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        {
+            std::lock_guard<std::mutex> hlk(delete_hold_mu);
+            hold_caps.store(false);
+        }
+        delete_hold_cv.notify_all();
+        resume_thr.join();
+        cancel_thr.join();
+
+        check(resume_err.find("cancelled") != std::string::npos,
+              "active resume stopped on cancel signal");
+        check(offline_cancel_err.find("CAS outcome is uncertain") != std::string::npos,
+              "offline cancel still saw uncertain CAS instead of worker finalizing CANCELLED");
+        auto after_cancel = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(after_cancel.state == "FAILED" && after_cancel.cas_attempted && !after_cancel.publish_pin_id.empty(),
+              "cancelling active uncertain-CAS resume preserved FAILED state, cas_attempted, and pin");
+
+        // Now cancel with remote reconciles REMOTE_PUBLISHED and refuses CANCELLED.
+        bool reconciled_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        } catch (const std::runtime_error& e) {
+            reconciled_refused = std::string(e.what()).find("already published") != std::string::npos;
+        }
+        check(reconciled_refused, "online cancel after drained uncertain-CAS resume reconciled REMOTE_PUBLISHED");
+        auto final_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(final_job.state == "REMOTE_PUBLISHED" && final_job.receipt_id == "rcpt_001" &&
+                  c.list_publish_pins().empty(),
+              "final reconciled job is REMOTE_PUBLISHED with pin released");
     }
 
     stop.store(true);

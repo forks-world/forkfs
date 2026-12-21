@@ -1538,14 +1538,16 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 
     auto check_cancelled = [&]() {
         if (ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
-            finalize_cancelled();
+            if (!job.cas_attempted && job.state != "SERVER_VERIFIED") {
+                finalize_cancelled();
+            }
             throw PublishJobCancelledError("publish job cancelled: " + job.job_id);
         }
     };
 
     auto record_failure = [&](const std::string& msg, bool release_pin) {
         try {
-            if (!job.cas_attempted &&
+            if (!job.cas_attempted && job.state != "SERVER_VERIFIED" &&
                 ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
                 finalize_cancelled();
                 return;
@@ -1567,6 +1569,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         check_cancelled();
         // Negotiate service capabilities and limits before constructing any transfer batches (§4.1).
         const ServiceLimits limits = negotiate_capabilities();
+        check_cancelled();
 
         // If a previous attempt may have committed CAS before response loss, reconcile by request_id
         // BEFORE requiring the local revision/pin so an already-committed job always recovers.
