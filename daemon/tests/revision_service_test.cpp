@@ -1103,6 +1103,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     std::atomic<bool> stop{false};
     std::atomic<bool> drop_cas_once{true};
+    std::atomic<bool> timeout_cas_before_commit_once{false};
     std::atomic<bool> corrupt_cas_json_once{false};
     std::atomic<bool> fail_pack_once{false};
     std::atomic<bool> conflict_cas_once{false};
@@ -1251,7 +1252,10 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                               "\"inventory_root\":\"" + std::string(64, 'b') +
                               "\",\"verified_at\":\"2026-12-20T00:00:05Z\"}");
             } else if (method == "POST" && target.ends_with(":cas")) {
-                if (conflict_cas_once.exchange(false)) {
+                if (timeout_cas_before_commit_once.exchange(false)) {
+                    // Simulates CAS timing out while still in flight on the server (no receipt or ref update yet).
+                    send_json(504, R"({"error":{"code":"GATEWAY_TIMEOUT","message":"cas still in flight","retryable":true}})");
+                } else if (conflict_cas_once.exchange(false)) {
                     send_json(409, R"({"error":{"code":"REF_CONFLICT","message":"gen mismatch","retryable":false}})");
                 } else {
                     auto jp = rev_parse_json_strict(body);
@@ -1805,6 +1809,62 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(final_job.state == "REMOTE_PUBLISHED" && final_job.receipt_id == "rcpt_001" &&
                   c.list_publish_pins().empty(),
               "final reconciled job is REMOTE_PUBLISHED with pin released");
+    }
+
+    // (h) Uncertain CAS where receipt is 404 AND ref has not moved past expected_generation MUST
+    // refuse cancel (in-flight CAS could still commit); once ref moves past expected_generation with
+    // no receipt for this key, cancel is fenced and allowed to mark CANCELLED.
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        {
+            std::lock_guard<std::mutex> lk(srv_mu);
+            committed_receipt_json.clear();
+            committed_ikey.clear();
+            committed_rev_hex.clear();
+        }
+        timeout_cas_before_commit_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-inflight-cas-404";
+        bool timed_out = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            timed_out = (e.http_status == 504 && e.retryable);
+        }
+        check(timed_out, "simulated in-flight CAS timeout throws retryable 504");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-inflight-cas-404") jid = id;
+        }
+        check(!jid.empty(), "found in-flight CAS job");
+
+        // Receipt is 404 and ref does not exist yet (not moved past expected_generation=null) -> MUST refuse cancel!
+        bool inflight_cancel_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        } catch (const std::runtime_error& e) {
+            inflight_cancel_refused = std::string(e.what()).find("still be in flight") != std::string::npos;
+        }
+        check(inflight_cancel_refused, "cancel refuses when receipt is 404 and ref has not fenced expected_generation");
+        auto still_uncertain = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(still_uncertain.state == "FAILED" && still_uncertain.cas_attempted &&
+                  !still_uncertain.publish_pin_id.empty(),
+              "refused cancel preserves FAILED, cas_attempted, and publish_pin");
+
+        // Simulate another publisher advancing ref 'main' to generation 1 (without matching this job's key).
+        {
+            std::lock_guard<std::mutex> lk(srv_mu);
+            committed_rev_hex = rev_hex_encode(rev_reconcile);
+        }
+        auto fenced_cancelled = RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        check(fenced_cancelled.state == "CANCELLED" && !fenced_cancelled.cas_attempted &&
+                  fenced_cancelled.publish_pin_id.empty() && c.list_publish_pins().empty(),
+              "cancel succeeds once ref moves past expected_generation and follow-up receipt check is 404");
     }
 
     stop.store(true);

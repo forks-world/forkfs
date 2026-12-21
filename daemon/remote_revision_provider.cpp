@@ -1953,21 +1953,21 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
         throw std::runtime_error("cannot cancel already published job: " + job_id);
     }
 
-    // If CAS may already have been sent to the service (e.g. response lost after commit),
-    // reconcile by (ref, idempotency_key) before recording CANCELLED. If reconciliation is
-    // unavailable or fails, preserve the uncertain state and local publish_pin rather than
-    // falsely reporting a published revision as cancelled.
+    // If CAS may already have been sent to the service (e.g. response lost or request timed out
+    // while still in flight), reconcile by (ref, idempotency_key) first. An absent receipt alone
+    // does NOT prove an in-flight CAS failed: only allow CANCELLED once the ref has monotonically
+    // moved past job.expected_generation (fencing out the in-flight CAS) AND a follow-up receipt
+    // check confirms this job's request did not cause that advance.
     if (job.cas_attempted || job.state == "SERVER_VERIFIED") {
         if (!remote) {
             throw std::runtime_error(
                 "cannot cancel publish job " + job_id +
                 ": CAS outcome is uncertain and remote endpoint is unavailable for receipt reconciliation");
         }
-        auto existing_rc = remote->get_receipt_by_request(job.ref_name, job.idempotency_key);
-        if (existing_rc && existing_rc->revision_id == job.revision_id) {
+        auto reconcile_committed = [&](const PublishReceipt& rc) {
             std::string pin_to_release = job.publish_pin_id;
-            std::string rcpt_id = existing_rc->receipt_id;
-            std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(*existing_rc));
+            std::string rcpt_id = rc.receipt_id;
+            std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(rc));
             job.state = "REMOTE_PUBLISHED";
             job.receipt_id = rcpt_id;
             job.active_upload_id.clear();
@@ -1977,7 +1977,34 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
             save_publish_job(container, job, pin_to_release, rcpt_id, rcpt_json);
             throw std::runtime_error("cannot cancel already published job (reconciled receipt " + rcpt_id +
                                      "): " + job_id);
+        };
+        auto check_existing_receipt = [&]() {
+            auto existing_rc = remote->get_receipt_by_request(job.ref_name, job.idempotency_key);
+            if (existing_rc) {
+                if (existing_rc->revision_id == job.revision_id) {
+                    reconcile_committed(*existing_rc);
+                }
+                throw std::runtime_error("cannot cancel publish job " + job_id +
+                                         ": idempotency_key already bound to a different revision receipt");
+            }
+        };
+
+        check_existing_receipt();
+
+        // Check whether the ref has monotonically moved past expected_generation, permanently
+        // fencing any in-flight CAS for this job.
+        auto live_ref = remote->resolve_ref(job.ref_name);
+        const bool cas_fenced =
+            live_ref.has_value() &&
+            (!job.expected_generation.has_value() || live_ref->generation > *job.expected_generation);
+        if (!cas_fenced) {
+            throw std::runtime_error(
+                "cannot cancel publish job " + job_id +
+                ": CAS request may still be in flight and ref has not moved past expected_generation; "
+                "resume to reconcile or retry after the ref advances");
         }
+        // Re-check receipt AFTER observing the ref advance in case our own CAS just committed it.
+        check_existing_receipt();
     }
 
     if (remote && !job.active_upload_id.empty()) {
