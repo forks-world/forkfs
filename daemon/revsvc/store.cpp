@@ -800,6 +800,49 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
     st.has_pending_tx = false;
 }
 
+void RevSvcStore::reclaim_upload_staging(const std::string& repo_id, const std::string& upload_id) const {
+    if (cfg_.read_only) return;
+    std::error_code ec;
+    std::filesystem::remove_all(upload_stage_dir(repo_id, upload_id), ec);
+}
+
+void RevSvcStore::sweep_terminal_upload_staging_locked(const std::string& repo_id) const {
+    if (cfg_.read_only) return;
+    auto udir = repo_dir(repo_id) / "uploads";
+    std::error_code ec;
+    if (!std::filesystem::exists(udir, ec)) return;
+    const int64_t now = now_utc_seconds();
+    constexpr std::string_view kSuffix = ".staged";
+    for (const auto& ent : std::filesystem::directory_iterator(udir, ec)) {
+        if (!ent.is_directory()) continue;
+        std::string fname = ent.path().filename().string();
+        if (fname.size() <= kSuffix.size() || !fname.ends_with(kSuffix)) continue;
+        auto meta_path = udir / (fname.substr(0, fname.size() - kSuffix.size()) + ".json");
+        auto mj = read_json_file(meta_path);
+        if (!mj || !mj->is_object()) {
+            std::filesystem::remove_all(ent.path(), ec);
+            continue;
+        }
+        auto o = mj->as_object();
+        auto sit = o.find("state");
+        if (sit == o.end() || !sit->second.is_string()) continue;
+        const std::string& st_str = sit->second.as_string();
+        if (st_str == "committed" || st_str == "failed" || st_str == "cancelled" || st_str == "expired") {
+            std::filesystem::remove_all(ent.path(), ec);
+        } else if (st_str == "open") {
+            auto eit = o.find("expires_at");
+            if (eit != o.end() && eit->second.is_string()) {
+                auto exp = parse_rfc3339_utc_seconds(eit->second.as_string());
+                if (exp && now >= *exp) {
+                    o["state"] = "expired";
+                    write_json_file(meta_path, RevJson(std::move(o)));
+                    std::filesystem::remove_all(ent.path(), ec);
+                }
+            }
+        }
+    }
+}
+
 void RevSvcStore::recover_pending_transactions() {
     auto repos_root = cfg_.data_dir / "repos";
     std::error_code ec;
@@ -810,6 +853,7 @@ void RevSvcStore::recover_pending_transactions() {
         auto st = repo_state(repo_id);
         std::lock_guard lock(st->mu);
         recover_repo_pending_transactions_locked(*st, repo_id);
+        sweep_terminal_upload_staging_locked(repo_id);
     }
 }
 
@@ -1809,6 +1853,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     if (st->has_pending_tx) {
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
+    sweep_terminal_upload_staging_locked(repo_id);
 
     if (auto replay = check_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash)) {
         return *replay;
@@ -1883,7 +1928,10 @@ RevJson RevSvcStore::get_upload(const std::string& repo_id, const std::string& u
         if (exp && now_utc_seconds() >= *exp) {
             o["state"] = "expired";
             RevJson updated(std::move(o));
-            if (!cfg_.read_only) write_json_file(upload_meta_path(repo_id, upload_id), updated);
+            if (!cfg_.read_only) {
+                write_json_file(upload_meta_path(repo_id, upload_id), updated);
+                reclaim_upload_staging(repo_id, upload_id);
+            }
             return updated;
         }
     }
@@ -1921,6 +1969,7 @@ RevJson RevSvcStore::renew_upload(const std::string& repo_id,
     if (cur_exp && now >= *cur_exp) {
         o["state"] = "expired";
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(o));
+        reclaim_upload_staging(repo_id, upload_id);
         throw ApiError(410, "UPLOAD_EXPIRED", "upload lease expired");
     }
     auto max_exp = parse_rfc3339_utc_seconds(o.at("max_expires_at").as_string()).value_or(now + cfg_.max_upload_lifetime_seconds);
@@ -1948,11 +1997,12 @@ RevJson RevSvcStore::delete_upload(const std::string& repo_id, const std::string
         o["state"] = "cancelled";
         RevJson updated(std::move(o));
         write_json_file(upload_meta_path(repo_id, upload_id), updated);
-        std::error_code ec;
-        std::filesystem::remove_all(upload_stage_dir(repo_id, upload_id), ec);
+        reclaim_upload_staging(repo_id, upload_id);
         return updated;
     }
-    // Terminal states (including committed) are immutable and returned idempotently.
+    // Terminal states (including committed) are immutable and returned idempotently;
+    // still reclaim any lingering staging directory defensively.
+    reclaim_upload_staging(repo_id, upload_id);
     return *j;
 }
 
@@ -2000,6 +2050,7 @@ RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
         auto copy = uo;
         copy["state"] = "expired";
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(copy)));
+        reclaim_upload_staging(repo_id, upload_id);
         throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
     }
 
@@ -2060,6 +2111,7 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     if (exp && now_utc_seconds() >= *exp) {
         uo["state"] = "expired";
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
+        reclaim_upload_staging(repo_id, upload_id);
         throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
     }
 
@@ -2194,6 +2246,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     if (exp && now_utc_seconds() >= *exp) {
         uo["state"] = "expired";
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
+        reclaim_upload_staging(repo_id, upload_id);
         throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
     }
 
@@ -2217,6 +2270,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         err_o["message"] = std::string(e.what());
         uo["error"] = RevJson(std::move(err_o));
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
+        reclaim_upload_staging(repo_id, upload_id);
 
         // Persist the terminal failure response for idempotent replay (§1.3) so retrying with the
         // same Idempotency-Key returns the original status & diagnosis instead of 409 UPLOAD_CLOSED.

@@ -994,6 +994,79 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
                           rlog_items[1].as_object().at("generation").as_string() == "1",
                       "wal-rm-ref reflog has strictly [2, 1] with no duplicate gen 1");
             }
+
+            // (4) Terminal upload staging reclamation regression: failed and expired uploads MUST
+            // reclaim their .staged payload directories while keeping metadata and idempotency intact!
+            {
+                Bytes orphan_blob(64, 0x5a);
+                ObjectId orphan_oid = rev_canonical_object_id(orphan_blob);
+                ObjectId missing_rev_id = rev_sha256("nonexistent-rev-for-stage-reclaim");
+                auto repo_bytes_opt = rev_hex_decode_16(repo_id);
+                check(repo_bytes_opt.has_value(), "valid repo_id hex");
+
+                // (4a) Failed closure validation reclaims staged payloads immediately
+                RevJson::Object fail_upl_req;
+                fail_upl_req["revision_id"] = rev_hex_encode(missing_rev_id);
+                auto fail_upl_resp = tiny_store.create_upload(repo_id, "bob", "ik-stage-fail-upl", RevJson(fail_upl_req));
+                std::string fail_uid =
+                    rev_parse_json_strict(std::string(fail_upl_resp.body.begin(), fail_upl_resp.body.end()))
+                        .value.as_object().at("upload_id").as_string();
+                ObjectId fail_ctx = rev_pack_context_hash(*repo_bytes_opt, "upload", fail_uid);
+                Bytes fail_pack = rev_encode_pack(fail_ctx, {{orphan_oid, orphan_blob}});
+                (void)tiny_store.upload_pack(repo_id, "bob", fail_uid, "ik-stage-fail-pack", fail_pack);
+                auto fail_stage_dir = cfg.data_dir / "repos" / repo_id / "uploads" / (fail_uid + ".staged");
+                check(std::filesystem::exists(fail_stage_dir / rev_hex_encode(orphan_oid)),
+                      "staged object exists prior to failed commit");
+
+                auto fail_commit =
+                    tiny_store.commit_upload(repo_id, "bob", fail_uid, "ik-stage-fail-commit", RevJson(RevJson::Object{}));
+                check(fail_commit.http_status == 422, "invalid closure commit returns 422");
+                check(!std::filesystem::exists(fail_stage_dir),
+                      "failed commit immediately reclaimed staged directory");
+                check(tiny_store.get_upload(repo_id, fail_uid).as_object().at("state").as_string() == "failed",
+                      "failed upload metadata retained after staging cleanup");
+                auto fail_commit_replay =
+                    tiny_store.commit_upload(repo_id, "bob", fail_uid, "ik-stage-fail-commit", RevJson(RevJson::Object{}));
+                check(fail_commit_replay.http_status == 422,
+                      "failed commit idempotency replay preserved after staging cleanup");
+
+                // (4b) Abandoned expired upload staging is reclaimed on sweep (during create_upload)
+                RevJson::Object exp_upl_req;
+                exp_upl_req["revision_id"] = rev_hex_encode(missing_rev_id);
+                auto exp_upl_resp = tiny_store.create_upload(repo_id, "bob", "ik-stage-exp-upl", RevJson(exp_upl_req));
+                std::string exp_uid =
+                    rev_parse_json_strict(std::string(exp_upl_resp.body.begin(), exp_upl_resp.body.end()))
+                        .value.as_object().at("upload_id").as_string();
+                ObjectId exp_ctx = rev_pack_context_hash(*repo_bytes_opt, "upload", exp_uid);
+                Bytes exp_pack = rev_encode_pack(exp_ctx, {{orphan_oid, orphan_blob}});
+                (void)tiny_store.upload_pack(repo_id, "bob", exp_uid, "ik-stage-exp-pack", exp_pack);
+                auto exp_stage_dir = cfg.data_dir / "repos" / repo_id / "uploads" / (exp_uid + ".staged");
+                check(std::filesystem::exists(exp_stage_dir / rev_hex_encode(orphan_oid)),
+                      "staged object exists prior to expiry");
+
+                // Backdate expires_at in upload metadata to simulate lease expiration without waiting.
+                auto exp_meta_path = cfg.data_dir / "repos" / repo_id / "uploads" / (exp_uid + ".json");
+                std::string meta_raw;
+                {
+                    std::ifstream in(exp_meta_path);
+                    meta_raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                auto mp = rev_parse_json_strict(meta_raw);
+                check(mp.ok && mp.value.is_object(), "parsed upload metadata for expiry test");
+                auto mo = mp.value.as_object();
+                mo["expires_at"] = "2020-01-01T00:00:00Z";
+                {
+                    std::ofstream out(exp_meta_path, std::ios::trunc);
+                    out << rev_serialize_json(RevJson(std::move(mo)));
+                }
+
+                // Creating an unrelated upload sweeps abandoned expired staging directories!
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-stage-sweep-trigger", RevJson(exp_upl_req));
+                check(!std::filesystem::exists(exp_stage_dir),
+                      "abandoned expired upload staging reclaimed during sweep");
+                check(tiny_store.get_upload(repo_id, exp_uid).as_object().at("state").as_string() == "expired",
+                      "swept expired upload metadata retained with expired state");
+            }
         }
     }
 
