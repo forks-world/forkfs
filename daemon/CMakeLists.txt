@@ -500,6 +500,40 @@ add_test(NAME forkfsd_revision_sync_e2e COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/revision_service_e2e.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_revision_sync_e2e PROPERTIES TIMEOUT 120)
 
+add_library(forkfs_revsvc_obj OBJECT revsvc/auth.cpp revsvc/store.cpp revsvc/server.cpp revision_wire.cpp)
+target_include_directories(forkfs_revsvc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(forkfs_revsvc_obj PRIVATE -Wall -Wextra -Wpedantic)
+if(APPLE)
+    target_compile_definitions(forkfs_revsvc_obj PRIVATE _DARWIN_C_SOURCE=1)
+else()
+    target_link_libraries(forkfs_revsvc_obj PRIVATE OpenSSL::Crypto)
+endif()
+
+add_executable(forkfs-revsvc revsvc/main.cpp $<TARGET_OBJECTS:forkfs_revsvc_obj>)
+target_include_directories(forkfs-revsvc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(forkfs-revsvc PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(forkfs-revsvc PRIVATE Threads::Threads)
+if(NOT APPLE)
+    target_link_libraries(forkfs-revsvc PRIVATE OpenSSL::Crypto)
+endif()
+
+add_executable(forkfs_revsvc_test tests/revsvc_test.cpp
+    revsvc/auth.cpp revsvc/store.cpp revsvc/server.cpp
+    $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
+    $<TARGET_OBJECTS:forkfs_compaction_obj>)
+target_include_directories(forkfs_revsvc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(forkfs_revsvc_test PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(forkfs_revsvc_test PRIVATE forkfs_metadata Threads::Threads)
+if(NOT APPLE)
+    target_link_libraries(forkfs_revsvc_test PRIVATE OpenSSL::Crypto)
+endif()
+add_test(NAME forkfs_revsvc_unit COMMAND forkfs_revsvc_test)
+set_tests_properties(forkfs_revsvc_unit PROPERTIES TIMEOUT 120)
+
+add_test(NAME forkfs_revsvc_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/revsvc_e2e.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfs-revsvc>)
+set_tests_properties(forkfs_revsvc_e2e PROPERTIES TIMEOUT 120)
+
 add_test(NAME forkfsd_buffered_durability COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/buffered_durability.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_buffered_durability PROPERTIES TIMEOUT 60)

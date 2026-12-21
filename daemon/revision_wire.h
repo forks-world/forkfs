@@ -27,6 +27,9 @@ inline constexpr size_t kRevMaxTreeDepth = 256;
 ObjectId rev_sha256(const unsigned char* data, size_t len);
 ObjectId rev_sha256(std::string_view data);
 ObjectId rev_sha256(const Bytes& data);
+ObjectId rev_canonical_object_id(const unsigned char* data, size_t len);
+ObjectId rev_canonical_object_id(std::string_view data);
+ObjectId rev_canonical_object_id(const Bytes& data);
 
 std::string rev_hex_encode(const unsigned char* data, size_t len);
 std::string rev_hex_encode(const ObjectId& id);
@@ -35,6 +38,7 @@ std::optional<ObjectId> rev_hex_decode_32(std::string_view hex);
 std::optional<RepoIdBytes> rev_hex_decode_16(std::string_view hex);
 std::string rev_random_hex(size_t num_bytes);
 std::string rev_url_encode(std::string_view value);
+std::optional<std::string> rev_url_decode(std::string_view value);
 std::optional<uint64_t> rev_parse_u64_string(std::string_view text);
 
 // --- Strict JSON DOM (zero third-party dependencies) ---
@@ -135,7 +139,14 @@ struct RevInventoryVerifyResult {
     RevDecodedInventoryNode node;
 };
 
+struct RevBuiltInventoryTree {
+    ObjectId root_hash{};
+    std::map<ObjectId, Bytes> nodes;
+};
+
 ObjectId rev_inventory_node_hash(const Bytes& node_bytes);
+RevBuiltInventoryTree rev_build_inventory_tree(const std::vector<RevInventoryEntry>& sorted_entries,
+                                               size_t leaf_limit = kRevMaxInventoryLeafEntries);
 RevInventoryVerifyResult rev_decode_and_verify_inventory_node(const Bytes& raw,
                                                               const ObjectId& expected_hash);
 

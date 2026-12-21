@@ -1,0 +1,1111 @@
+#include "container.h"
+#include "journal.h"
+#include "namespace.h"
+#include "revision_service.h"
+#include "revision_wire.h"
+#include "revsvc/auth.h"
+#include "revsvc/store.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace forkfs;
+using namespace forkfs::revsvc;
+
+namespace {
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        std::cerr << "CHECK FAILED: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Bytes to_bytes(std::string_view s) {
+    return Bytes(reinterpret_cast<const unsigned char*>(s.data()),
+                 reinterpret_cast<const unsigned char*>(s.data() + s.size()));
+}
+
+void store_le32(unsigned char* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+}
+
+void store_le64(unsigned char* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) p[i] = static_cast<unsigned char>((v >> (8 * i)) & 0xff);
+}
+
+void test_canonical_hash_and_inventory_builder() {
+    for (const Bytes& sample : {Bytes{}, to_bytes("hello"), Bytes(4096, 0xAB), Bytes(100000, 0x5A)}) {
+        check(rev_canonical_object_id(sample) == Journal::object_id(sample),
+              "rev_canonical_object_id matches Journal::object_id exactly");
+    }
+
+    // Build multi-level FFIN0001 tree with leaf_limit = 4 across 30 entries and verify every node!
+    std::vector<RevInventoryEntry> entries;
+    for (int i = 0; i < 30; ++i) {
+        Bytes p = to_bytes("entry-" + std::to_string(i));
+        entries.push_back({rev_canonical_object_id(p), static_cast<uint32_t>(p.size())});
+    }
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.object_id < b.object_id; });
+
+    auto tree = rev_build_inventory_tree(entries, 4);
+    check(tree.nodes.size() > 1, "inventory tree splits into branch + leaves");
+    auto root_v = rev_decode_and_verify_inventory_node(tree.nodes.at(tree.root_hash), tree.root_hash);
+    check(root_v.ok && root_v.node.is_branch && root_v.node.subtree_object_count == 30,
+          "inventory root branch verifies with exact count");
+
+    // Walk entire tree and confirm exact entry recovery
+    std::vector<RevInventoryEntry> walked;
+    std::vector<ObjectId> stack{tree.root_hash};
+    while (!stack.empty()) {
+        ObjectId h = stack.back();
+        stack.pop_back();
+        auto v = rev_decode_and_verify_inventory_node(tree.nodes.at(h), h);
+        check(v.ok, "every inventory node verifies");
+        if (v.node.is_branch) {
+            for (auto it = v.node.child_hashes.rbegin(); it != v.node.child_hashes.rend(); ++it) {
+                stack.push_back(*it);
+            }
+        } else {
+            for (const auto& e : v.node.entries) walked.push_back(e);
+        }
+    }
+    check(walked.size() == entries.size(), "walked inventory matches entry count");
+    for (size_t i = 0; i < entries.size(); ++i) {
+        check(walked[i].object_id == entries[i].object_id && walked[i].payload_len == entries[i].payload_len,
+              "walked inventory entry matches in exact sorted order");
+    }
+}
+
+void test_closure_validator_accept_and_reject(const std::filesystem::path& tmp) {
+    auto container_dir = tmp / "closure_src";
+    Container::create(container_dir.string());
+
+    ObjectId rev1_id{};
+    ObjectId rev2_id{};
+    std::map<ObjectId, Bytes> objs;
+
+    {
+        Container c(container_dir.string());
+        Namespace ns(c);
+        ns.initialize();
+        // File whose payload starts with FFTRNO01 / FFREV001 magic MUST be treated as opaque leaf bytes!
+        ns.write("/tricky.bin", to_bytes("FFTRNO01-not-a-tree-node-just-user-bytes"));
+        ns.write("/rev_magic.bin", to_bytes("FFREV001-also-user-file-bytes"));
+        ns.symlink("/tricky.bin", "/link.bin");
+        ns.set_xattr("/tricky.bin", "user.tag", to_bytes("v1-xattr"));
+        rev1_id = *rev_hex_decode_32(ns.snapshot("v1"));
+
+        // Second revision with parent rev1_id and a 150 KiB chunked file
+        Bytes big(150000, 'Z');
+        ns.write("/big.bin", big);
+        rev2_id = *rev_hex_decode_32(ns.snapshot("v2"));
+
+        LocalRevisionProvider local(c);
+        for (const ObjectId& r : {rev1_id, rev2_id}) {
+            auto sum = local.collect_closure(r);
+            std::vector<ObjectId> ids;
+            for (const auto& [oid, _] : sum.objects) ids.push_back(oid);
+            for (const auto& rec : local.read_objects_batch(ids)) {
+                objs[rec.object_id] = rec.payload;
+            }
+        }
+    }
+
+    StoreConfig cfg;
+    cfg.data_dir = tmp / "validator_store";
+    RevSvcStore store(cfg);
+
+    auto lookup_from_map = [&](const std::map<ObjectId, Bytes>& m) {
+        return [&m](const ObjectId& id) -> std::optional<Bytes> {
+            auto it = m.find(id);
+            if (it == m.end()) return std::nullopt;
+            return it->second;
+        };
+    };
+
+    // 1. Valid rev1 (with FFTRNO01-prefixed user file, symlink, xattrs) passes!
+    auto v1 = store.validate_closure(rev1_id, lookup_from_map(objs), [](const ObjectId&) { return false; });
+    check(v1.revision_id == rev1_id && v1.object_count > 5, "valid rev1 with tricky magic leaf passes");
+
+    // 2. rev2 fails if parent rev1 is not verified; passes when parent rev1 is verified!
+    bool rejected_unverified_parent = false;
+    try {
+        (void)store.validate_closure(rev2_id, lookup_from_map(objs), [](const ObjectId&) { return false; });
+    } catch (const ApiError& e) {
+        rejected_unverified_parent = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+    }
+    check(rejected_unverified_parent, "rev2 rejected when parent not yet verified");
+
+    auto v2 = store.validate_closure(rev2_id, lookup_from_map(objs),
+                                     [&](const ObjectId& p) { return p == rev1_id; });
+    check(v2.revision_id == rev2_id && v2.parent_revision_id == rev1_id, "rev2 passes when parent verified");
+
+    // 3. expected_object_count mismatch -> 422 INVALID_CLOSURE
+    bool rejected_count = false;
+    try {
+        (void)store.validate_closure(rev1_id, lookup_from_map(objs), [](const ObjectId&) { return false; },
+                                     v1.object_count + 1);
+    } catch (const ApiError& e) {
+        rejected_count = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+    }
+    check(rejected_count, "expected_object_count mismatch rejected");
+
+    // 4. Missing leaf object -> 422 INVALID_CLOSURE
+    {
+        auto partial = objs;
+        for (const auto& e : v1.sorted_entries) {
+            if (e.object_id != rev1_id && e.object_id != v1.manifest_id) {
+                partial.erase(e.object_id);
+                break;
+            }
+        }
+        bool rejected_missing = false;
+        try {
+            (void)store.validate_closure(rev1_id, lookup_from_map(partial), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_missing = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_missing, "missing closure object rejected");
+    }
+
+    // 5. Corrupted hash -> 422 HASH_MISMATCH
+    {
+        auto tampered = objs;
+        tampered[rev1_id][79] ^= 0x01;
+        bool rejected_hash = false;
+        try {
+            (void)store.validate_closure(rev1_id, lookup_from_map(tampered), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_hash = (e.http_status == 422 && e.code == "HASH_MISMATCH");
+        }
+        check(rejected_hash, "hash-tampered object rejected with HASH_MISMATCH");
+    }
+
+    // 6. Craft a synthetic tree with INVALID inode mode (setuid 04755) -> 422 INVALID_CLOSURE
+    {
+        std::map<ObjectId, Bytes> bad;
+        std::string root_id = "0123456789abcdef0123456789abcdef";
+        Bytes root_val = to_bytes(root_id);
+        ObjectId root_val_id = rev_canonical_object_id(root_val);
+        bad[root_val_id] = root_val;
+
+        Bytes bad_inode(64, 0);
+        std::memcpy(bad_inode.data(), "FFINOD02", 8);
+        store_le32(bad_inode.data() + 8, 2);      // dir
+        store_le32(bad_inode.data() + 12, 04755); // forbidden setuid bit!
+        store_le64(bad_inode.data() + 16, 2);     // links
+        ObjectId bad_inode_id = rev_canonical_object_id(bad_inode);
+        bad[bad_inode_id] = bad_inode;
+
+        auto make_node = [&](const std::string& key, const ObjectId& val,
+                             const ObjectId& left, const ObjectId& right) -> ObjectId {
+            Bytes nb(108 + key.size(), 0);
+            std::memcpy(nb.data(), "FFTRNO01", 8);
+            store_le32(nb.data() + 8, static_cast<uint32_t>(key.size()));
+            std::memcpy(nb.data() + 12, val.data(), 32);
+            std::memcpy(nb.data() + 44, left.data(), 32);
+            std::memcpy(nb.data() + 76, right.data(), 32);
+            std::memcpy(nb.data() + 108, key.data(), key.size());
+            ObjectId nid = rev_canonical_object_id(nb);
+            bad[nid] = std::move(nb);
+            return nid;
+        };
+
+        std::string k1("\0forkfs/inode/", 14);
+        k1 += root_id;
+        std::string k2("\0forkfs/root", 12);
+        auto prio = [](const std::string& k) { return rev_canonical_object_id("forkfs.metadata.priority.v1" + k); };
+        ObjectId tree_root{};
+        if (prio(k1) > prio(k2)) {
+            ObjectId right = make_node(k2, root_val_id, {}, {});
+            tree_root = make_node(k1, bad_inode_id, {}, right);
+        } else {
+            ObjectId left = make_node(k1, bad_inode_id, {}, {});
+            tree_root = make_node(k2, root_val_id, left, {});
+        }
+        Bytes man(40, 0);
+        std::memcpy(man.data(), "FFTREE01", 8);
+        std::memcpy(man.data() + 8, tree_root.data(), 32);
+        ObjectId man_id = rev_canonical_object_id(man);
+        bad[man_id] = man;
+
+        Bytes rev(80, 0);
+        std::memcpy(rev.data(), "FFREV001", 8);
+        std::memcpy(rev.data() + 8, man_id.data(), 32);
+        ObjectId rid = rev_canonical_object_id(rev);
+        bad[rid] = rev;
+
+        bool rejected_mode = false;
+        try {
+            (void)store.validate_closure(rid, lookup_from_map(bad), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_mode = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_mode, "setuid inode mode 04755 rejected");
+    }
+
+    // 7. Craft a tree violating treap priority -> 422 INVALID_CLOSURE
+    {
+        std::map<ObjectId, Bytes> bad;
+        std::string root_id = "0123456789abcdef0123456789abcdef";
+        Bytes root_val = to_bytes(root_id);
+        ObjectId root_val_id = rev_canonical_object_id(root_val);
+        bad[root_val_id] = root_val;
+
+        Bytes good_inode(64, 0);
+        std::memcpy(good_inode.data(), "FFINOD02", 8);
+        store_le32(good_inode.data() + 8, 2);
+        store_le32(good_inode.data() + 12, 0755);
+        store_le64(good_inode.data() + 16, 2);
+        ObjectId good_inode_id = rev_canonical_object_id(good_inode);
+        bad[good_inode_id] = good_inode;
+
+        auto make_node = [&](const std::string& key, const ObjectId& val,
+                             const ObjectId& left, const ObjectId& right) -> ObjectId {
+            Bytes nb(108 + key.size(), 0);
+            std::memcpy(nb.data(), "FFTRNO01", 8);
+            store_le32(nb.data() + 8, static_cast<uint32_t>(key.size()));
+            std::memcpy(nb.data() + 12, val.data(), 32);
+            std::memcpy(nb.data() + 44, left.data(), 32);
+            std::memcpy(nb.data() + 76, right.data(), 32);
+            std::memcpy(nb.data() + 108, key.data(), key.size());
+            ObjectId nid = rev_canonical_object_id(nb);
+            bad[nid] = std::move(nb);
+            return nid;
+        };
+
+        std::string k1("\0forkfs/inode/", 14);
+        k1 += root_id;
+        std::string k2("\0forkfs/root", 12);
+        auto prio = [](const std::string& k) { return rev_canonical_object_id("forkfs.metadata.priority.v1" + k); };
+        // Deliberately invert parent/child priority!
+        ObjectId tree_root{};
+        if (prio(k1) > prio(k2)) {
+            ObjectId left = make_node(k1, good_inode_id, {}, {});
+            tree_root = make_node(k2, root_val_id, left, {});
+        } else {
+            ObjectId right = make_node(k2, root_val_id, {}, {});
+            tree_root = make_node(k1, good_inode_id, {}, right);
+        }
+        Bytes man(40, 0);
+        std::memcpy(man.data(), "FFTREE01", 8);
+        std::memcpy(man.data() + 8, tree_root.data(), 32);
+        ObjectId man_id = rev_canonical_object_id(man);
+        bad[man_id] = man;
+        Bytes rev(80, 0);
+        std::memcpy(rev.data(), "FFREV001", 8);
+        std::memcpy(rev.data() + 8, man_id.data(), 32);
+        ObjectId rid = rev_canonical_object_id(rev);
+        bad[rid] = rev;
+
+        bool rejected_prio = false;
+        try {
+            (void)store.validate_closure(rid, lookup_from_map(bad), [](const ObjectId&) { return false; });
+        } catch (const ApiError& e) {
+            rejected_prio = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+        }
+        check(rejected_prio, "inverted treap priority rejected");
+    }
+}
+
+void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp) {
+    // AuthManager constant-time lookup & RBAC roles
+    AuthManager auth;
+    auth.add_token_spec("alice:reader:secret-reader");
+    auth.add_token_spec("bob:reader,publisher:secret-pub");
+    auto p_alice = auth.authenticate_bearer("Bearer secret-reader");
+    check(p_alice && p_alice->id == "alice" && p_alice->can_read() && !p_alice->can_publish(),
+          "reader token authenticated with reader role only");
+    auto p_bob = auth.authenticate_bearer("Bearer secret-pub");
+    check(p_bob && p_bob->can_publish() && !p_bob->is_admin(), "publisher token authenticated");
+    check(!auth.authenticate_bearer("Bearer wrong").has_value(), "wrong token rejected");
+
+    // Create two unrelated revisions in a container, upload both to RevSvcStore, verify scope isolation & CAS
+    auto cdir = tmp / "store_src";
+    Container::create(cdir.string());
+    std::string repo_id;
+    ObjectId rev_a{};
+    ObjectId rev_b{};
+    std::vector<RevPackRecord> recs_a;
+    std::vector<RevPackRecord> recs_b;
+    ObjectId unique_to_b{};
+    {
+        Container c(cdir.string());
+        repo_id = c.repository_id();
+        Namespace ns(c);
+        ns.initialize();
+        ns.write("/a.txt", to_bytes("only-in-a"));
+        rev_a = *rev_hex_decode_32(ns.snapshot("ra"));
+        ns.write("/b.txt", to_bytes("only-in-b-secret-object"));
+        rev_b = *rev_hex_decode_32(ns.snapshot("rb"));
+        unique_to_b = rev_canonical_object_id("only-in-b-secret-object");
+
+        LocalRevisionProvider local(c);
+        auto sa = local.collect_closure(rev_a);
+        std::vector<ObjectId> ia;
+        for (const auto& [k, _] : sa.objects) ia.push_back(k);
+        recs_a = local.read_objects_batch(ia);
+
+        auto sb = local.collect_closure(rev_b);
+        std::vector<ObjectId> ib;
+        for (const auto& [k, _] : sb.objects) ib.push_back(k);
+        recs_b = local.read_objects_batch(ib);
+    }
+
+    StoreConfig cfg;
+    cfg.data_dir = tmp / "revsvc_data";
+    RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
+
+    {
+        RevSvcStore store(cfg);
+
+        // Concurrent writable writer sharing the same data_dir MUST be rejected by exclusive lock!
+        bool second_writer_rejected = false;
+        try {
+            RevSvcStore conflict_writer(cfg);
+            (void)conflict_writer;
+        } catch (const std::runtime_error&) {
+            second_writer_rejected = true;
+        }
+        check(second_writer_rejected, "concurrent writable RevSvcStore on same data_dir rejected");
+
+        auto upload_and_commit = [&](const ObjectId& rid, const std::vector<RevPackRecord>& recs, const std::string& tag) {
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(rid);
+            auto uresp = store.create_upload(repo_id, "bob", "ik-u-" + tag, RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value;
+            std::string uid = uj.as_object().at("upload_id").as_string();
+
+            Bytes pack = rev_encode_pack(rev_pack_context_hash(repo_bytes, "upload", uid), recs);
+            (void)store.upload_pack(repo_id, "bob", uid, "ik-p-" + tag, pack);
+            (void)store.commit_upload(repo_id, "bob", uid, "ik-c-" + tag, RevJson(RevJson::Object{}));
+        };
+
+        upload_and_commit(rev_a, recs_a, "a");
+        upload_and_commit(rev_b, recs_b, "b");
+
+        // Already-verified upload:commit MUST still validate expected_object_count & expected_payload_bytes!
+        {
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(rev_a);
+            auto uresp = store.create_upload(repo_id, "bob", "ik-u-already", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            check(uj.at("state").as_string() == "committed", "create_upload on verified rev returns committed");
+            std::string uid = uj.at("upload_id").as_string();
+
+            bool rejected_bad_totals = false;
+            try {
+                RevJson::Object bad_commit;
+                bad_commit["expected_object_count"] = "0";
+                bad_commit["expected_payload_bytes"] = "0";
+                (void)store.commit_upload(repo_id, "bob", uid, "ik-c-already-bad", RevJson(std::move(bad_commit)));
+            } catch (const ApiError& e) {
+                rejected_bad_totals = (e.http_status == 422 && e.code == "INVALID_CLOSURE");
+            }
+            check(rejected_bad_totals, "committed upload:commit rejects mismatched expected totals with 422 INVALID_CLOSURE");
+
+            const auto& rmeta = uj.at("revision").as_object();
+            RevJson::Object good_commit;
+            good_commit["expected_object_count"] = rmeta.at("object_count").as_string();
+            good_commit["expected_payload_bytes"] = rmeta.at("payload_bytes").as_string();
+            auto ok_commit = store.commit_upload(repo_id, "bob", uid, "ik-c-already-ok", RevJson(std::move(good_commit)));
+            check(ok_commit.http_status == 200, "committed upload:commit accepts exact expected totals");
+        }
+
+        // Reject unknown JSON field with 400 INVALID_ARGUMENT
+        bool rejected_unknown = false;
+        try {
+            RevJson::Object bad_req;
+            bad_req["revision_id"] = rev_hex_encode(rev_a);
+            bad_req["unknown_extra_field"] = true;
+            (void)store.create_upload(repo_id, "bob", "ik-unk", RevJson(std::move(bad_req)));
+        } catch (const ApiError& e) {
+            rejected_unknown = (e.http_status == 400 && e.code == "INVALID_ARGUMENT");
+        }
+        check(rejected_unknown, "unknown JSON field rejected with 400 INVALID_ARGUMENT");
+
+        // Scope isolation: requesting unique_to_b under revision scope rev_a MUST fail with 403 OBJECT_NOT_IN_SCOPE!
+        bool blocked_probe = false;
+        try {
+            RevJson::Object bg;
+            bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}};
+            bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
+            (void)store.batch_get_objects(repo_id, RevJson(std::move(bg)));
+        } catch (const ApiError& e) {
+            blocked_probe = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
+        }
+        check(blocked_probe, "out-of-scope object probe rejected with 403 OBJECT_NOT_IN_SCOPE");
+
+        // CAS create + idempotent replay + 409 IDEMPOTENCY_CONFLICT + 409 NON_FAST_FORWARD
+        RevJson::Object cas1;
+        cas1["revision_id"] = rev_hex_encode(rev_b);
+        cas1["expected_generation"] = nullptr;
+        auto cresp1 = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+        auto cresp1_replay = store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas1));
+        check(cresp1.body == cresp1_replay.body, "idempotent CAS replay returns identical response");
+
+        bool got_idem_conflict = false;
+        try {
+            RevJson::Object cas_diff = cas1;
+            cas_diff["revision_id"] = rev_hex_encode(rev_a);
+            (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-1", RevJson(cas_diff));
+        } catch (const ApiError& e) {
+            got_idem_conflict = (e.http_status == 409 && e.code == "IDEMPOTENCY_CONFLICT");
+        }
+        check(got_idem_conflict, "different body with same Idempotency-Key returns 409 IDEMPOTENCY_CONFLICT");
+
+        // Moving main backwards from rev_b -> rev_a with allow_non_fast_forward=false returns 409 NON_FAST_FORWARD!
+        bool got_nff = false;
+        try {
+            RevJson::Object cas_back;
+            cas_back["revision_id"] = rev_hex_encode(rev_a);
+            cas_back["expected_generation"] = "1";
+            (void)store.cas_ref(repo_id, "bob", "main", "ik-cas-back", RevJson(cas_back));
+        } catch (const ApiError& e) {
+            got_nff = (e.http_status == 409 && e.code == "NON_FAST_FORWARD");
+        }
+        check(got_nff, "non-fast-forward CAS rejected with 409 NON_FAST_FORWARD");
+    }
+
+    // Restart durability: open brand-new RevSvcStore on same data_dir and verify ref & receipt survive!
+    std::string rec_resp_str;
+    RevJson::Object cas_req_body;
+    auto tdir = cfg.data_dir / "repos" / repo_id / "tx";
+    {
+        RevSvcStore reopened(cfg);
+        auto r = reopened.get_ref(repo_id, "main", "");
+        check(r.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b) &&
+                  r.as_object().at("generation").as_string() == "1",
+              "ref survives store restart");
+        auto rcpt = reopened.get_receipt_by_request(repo_id, "bob", "main", "ik-cas-1");
+        check(rcpt.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b),
+              "receipt by request_id survives store restart");
+
+        // Delimiter collision regression: (bob, "delim", "abc") vs (bob, "delima", "bc") MUST NOT collide!
+        RevJson::Object cas_d1;
+        cas_d1["revision_id"] = rev_hex_encode(rev_a);
+        cas_d1["expected_generation"] = nullptr;
+        auto r_d1 = reopened.cas_ref(repo_id, "bob", "delim", "abc", RevJson(cas_d1));
+        RevJson::Object cas_d2;
+        cas_d2["revision_id"] = rev_hex_encode(rev_b);
+        cas_d2["expected_generation"] = nullptr;
+        auto r_d2 = reopened.cas_ref(repo_id, "bob", "delima", "bc", RevJson(cas_d2));
+        check(r_d1.http_status == 200 && r_d2.http_status == 200, "distinct refs created");
+        auto rc_d1 = reopened.get_receipt_by_request(repo_id, "bob", "delim", "abc");
+        auto rc_d2 = reopened.get_receipt_by_request(repo_id, "bob", "delima", "bc");
+        check(rc_d1.as_object().at("revision_id").as_string() == rev_hex_encode(rev_a) &&
+                  rc_d2.as_object().at("revision_id").as_string() == rev_hex_encode(rev_b),
+              "receipt lookup keys use unambiguous delimiters without concatenation collision");
+
+        // Crash recovery regression: plant an uncommitted WAL tx/ record for a new ref and reopen store.
+        std::filesystem::create_directories(tdir);
+        RevJson::Object rec_ref;
+        rec_ref["name"] = "recovered-ref";
+        rec_ref["revision_id"] = rev_hex_encode(rev_a);
+        rec_ref["manifest_id"] = std::string(64, 'a');
+        rec_ref["generation"] = "1";
+        rec_ref["updated_at"] = "2026-12-20T00:00:00Z";
+        rec_ref["publisher"] = "bob";
+        rec_ref["durability"] = "service-committed";
+        RevJson::Object rec_rcpt;
+        rec_rcpt["receipt_id"] = "rcpt_recovered_01";
+        rec_rcpt["request_id"] = "ik-recovered-01";
+        rec_rcpt["repository_id"] = repo_id;
+        rec_rcpt["ref"] = "recovered-ref";
+        rec_rcpt["revision_id"] = rev_hex_encode(rev_a);
+        rec_rcpt["manifest_id"] = std::string(64, 'a');
+        rec_rcpt["inventory_root"] = std::string(64, 'b');
+        rec_rcpt["generation"] = "1";
+        rec_rcpt["durability"] = "service-committed";
+        rec_rcpt["committed_at"] = "2026-12-20T00:00:00Z";
+        rec_rcpt["retention_expires_at"] = nullptr;
+        RevJson::Object rec_log;
+        rec_log["generation"] = "1";
+        rec_log["action"] = "cas";
+        rec_log["revision_id"] = rev_hex_encode(rev_a);
+        rec_log["manifest_id"] = std::string(64, 'a');
+        rec_log["previous_revision_id"] = nullptr;
+        rec_log["publisher"] = "bob";
+        rec_log["timestamp"] = "2026-12-20T00:00:00Z";
+        rec_log["receipt_id"] = "rcpt_recovered_01";
+        RevJson::Object rec_resp;
+        rec_resp["ref"] = RevJson(rec_ref);
+        rec_resp["receipt"] = RevJson(rec_rcpt);
+        rec_resp_str = rev_serialize_json(RevJson(std::move(rec_resp)));
+        cas_req_body["revision_id"] = rev_hex_encode(rev_a);
+        cas_req_body["expected_generation"] = nullptr;
+        std::string rec_req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(RevJson(cas_req_body))));
+
+        RevJson::Object tx;
+        tx["kind"] = "cas";
+        tx["ref_name"] = "recovered-ref";
+        tx["principal_id"] = "bob";
+        tx["scope_key"] = "POST:/refs/recovered-ref:cas";
+        tx["idempotency_key"] = "ik-recovered-01";
+        tx["request_hash"] = rec_req_hash;
+        tx["receipt_id"] = "rcpt_recovered_01";
+        tx["ref"] = RevJson(std::move(rec_ref));
+        tx["receipt"] = RevJson(std::move(rec_rcpt));
+        tx["log_entry"] = RevJson(std::move(rec_log));
+        tx["response_body"] = rec_resp_str;
+        {
+            std::ofstream out(tdir / "1_rcpt_recovered_01.json", std::ios::binary);
+            std::string s = rev_serialize_json(RevJson(std::move(tx)));
+            out.write(s.data(), static_cast<std::streamsize>(s.size()));
+        }
+        // Plant a valid prior entry PLUS a torn/incomplete JSON tail in recovered-ref's reflog
+        // to verify O(1) tail repair preserves valid prior history and strips only the torn tail!
+        {
+            auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+            std::filesystem::create_directories(rldir);
+            std::string hname = rev_hex_encode(rev_sha256("recovered-ref"));
+            std::ofstream rlout(rldir / (hname + ".jsonl"), std::ios::binary);
+            std::string prior =
+                "{\"generation\":\"0\",\"action\":\"cas\",\"revision_id\":\"" + rev_hex_encode(rev_a) +
+                "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                "\",\"previous_revision_id\":null,\"publisher\":\"bob\","
+                "\"timestamp\":\"2026-12-19T00:00:00Z\",\"receipt_id\":\"rcpt_prior_00\"}\n";
+            std::string torn = "{\"generation\":\"1\",\"torn_partial_entry";
+            rlout.write(prior.data(), static_cast<std::streamsize>(prior.size()));
+            rlout.write(torn.data(), static_cast<std::streamsize>(torn.size()));
+        }
+    }
+
+    std::string cur;
+    {
+        RevSvcStore recovered(cfg);
+        check(!std::filesystem::exists(tdir / "1_rcpt_recovered_01.json"),
+              "startup recovery cleaned up applied WAL tx file");
+        auto rr = recovered.get_ref(repo_id, "recovered-ref", "");
+        check(rr.as_object().at("generation").as_string() == "1", "recovered ref installed");
+        auto rrcpt = recovered.get_receipt_by_request(repo_id, "bob", "recovered-ref", "ik-recovered-01");
+        check(rrcpt.as_object().at("receipt_id").as_string() == "rcpt_recovered_01", "recovered receipt installed");
+        auto replay = recovered.cas_ref(repo_id, "bob", "recovered-ref", "ik-recovered-01", RevJson(cas_req_body));
+        check(std::string(replay.body.begin(), replay.body.end()) == rec_resp_str,
+              "recovered idempotency record replays original response instead of REF_CONFLICT");
+        auto rlog = recovered.get_reflog(repo_id, "recovered-ref", "", "", "", 10);
+        check(rlog.as_object().at("items").as_array().size() == 2 &&
+                  rlog.as_object().at("items").as_array()[0].as_object().at("receipt_id").as_string() ==
+                      "rcpt_recovered_01" &&
+                  rlog.as_object().at("items").as_array()[1].as_object().at("receipt_id").as_string() ==
+                      "rcpt_prior_00",
+              "recovered reflog repaired torn tail while preserving prior valid entry");
+
+        // Idempotent replay of a failed upload:commit MUST replay the original 422 INVALID_CLOSURE
+        // instead of returning 409 UPLOAD_CLOSED!
+        {
+            Bytes missing_dummy(16, 0x99);
+            ObjectId bad_rev = rev_canonical_object_id(missing_dummy);
+            RevJson::Object ureq;
+            ureq["revision_id"] = rev_hex_encode(bad_rev);
+            auto uresp = recovered.create_upload(repo_id, "bob", "ik-u-fail-replay", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            std::string uid = uj.at("upload_id").as_string();
+
+            auto c1 = recovered.commit_upload(repo_id, "bob", uid, "ik-c-fail-replay", RevJson(RevJson::Object{}));
+            auto c2 = recovered.commit_upload(repo_id, "bob", uid, "ik-c-fail-replay", RevJson(RevJson::Object{}));
+            check(c1.http_status == 422 && c2.http_status == 422 && c1.body == c2.body,
+                  "failed upload:commit replays identical 422 status and error body for same Idempotency-Key");
+            auto cj = rev_parse_json_strict(std::string(c1.body.begin(), c1.body.end())).value.as_object();
+            check(cj.at("error").as_object().at("code").as_string() == "MISSING_OBJECT" ||
+                      cj.at("error").as_object().at("code").as_string() == "INVALID_CLOSURE",
+                  "replayed failed commit preserves original validation error code");
+        }
+
+        // Renew upload & pin extend-only contract: renewing with a smaller lease/ttl MUST NOT shorten expires_at.
+        {
+            RevJson::Object ureq;
+            ureq["lease_seconds"] = "900";
+            // Create a fresh upload for an uncommitted revision_id so it stays open for renewal.
+            Bytes raw_dummy(16, 0x42);
+            ObjectId fake_rev = rev_canonical_object_id(raw_dummy);
+            ureq["revision_id"] = rev_hex_encode(fake_rev);
+            auto uresp = recovered.create_upload(repo_id, "bob", "ik-renew-upl", RevJson(ureq));
+            auto uj = rev_parse_json_strict(std::string(uresp.body.begin(), uresp.body.end())).value.as_object();
+            std::string uid = uj.at("upload_id").as_string();
+            auto exp0 = parse_rfc3339_utc_seconds(uj.at("expires_at").as_string());
+            check(exp0.has_value(), "upload initial expires_at parsed");
+
+            RevJson::Object rreq;
+            rreq["lease_seconds"] = "1";
+            auto rj = recovered.renew_upload(repo_id, uid, RevJson(rreq)).as_object();
+            auto exp1 = parse_rfc3339_utc_seconds(rj.at("expires_at").as_string());
+            check(exp1.has_value() && *exp1 >= *exp0, "renew_upload with smaller lease_seconds preserves expires_at");
+
+            RevJson::Object preq;
+            preq["selectors"] = RevJson::Array{RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}}};
+            preq["ttl_seconds"] = "900";
+            preq["reason"] = "mount_ro";
+            auto presp = recovered.create_pin(repo_id, "bob", "ik-renew-pin", RevJson(preq));
+            auto pj = rev_parse_json_strict(std::string(presp.body.begin(), presp.body.end())).value.as_object();
+            std::string pid = pj.at("pin_id").as_string();
+            auto pexp0 = parse_rfc3339_utc_seconds(pj.at("expires_at").as_string());
+            check(pexp0.has_value(), "pin initial expires_at parsed");
+
+            RevJson::Object prreq;
+            prreq["ttl_seconds"] = "1";
+            auto prj = recovered.renew_pin(repo_id, pid, RevJson(prreq)).as_object();
+            auto pexp1 = parse_rfc3339_utc_seconds(prj.at("expires_at").as_string());
+            check(pexp1.has_value() && *pexp1 >= *pexp0, "renew_pin with smaller ttl_seconds preserves expires_at");
+        }
+
+        // Ref pagination snapshot & expiry regression:
+        // Create "pg/a" and "pg/c", list with limit=1, then create "pg/b" before page 2 -> page 2 must return "pg/c" (not "pg/b").
+        {
+            RevJson::Object c_a;
+            c_a["revision_id"] = rev_hex_encode(rev_a);
+            c_a["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/a", "ik-pg-a", RevJson(c_a));
+            RevJson::Object c_c;
+            c_c["revision_id"] = rev_hex_encode(rev_a);
+            c_c["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/c", "ik-pg-c", RevJson(c_c));
+
+            auto p1 = recovered.list_refs(repo_id, "pg/", "", 1).as_object();
+            check(p1.at("refs").as_array().size() == 1 &&
+                      p1.at("refs").as_array()[0].as_object().at("name").as_string() == "pg/a",
+                  "page 1 returns pg/a");
+            check(p1.at("next_cursor").is_string(), "page 1 emits opaque cursor");
+            cur = p1.at("next_cursor").as_string();
+            std::string view_exp = p1.at("view_expires_at").as_string();
+
+            // Create pg/b between pages.
+            RevJson::Object c_b;
+            c_b["revision_id"] = rev_hex_encode(rev_a);
+            c_b["expected_generation"] = nullptr;
+            (void)recovered.cas_ref(repo_id, "bob", "pg/b", "ik-pg-b", RevJson(c_b));
+
+            auto p2 = recovered.list_refs(repo_id, "pg/", cur, 1).as_object();
+            check(p2.at("refs").as_array().size() == 1 &&
+                      p2.at("refs").as_array()[0].as_object().at("name").as_string() == "pg/c",
+                  "page 2 uses fixed names snapshot and skips newly created pg/b");
+            check(p2.at("next_cursor").is_null(), "page 2 ends snapshot pagination");
+            check(p2.at("view_expires_at").as_string() == view_exp, "page 2 preserves snapshot view_expires_at");
+        }
+    }
+
+    // After restart (new RevSvcStore instance), old cursor must fail with 410 REF_VIEW_EXPIRED.
+    {
+        RevSvcStore restarted(cfg);
+        bool got_expired_restart = false;
+        try {
+            (void)restarted.list_refs(repo_id, "pg/", cur, 1);
+        } catch (const ApiError& e) {
+            got_expired_restart = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+        }
+        check(got_expired_restart, "cursor from before restart returns 410 REF_VIEW_EXPIRED");
+    }
+
+    // Expired TTL cursor returns 410 REF_VIEW_EXPIRED.
+    {
+        StoreConfig short_cfg = cfg;
+        short_cfg.ref_view_ttl_seconds = 0;
+        RevSvcStore short_store(short_cfg);
+        auto sp1 = short_store.list_refs(repo_id, "pg/", "", 1).as_object();
+        check(sp1.at("next_cursor").is_string(), "short-ttl page 1 emits cursor");
+        bool got_expired_ttl = false;
+        try {
+            (void)short_store.list_refs(repo_id, "pg/", sp1.at("next_cursor").as_string(), 1);
+        } catch (const ApiError& e) {
+            got_expired_ttl = (e.http_status == 410 && e.code == "REF_VIEW_EXPIRED");
+        }
+        check(got_expired_ttl, "expired ref view cursor returns 410 REF_VIEW_EXPIRED");
+    }
+
+    // Bounded scope cache eviction + reload regression (max_scope_cache_revisions = 1):
+    {
+        StoreConfig tiny_cfg = cfg;
+        tiny_cfg.max_scope_cache_revisions = 1;
+        RevSvcStore tiny_store(tiny_cfg);
+        auto fetch_ok = [&](const ObjectId& rev, const ObjectId& obj) {
+            RevJson::Object bg;
+            bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev)}};
+            bg["object_ids"] = RevJson::Array{rev_hex_encode(obj)};
+            return tiny_store.batch_get_objects(repo_id, RevJson(std::move(bg)));
+        };
+        check(!fetch_ok(rev_a, rev_a).empty(), "load rev_a into 1-slot scope cache");
+        check(!fetch_ok(rev_b, unique_to_b).empty(), "load rev_b evicting rev_a from 1-slot scope cache");
+        check(!fetch_ok(rev_a, rev_a).empty(), "evicted rev_a cleanly reloaded from persisted inventory");
+        bool still_isolated = false;
+        try {
+            (void)fetch_ok(rev_a, unique_to_b);
+        } catch (const ApiError& e) {
+            still_isolated = (e.http_status == 403 && e.code == "OBJECT_NOT_IN_SCOPE");
+        }
+        check(still_isolated, "reloaded rev_a scope still enforces 403 OBJECT_NOT_IN_SCOPE");
+
+        // Case-insensitive filesystem safety: distinct-case refs ("caseRef" vs "CaseRef") MUST stay isolated!
+        {
+            RevJson::Object cas_lo;
+            cas_lo["revision_id"] = rev_hex_encode(rev_a);
+            cas_lo["expected_generation"] = nullptr;
+            auto r_lo = tiny_store.cas_ref(repo_id, "bob", "caseRef", "ik-case-lo", RevJson(cas_lo));
+            RevJson::Object cas_hi;
+            cas_hi["revision_id"] = rev_hex_encode(rev_b);
+            cas_hi["expected_generation"] = nullptr;
+            auto r_hi = tiny_store.cas_ref(repo_id, "bob", "CaseRef", "ik-case-hi", RevJson(cas_hi));
+            check(r_lo.http_status == 200 && r_hi.http_status == 200,
+                  "distinct-case ref names create independently on case-insensitive volumes");
+            check(tiny_store.get_ref(repo_id, "caseRef", "").as_object().at("revision_id").as_string() ==
+                      rev_hex_encode(rev_a) &&
+                      tiny_store.get_ref(repo_id, "CaseRef", "").as_object().at("revision_id").as_string() ==
+                          rev_hex_encode(rev_b),
+                  "distinct-case ref heads do not overwrite each other");
+            check(tiny_store.get_reflog(repo_id, "caseRef", "", "", "", 10).as_object().at("items").as_array().size() == 1 &&
+                      tiny_store.get_reflog(repo_id, "CaseRef", "", "", "", 10).as_object().at("items").as_array().size() == 1,
+                  "distinct-case reflogs stay separate");
+        }
+
+        // Pending WAL fencing regression: obstruct reflog creation so first create-only CAS fails after writing WAL,
+        // clear obstruction, then verify a second create-only CAS sees generation 1 (409 REF_CONFLICT) instead of
+        // producing two generation-1 commits, while replaying the first CAS returns its original 200 response!
+        {
+            auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+            std::filesystem::create_directories(rldir);
+            auto obstructed = rldir / (rev_hex_encode(rev_sha256("fenced-ref")) + ".jsonl");
+            std::filesystem::create_directory(obstructed); // directory at reflog file path forces open() EISDIR
+
+            RevJson::Object cas_f1;
+            cas_f1["revision_id"] = rev_hex_encode(rev_a);
+            cas_f1["expected_generation"] = nullptr;
+            bool first_failed = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-1", RevJson(cas_f1));
+            } catch (const ApiError&) {
+                first_failed = true;
+            }
+            check(first_failed, "obstructed reflog caused apply_cas_tx failure leaving pending WAL");
+
+            // While obstruction persists, a second CAS MUST also be fenced (cannot bypass pending WAL).
+            RevJson::Object cas_f2;
+            cas_f2["revision_id"] = rev_hex_encode(rev_b);
+            cas_f2["expected_generation"] = nullptr;
+            bool second_fenced = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-2", RevJson(cas_f2));
+            } catch (const ApiError& e) {
+                second_fenced = (e.http_status == 500);
+            }
+            check(second_fenced, "second CAS fenced while pending WAL cannot be applied");
+
+            // Remove obstruction: second create-only CAS now recovers first WAL tx first, then gets 409 REF_CONFLICT!
+            std::filesystem::remove(obstructed);
+            bool second_conflict = false;
+            try {
+                (void)tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-2", RevJson(cas_f2));
+            } catch (const ApiError& e) {
+                second_conflict = (e.http_status == 409 && e.code == "REF_CONFLICT");
+            }
+            check(second_conflict, "pending WAL recovered before admitting second create-only CAS -> 409 REF_CONFLICT");
+
+            // Replaying the first CAS succeeds idempotently and reflog has exactly one generation-1 entry!
+            auto f1_replay = tiny_store.cas_ref(repo_id, "bob", "fenced-ref", "ik-fence-1", RevJson(cas_f1));
+            check(f1_replay.http_status == 200, "first CAS replays 200 after inline WAL recovery");
+            auto flog = tiny_store.get_reflog(repo_id, "fenced-ref", "", "", "", 10);
+            check(flog.as_object().at("items").as_array().size() == 1,
+                  "fenced-ref reflog has exactly one generation-1 entry");
+        }
+
+        // Atomic pin_create & upload_create WAL recovery regression: obstructing idempotency write
+        // after resource creation MUST fence retries (no duplicate pin/upload created) and replay
+        // the exact same pin_id / upload_id once the obstruction clears!
+        {
+            auto tuple_idemp_path = [&](const std::string& principal,
+                                        const std::string& scope,
+                                        const std::string& ikey) {
+                std::string k = std::to_string(principal.size()) + ":" + principal + "|" +
+                                std::to_string(scope.size()) + ":" + scope + "|" +
+                                std::to_string(ikey.size()) + ":" + ikey;
+                std::string h = rev_hex_encode(rev_sha256(k));
+                return cfg.data_dir / "repos" / repo_id / "idempotency" / h.substr(0, 2) / (h + ".json");
+            };
+            auto count_json_files = [](const std::filesystem::path& dir) {
+                size_t n = 0;
+                std::error_code ec;
+                if (std::filesystem::exists(dir, ec)) {
+                    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                        if (e.is_regular_file() && e.path().extension() == ".json") ++n;
+                    }
+                }
+                return n;
+            };
+
+            // (1) create_pin atomic WAL recovery
+            auto pins_dir = cfg.data_dir / "repos" / repo_id / "pins";
+            size_t pins_before = count_json_files(pins_dir);
+            auto pin_idemp = tuple_idemp_path("bob", "POST:/pins", "ik-atomic-pin");
+            std::filesystem::create_directories(pin_idemp.parent_path());
+            std::filesystem::create_directory(pin_idemp); // obstruct rename into idempotency path
+
+            RevJson::Object pin_req;
+            pin_req["selectors"] = RevJson::Array{RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}}};
+            pin_req["ttl_seconds"] = "600";
+            pin_req["reason"] = "mount_ro";
+
+            bool pin_first_failed = false;
+            try {
+                (void)tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            } catch (const ApiError&) {
+                pin_first_failed = true;
+            }
+            check(pin_first_failed, "obstructed idempotency caused create_pin apply failure leaving pending WAL");
+            check(count_json_files(pins_dir) == pins_before + 1, "first create_pin persisted exactly one pin");
+
+            // Retry while obstructed MUST be fenced and MUST NOT create a second pin!
+            bool pin_retry_fenced = false;
+            try {
+                (void)tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            } catch (const ApiError& e) {
+                pin_retry_fenced = (e.http_status == 500);
+            }
+            check(pin_retry_fenced, "create_pin retry fenced while pending WAL cannot be applied");
+            check(count_json_files(pins_dir) == pins_before + 1, "obstructed create_pin retry did not duplicate pin");
+
+            // Remove obstruction: retry recovers pending WAL and replays the original pin_id with 0 duplicates!
+            std::filesystem::remove(pin_idemp);
+            auto pin_replay = tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            check(pin_replay.http_status == 201, "create_pin retry succeeds via WAL recovery");
+            check(count_json_files(pins_dir) == pins_before + 1, "create_pin recovery left zero duplicate pins");
+            auto pin_replay2 = tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            auto p1_id = rev_parse_json_strict(std::string(pin_replay.body.begin(), pin_replay.body.end()))
+                             .value.as_object().at("pin_id").as_string();
+            auto p2_id = rev_parse_json_strict(std::string(pin_replay2.body.begin(), pin_replay2.body.end()))
+                             .value.as_object().at("pin_id").as_string();
+            check(p1_id == p2_id, "subsequent create_pin replay returns identical pin_id");
+
+            // (2) create_upload atomic WAL recovery
+            auto uploads_dir = cfg.data_dir / "repos" / repo_id / "uploads";
+            size_t uploads_before = count_json_files(uploads_dir);
+            auto upl_idemp = tuple_idemp_path("bob", "POST:/uploads", "ik-atomic-upl");
+            std::filesystem::create_directories(upl_idemp.parent_path());
+            std::filesystem::create_directory(upl_idemp);
+
+            RevJson::Object upl_req;
+            upl_req["revision_id"] = rev_hex_encode(rev_a);
+
+            bool upl_first_failed = false;
+            try {
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            } catch (const ApiError&) {
+                upl_first_failed = true;
+            }
+            check(upl_first_failed, "obstructed idempotency caused create_upload apply failure leaving pending WAL");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "first create_upload persisted exactly one upload");
+
+            bool upl_retry_fenced = false;
+            try {
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            } catch (const ApiError& e) {
+                upl_retry_fenced = (e.http_status == 500);
+            }
+            check(upl_retry_fenced, "create_upload retry fenced while pending WAL cannot be applied");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "obstructed create_upload retry did not duplicate upload");
+
+            std::filesystem::remove(upl_idemp);
+            auto upl_replay = tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            check(upl_replay.http_status == 201, "create_upload retry succeeds via WAL recovery");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "create_upload recovery left zero duplicate uploads");
+            auto upl_replay2 = tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            auto u1_id = rev_parse_json_strict(std::string(upl_replay.body.begin(), upl_replay.body.end()))
+                             .value.as_object().at("upload_id").as_string();
+            auto u2_id = rev_parse_json_strict(std::string(upl_replay2.body.begin(), upl_replay2.body.end()))
+                             .value.as_object().at("upload_id").as_string();
+            check(u1_id == u2_id, "subsequent create_upload replay returns identical upload_id");
+
+            // (3) WAL removal failure fencing regression: if removing a recovered WAL file fails,
+            // writes MUST remain fenced (has_pending_tx stays true) until removal succeeds!
+            if (::geteuid() != 0) {
+                auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+                std::filesystem::create_directories(rldir);
+                auto ob_rl = rldir / (rev_hex_encode(rev_sha256("wal-rm-ref")) + ".jsonl");
+                std::filesystem::create_directory(ob_rl);
+
+                RevJson::Object cas_g1;
+                cas_g1["revision_id"] = rev_hex_encode(rev_a);
+                cas_g1["expected_generation"] = nullptr;
+                bool g1_apply_failed = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-1", RevJson(cas_g1));
+                } catch (const ApiError&) {
+                    g1_apply_failed = true;
+                }
+                check(g1_apply_failed, "setup pending WAL file for removal-failure fencing test");
+                std::filesystem::remove(ob_rl);
+
+                auto txdir = cfg.data_dir / "repos" / repo_id / "tx";
+                struct RestorePerms {
+                    std::filesystem::path p;
+                    ~RestorePerms() {
+                        std::error_code ec;
+                        std::filesystem::permissions(p, std::filesystem::perms::owner_all,
+                                                     std::filesystem::perm_options::replace, ec);
+                    }
+                } restore_guard{txdir};
+                // Make tx/ read-only so apply_cas_tx succeeds during recovery, but remove(tfile) fails with EACCES!
+                std::filesystem::permissions(
+                    txdir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                    std::filesystem::perm_options::replace);
+
+                RevJson::Object cas_g2;
+                cas_g2["revision_id"] = rev_hex_encode(rev_b);
+                cas_g2["expected_generation"] = "1";
+                bool g2_fenced_rm = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                } catch (const ApiError& e) {
+                    g2_fenced_rm = (e.http_status == 500);
+                }
+                check(g2_fenced_rm, "WAL removal failure keeps writes fenced");
+
+                // A second attempt while tx/ is still read-only MUST remain fenced (must not commit gen 2!).
+                bool g2_still_fenced = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                } catch (const ApiError& e) {
+                    g2_still_fenced = (e.http_status == 500);
+                }
+                check(g2_still_fenced, "subsequent CAS remains fenced while WAL removal still fails");
+                check(tiny_store.get_ref(repo_id, "wal-rm-ref", "").as_object().at("generation").as_string() == "1",
+                      "gen 2 did not commit while gen 1 WAL file could not be removed");
+
+                // Restore tx/ permissions: gen 2 now completes WAL cleanup first, then commits gen 2 cleanly!
+                std::filesystem::permissions(txdir, std::filesystem::perms::owner_all,
+                                             std::filesystem::perm_options::replace);
+                auto g2_ok = tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                check(g2_ok.http_status == 200, "gen 2 succeeds once WAL file removal succeeds");
+                check(count_json_files(txdir) == 0, "tx/ directory empty after successful WAL cleanup");
+                auto rlog_items = tiny_store.get_reflog(repo_id, "wal-rm-ref", "", "", "", 10)
+                                      .as_object().at("items").as_array();
+                check(rlog_items.size() == 2 &&
+                          rlog_items[0].as_object().at("generation").as_string() == "2" &&
+                          rlog_items[1].as_object().at("generation").as_string() == "1",
+                      "wal-rm-ref reflog has strictly [2, 1] with no duplicate gen 1");
+            }
+
+            // (4) Terminal upload staging reclamation regression: failed and expired uploads MUST
+            // reclaim their .staged payload directories while keeping metadata and idempotency intact!
+            {
+                Bytes orphan_blob(64, 0x5a);
+                ObjectId orphan_oid = rev_canonical_object_id(orphan_blob);
+                ObjectId missing_rev_id = rev_sha256("nonexistent-rev-for-stage-reclaim");
+                auto repo_bytes_opt = rev_hex_decode_16(repo_id);
+                check(repo_bytes_opt.has_value(), "valid repo_id hex");
+
+                // (4a) Failed closure validation reclaims staged payloads immediately
+                RevJson::Object fail_upl_req;
+                fail_upl_req["revision_id"] = rev_hex_encode(missing_rev_id);
+                auto fail_upl_resp = tiny_store.create_upload(repo_id, "bob", "ik-stage-fail-upl", RevJson(fail_upl_req));
+                std::string fail_uid =
+                    rev_parse_json_strict(std::string(fail_upl_resp.body.begin(), fail_upl_resp.body.end()))
+                        .value.as_object().at("upload_id").as_string();
+                ObjectId fail_ctx = rev_pack_context_hash(*repo_bytes_opt, "upload", fail_uid);
+                Bytes fail_pack = rev_encode_pack(fail_ctx, {{orphan_oid, orphan_blob}});
+                (void)tiny_store.upload_pack(repo_id, "bob", fail_uid, "ik-stage-fail-pack", fail_pack);
+                auto fail_stage_dir = cfg.data_dir / "repos" / repo_id / "uploads" / (fail_uid + ".staged");
+                check(std::filesystem::exists(fail_stage_dir / rev_hex_encode(orphan_oid)),
+                      "staged object exists prior to failed commit");
+
+                auto fail_commit =
+                    tiny_store.commit_upload(repo_id, "bob", fail_uid, "ik-stage-fail-commit", RevJson(RevJson::Object{}));
+                check(fail_commit.http_status == 422, "invalid closure commit returns 422");
+                check(!std::filesystem::exists(fail_stage_dir),
+                      "failed commit immediately reclaimed staged directory");
+                check(tiny_store.get_upload(repo_id, fail_uid).as_object().at("state").as_string() == "failed",
+                      "failed upload metadata retained after staging cleanup");
+                auto fail_commit_replay =
+                    tiny_store.commit_upload(repo_id, "bob", fail_uid, "ik-stage-fail-commit", RevJson(RevJson::Object{}));
+                check(fail_commit_replay.http_status == 422,
+                      "failed commit idempotency replay preserved after staging cleanup");
+
+                // (4b) Abandoned expired upload staging is reclaimed on sweep (during create_upload)
+                RevJson::Object exp_upl_req;
+                exp_upl_req["revision_id"] = rev_hex_encode(missing_rev_id);
+                auto exp_upl_resp = tiny_store.create_upload(repo_id, "bob", "ik-stage-exp-upl", RevJson(exp_upl_req));
+                std::string exp_uid =
+                    rev_parse_json_strict(std::string(exp_upl_resp.body.begin(), exp_upl_resp.body.end()))
+                        .value.as_object().at("upload_id").as_string();
+                ObjectId exp_ctx = rev_pack_context_hash(*repo_bytes_opt, "upload", exp_uid);
+                Bytes exp_pack = rev_encode_pack(exp_ctx, {{orphan_oid, orphan_blob}});
+                (void)tiny_store.upload_pack(repo_id, "bob", exp_uid, "ik-stage-exp-pack", exp_pack);
+                auto exp_stage_dir = cfg.data_dir / "repos" / repo_id / "uploads" / (exp_uid + ".staged");
+                check(std::filesystem::exists(exp_stage_dir / rev_hex_encode(orphan_oid)),
+                      "staged object exists prior to expiry");
+
+                // Backdate expires_at in upload metadata to simulate lease expiration without waiting.
+                auto exp_meta_path = cfg.data_dir / "repos" / repo_id / "uploads" / (exp_uid + ".json");
+                std::string meta_raw;
+                {
+                    std::ifstream in(exp_meta_path);
+                    meta_raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                auto mp = rev_parse_json_strict(meta_raw);
+                check(mp.ok && mp.value.is_object(), "parsed upload metadata for expiry test");
+                auto mo = mp.value.as_object();
+                mo["expires_at"] = "2020-01-01T00:00:00Z";
+                {
+                    std::ofstream out(exp_meta_path, std::ios::trunc);
+                    out << rev_serialize_json(RevJson(std::move(mo)));
+                }
+
+                // Creating an unrelated upload sweeps abandoned expired staging directories!
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-stage-sweep-trigger", RevJson(exp_upl_req));
+                check(!std::filesystem::exists(exp_stage_dir),
+                      "abandoned expired upload staging reclaimed during sweep");
+                check(tiny_store.get_upload(repo_id, exp_uid).as_object().at("state").as_string() == "expired",
+                      "swept expired upload metadata retained with expired state");
+            }
+        }
+    }
+
+    // Oversized revision (> max_scope_cache_entries) MUST still serve inventory nodes via the
+    // separate lightweight inv_node_cache and retain the single active oversized object scope!
+    {
+        StoreConfig tiny_entries = cfg;
+        tiny_entries.max_scope_cache_revisions = 4;
+        tiny_entries.max_scope_cache_entries = 1; // smaller than rev_b's closure
+        RevSvcStore ov_store(tiny_entries);
+        auto m_b = ov_store.get_revision_meta(repo_id, rev_hex_encode(rev_b)).as_object();
+        std::string root_hex = m_b.at("inventory_root").as_string();
+        auto inv_bytes = ov_store.get_inventory_node(repo_id, rev_hex_encode(rev_b), root_hex);
+        check(!inv_bytes.empty(), "get_inventory_node succeeds via lightweight inv_node_cache when entries exceed budget");
+        RevJson::Object bg;
+        bg["scope"] = RevJson::Object{{"revision_id", rev_hex_encode(rev_b)}};
+        bg["object_ids"] = RevJson::Array{rev_hex_encode(unique_to_b)};
+        check(!ov_store.batch_get_objects(repo_id, RevJson(std::move(bg))).empty(),
+              "batch_get_objects succeeds for single active oversized revision");
+    }
+}
+
+} // namespace
+
+int main() {
+    auto tmp = std::filesystem::temp_directory_path() /
+               ("forkfs_revsvc_test_" + std::to_string(::getpid()));
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    try {
+        test_canonical_hash_and_inventory_builder();
+        test_closure_validator_accept_and_reject(tmp);
+        test_store_scope_idempotency_cas_and_auth(tmp);
+    } catch (const std::exception& e) {
+        std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
+        std::filesystem::remove_all(tmp);
+        return 1;
+    }
+    std::filesystem::remove_all(tmp);
+    std::cout << "revsvc_test: ALL PASSED\n";
+    return 0;
+}
