@@ -173,6 +173,17 @@ void atomic_write_string(const std::filesystem::path& path, std::string_view s) 
     atomic_write_bytes(path, reinterpret_cast<const unsigned char*>(s.data()), s.size());
 }
 
+void remove_tx_file_durable(const std::filesystem::path& tfile) {
+    std::error_code ec;
+    bool removed = std::filesystem::remove(tfile, ec);
+    if (ec || (!removed && std::filesystem::exists(tfile, ec))) {
+        throw ApiError(500, "INTEGRITY_ERROR",
+                       "failed to remove WAL transaction file " + tfile.filename().string() +
+                           (ec ? (": " + ec.message()) : ""));
+    }
+    fsync_dir(tfile.parent_path());
+}
+
 std::optional<Bytes> read_file_bytes(const std::filesystem::path& path) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) return std::nullopt;
@@ -768,7 +779,10 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
     std::sort(tx_files.begin(), tx_files.end());
     for (const auto& tf : tx_files) {
         auto tx_j = read_json_file(tf);
-        if (!tx_j || !tx_j->is_object()) continue;
+        if (!tx_j || !tx_j->is_object()) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           "corrupt WAL transaction file " + tf.filename().string());
+        }
         const auto& txo = tx_j->as_object();
         auto kind_it = txo.find("kind");
         if (kind_it != txo.end() && kind_it->second.is_string()) {
@@ -781,8 +795,7 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
                 apply_upload_create_tx(repo_id, txo);
             }
         }
-        std::filesystem::remove(tf, ec);
-        fsync_dir(tdir);
+        remove_tx_file_durable(tf);
     }
     st.has_pending_tx = false;
 }
@@ -1718,9 +1731,7 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_cas_tx(repo_id, tx_obj);
-    std::error_code ec;
-    std::filesystem::remove(tfile, ec);
-    fsync_dir(tdir);
+    remove_tx_file_durable(tfile);
     st->has_pending_tx = false;
 
     StoredResponse resp;
@@ -1846,9 +1857,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_upload_create_tx(repo_id, tx_obj);
-    std::error_code ec;
-    std::filesystem::remove(tfile, ec);
-    fsync_dir(tdir);
+    remove_tx_file_durable(tfile);
     st->has_pending_tx = false;
 
     StoredResponse resp;
@@ -2621,9 +2630,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_pin_create_tx(repo_id, tx_obj);
-    std::error_code ec;
-    std::filesystem::remove(tfile, ec);
-    fsync_dir(tdir);
+    remove_tx_file_durable(tfile);
     st->has_pending_tx = false;
 
     StoredResponse resp;

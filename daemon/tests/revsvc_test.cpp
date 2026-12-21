@@ -924,6 +924,76 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             auto u2_id = rev_parse_json_strict(std::string(upl_replay2.body.begin(), upl_replay2.body.end()))
                              .value.as_object().at("upload_id").as_string();
             check(u1_id == u2_id, "subsequent create_upload replay returns identical upload_id");
+
+            // (3) WAL removal failure fencing regression: if removing a recovered WAL file fails,
+            // writes MUST remain fenced (has_pending_tx stays true) until removal succeeds!
+            if (::geteuid() != 0) {
+                auto rldir = cfg.data_dir / "repos" / repo_id / "reflogs";
+                std::filesystem::create_directories(rldir);
+                auto ob_rl = rldir / (rev_hex_encode(rev_sha256("wal-rm-ref")) + ".jsonl");
+                std::filesystem::create_directory(ob_rl);
+
+                RevJson::Object cas_g1;
+                cas_g1["revision_id"] = rev_hex_encode(rev_a);
+                cas_g1["expected_generation"] = nullptr;
+                bool g1_apply_failed = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-1", RevJson(cas_g1));
+                } catch (const ApiError&) {
+                    g1_apply_failed = true;
+                }
+                check(g1_apply_failed, "setup pending WAL file for removal-failure fencing test");
+                std::filesystem::remove(ob_rl);
+
+                auto txdir = cfg.data_dir / "repos" / repo_id / "tx";
+                struct RestorePerms {
+                    std::filesystem::path p;
+                    ~RestorePerms() {
+                        std::error_code ec;
+                        std::filesystem::permissions(p, std::filesystem::perms::owner_all,
+                                                     std::filesystem::perm_options::replace, ec);
+                    }
+                } restore_guard{txdir};
+                // Make tx/ read-only so apply_cas_tx succeeds during recovery, but remove(tfile) fails with EACCES!
+                std::filesystem::permissions(
+                    txdir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                    std::filesystem::perm_options::replace);
+
+                RevJson::Object cas_g2;
+                cas_g2["revision_id"] = rev_hex_encode(rev_b);
+                cas_g2["expected_generation"] = "1";
+                bool g2_fenced_rm = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                } catch (const ApiError& e) {
+                    g2_fenced_rm = (e.http_status == 500);
+                }
+                check(g2_fenced_rm, "WAL removal failure keeps writes fenced");
+
+                // A second attempt while tx/ is still read-only MUST remain fenced (must not commit gen 2!).
+                bool g2_still_fenced = false;
+                try {
+                    (void)tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                } catch (const ApiError& e) {
+                    g2_still_fenced = (e.http_status == 500);
+                }
+                check(g2_still_fenced, "subsequent CAS remains fenced while WAL removal still fails");
+                check(tiny_store.get_ref(repo_id, "wal-rm-ref", "").as_object().at("generation").as_string() == "1",
+                      "gen 2 did not commit while gen 1 WAL file could not be removed");
+
+                // Restore tx/ permissions: gen 2 now completes WAL cleanup first, then commits gen 2 cleanly!
+                std::filesystem::permissions(txdir, std::filesystem::perms::owner_all,
+                                             std::filesystem::perm_options::replace);
+                auto g2_ok = tiny_store.cas_ref(repo_id, "bob", "wal-rm-ref", "ik-walrm-2", RevJson(cas_g2));
+                check(g2_ok.http_status == 200, "gen 2 succeeds once WAL file removal succeeds");
+                check(count_json_files(txdir) == 0, "tx/ directory empty after successful WAL cleanup");
+                auto rlog_items = tiny_store.get_reflog(repo_id, "wal-rm-ref", "", "", "", 10)
+                                      .as_object().at("items").as_array();
+                check(rlog_items.size() == 2 &&
+                          rlog_items[0].as_object().at("generation").as_string() == "2" &&
+                          rlog_items[1].as_object().at("generation").as_string() == "1",
+                      "wal-rm-ref reflog has strictly [2, 1] with no duplicate gen 1");
+            }
         }
     }
 
