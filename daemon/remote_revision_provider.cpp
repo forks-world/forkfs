@@ -3263,6 +3263,9 @@ std::string run_remote_revision_command(Container& container,
             cancel_cfg.endpoint = endpoint;
             cancel_cfg.repository_id = repo_id.empty() ? container.repository_id() : repo_id;
             cancel_cfg.bearer_token = token;
+            cancel_cfg.ca_cert_path = ca_cert_path;
+            cancel_cfg.client_cert_path = client_cert_path;
+            cancel_cfg.client_key_path = client_key_path;
             cancel_cfg.max_retries = 0;
             cancel_cfg.connect_timeout_ms = 2000;
             cancel_cfg.io_timeout_ms = 5000;
