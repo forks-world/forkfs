@@ -1006,6 +1006,877 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
     ::close(srv);
 }
 
+void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::filesystem::path& tmp) {
+    auto dir = tmp / "publish_jobs_repo";
+    ObjectId rev_reconcile{};
+    ObjectId rev_cancel{};
+    ObjectId rev_conflict{};
+    std::string repo_id;
+
+    // 1. Container persistence + JSON roundtrip + survive reopen & offline GC
+    Container::create(dir.string());
+    {
+        Container c(dir.string());
+        repo_id = c.repository_id();
+        Namespace ns(c);
+        ns.initialize();
+        ns.write("/a.txt", to_bytes("reconcile-payload"));
+        rev_reconcile = *rev_hex_decode_32(ns.snapshot("r_reconcile"));
+
+        ns.write("/b.txt", to_bytes("cancel-payload"));
+        rev_cancel = *rev_hex_decode_32(ns.snapshot("r_cancel"));
+
+        ns.write("/c.txt", to_bytes("conflict-payload"));
+        rev_conflict = *rev_hex_decode_32(ns.snapshot("r_conflict"));
+
+        PublishJobRecord sample;
+        sample.job_id = "job_sample_01";
+        sample.state = "PINNED";
+        sample.endpoint = "http://127.0.0.1:8080";
+        sample.remote_name = "origin";
+        sample.repository_id = repo_id;
+        sample.ref_name = "main";
+        sample.revision_id = rev_reconcile;
+        sample.expected_generation = 42;
+        sample.idempotency_key = "ikey-sample-01";
+        sample.publish_pin_id = "pin_01";
+        sample.created_at = "2026-12-20T00:00:00Z";
+        sample.updated_at = "2026-12-20T00:00:01Z";
+        auto parsed = PublishJobRecord::from_json(sample.to_json());
+        check(parsed.job_id == sample.job_id && parsed.expected_generation == 42 &&
+                  parsed.revision_id == sample.revision_id && parsed.remote_name == "origin",
+              "PublishJobRecord JSON roundtrip");
+
+        c.put_publish_job(sample.job_id, rev_serialize_json(sample.to_json()));
+        c.put_publish_receipt("rcpt_sample_01", R"({"receipt_id":"rcpt_sample_01","ref":"main"})");
+        c.put_publish_receipt("receipt:123/abc+xyz=", R"({"receipt_id":"receipt:123/abc+xyz=","ref":"main"})");
+        // Same opaque receipt_id across two distinct remote destinations MUST NOT overwrite each other!
+        c.put_publish_receipt("rcpt_shared", R"({"receipt_id":"rcpt_shared","ref":"dest1"})", "dest1-scope");
+        c.put_publish_receipt("rcpt_shared", R"({"receipt_id":"rcpt_shared","ref":"dest2"})", "dest2-scope");
+        auto r_d1 = c.get_publish_receipt("rcpt_shared", "dest1-scope");
+        auto r_d2 = c.get_publish_receipt("rcpt_shared", "dest2-scope");
+        check(r_d1.has_value() && r_d1->find("dest1") != std::string::npos &&
+                  r_d2.has_value() && r_d2->find("dest2") != std::string::npos,
+              "destination-scoped receipts with identical receipt_id stay isolated");
+        check(c.get_publish_job("job_sample_01").has_value(), "get_publish_job finds saved job");
+        check(c.get_publish_receipt("rcpt_sample_01").has_value(), "get_publish_receipt finds saved receipt");
+        check(c.get_publish_receipt("receipt:123/abc+xyz=").has_value(),
+              "get_publish_receipt accepts protocol-valid opaque ASCII receipt IDs");
+        bool saw_opaque = false;
+        int shared_count = 0;
+        for (const auto& [rid, _] : c.list_publish_receipts()) {
+            if (rid == "receipt:123/abc+xyz=") saw_opaque = true;
+            if (rid == "rcpt_shared") ++shared_count;
+        }
+        check(saw_opaque, "list_publish_receipts decodes opaque ASCII receipt IDs");
+        check(shared_count == 2, "list_publish_receipts returns both destination-scoped receipts");
+    }
+
+    // Reopen, GC, verify persistence
+    {
+        Container c(dir.string());
+        (void)c.collect_garbage();
+        Namespace(c).verify();
+        check(c.get_publish_job("job_sample_01").has_value(), "publish job survives reopen and GC");
+        check(c.get_publish_receipt("rcpt_sample_01").has_value(), "publish receipt survives reopen and GC");
+        c.delete_publish_job("job_sample_01");
+        check(!c.get_publish_job("job_sample_01").has_value(), "deleted publish job gone");
+    }
+
+    // 2. Embedded loopback server simulating:
+    //    (a) CAS response lost after commit -> resume reconciles receipt without re-uploading, pin survives GC!
+    //    (b) Upload pack 503 -> cancel calls DELETE /uploads/{id} and releases pin!
+    //    (c) 409 REF_CONFLICT -> non-retryable failure immediately releases pin!
+    int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    check(srv >= 0, "publish job test socket created");
+    int opt = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    check(::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind publish job server");
+    socklen_t alen = sizeof(addr);
+    check(::getsockname(srv, reinterpret_cast<sockaddr*>(&addr), &alen) == 0, "getsockname");
+    uint16_t port = ntohs(addr.sin_port);
+    check(::listen(srv, 16) == 0, "listen");
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> drop_cas_once{true};
+    std::atomic<bool> timeout_cas_before_commit_once{false};
+    std::atomic<bool> corrupt_cas_json_once{false};
+    std::atomic<bool> fail_pack_once{false};
+    std::atomic<bool> conflict_cas_once{false};
+    std::atomic<bool> expired_upload_once{false};
+    std::atomic<bool> unauth_caps_once{false};
+    std::atomic<bool> hold_caps{false};
+    std::atomic<bool> caps_entered{false};
+    std::atomic<bool> hold_delete_upload{false};
+    std::atomic<bool> delete_upload_entered{false};
+    std::atomic<int> uploads_created{0};
+    std::atomic<int> uploads_aborted{0};
+    std::string committed_receipt_json;
+    std::string committed_ikey;
+    std::string committed_rev_hex;
+    std::mutex srv_mu;
+    std::mutex delete_hold_mu;
+    std::condition_variable delete_hold_cv;
+
+    std::thread server([&]() {
+        while (!stop.load()) {
+            int cfd = ::accept(srv, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::string req;
+            char buf[4096];
+            size_t hdr_end = std::string::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            if (hdr_end == std::string::npos) {
+                ::close(cfd);
+                continue;
+            }
+            size_t cl = 0;
+            {
+                std::string hdrs = req.substr(0, hdr_end);
+                size_t pos = hdrs.find("Content-Length:");
+                if (pos == std::string::npos) pos = hdrs.find("content-length:");
+                if (pos != std::string::npos) {
+                    size_t eol = hdrs.find("\r\n", pos);
+                    cl = static_cast<size_t>(std::stoull(hdrs.substr(pos + 15, eol - pos - 15)));
+                }
+            }
+            while (req.size() < hdr_end + 4 + cl) {
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+            }
+            std::string line = req.substr(0, req.find("\r\n"));
+            size_t sp1 = line.find(' ');
+            size_t sp2 = line.find(' ', sp1 + 1);
+            std::string method = line.substr(0, sp1);
+            std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+            std::string body = req.substr(hdr_end + 4, cl);
+
+            auto get_hdr = [&](const std::string& name) -> std::string {
+                std::string hdrs = req.substr(0, hdr_end);
+                size_t p = hdrs.find(name + ":");
+                if (p == std::string::npos) return {};
+                size_t v0 = p + name.size() + 1;
+                while (v0 < hdrs.size() && hdrs[v0] == ' ') ++v0;
+                size_t v1 = hdrs.find("\r\n", v0);
+                return hdrs.substr(v0, v1 - v0);
+            };
+
+            auto send_json = [&](int status, const std::string& j) {
+                std::string resp = "HTTP/1.1 " + std::to_string(status) + " OK\r\n"
+                                   "Content-Type: application/json\r\n"
+                                   "Content-Length: " + std::to_string(j.size()) + "\r\n"
+                                   "Connection: close\r\n\r\n" + j;
+                (void)::send(cfd, resp.data(), resp.size(), 0);
+            };
+
+            std::lock_guard<std::mutex> lk(srv_mu);
+            if (method == "GET" && target.ends_with("/capabilities")) {
+                if (hold_caps.load()) {
+                    caps_entered.store(true);
+                    delete_hold_cv.notify_all();
+                    std::unique_lock<std::mutex> hlk(delete_hold_mu);
+                    delete_hold_cv.wait(hlk, [&] { return !hold_caps.load() || stop.load(); });
+                }
+                if (unauth_caps_once.exchange(false)) {
+                    send_json(401, R"({"error":{"code":"UNAUTHORIZED","message":"expired token","retryable":false}})");
+                } else {
+                    send_json(200,
+                              "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
+                                  "\",\"profiles\":[\"revision-closure/1\"],"
+                                  "\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
+                                  "\"tree_nodes\":[\"FFTRNO01\"],\"inodes\":[\"FFINOD01\",\"FFINOD02\",\"FFINOD03\","
+                                  "\"FFINOD04\",\"FFINOD05\"],\"packs\":[\"FFPK0001\"],\"inventory\":[\"FFIN0001\"]},"
+                                  "\"limits\":{\"max_object_bytes\":\"67108864\",\"max_pack_records\":\"1024\","
+                                  "\"max_pack_payload_bytes\":\"16777216\",\"max_missing_query_ids\":\"1000\","
+                                  "\"max_pin_revisions\":\"32\",\"default_lease_seconds\":\"900\","
+                                  "\"max_lease_seconds\":\"3600\",\"max_upload_lifetime_seconds\":\"86400\","
+                                  "\"idempotency_ttl_seconds\":\"2592000\"},"
+                                  "\"durability_class\":\"service-committed\",\"gc_mode\":\"dry-run-only\","
+                                  "\"storage\":{\"state\":\"ready\",\"mode\":\"read_write\","
+                                  "\"mount_generation\":\"1\",\"server_incarnation\":\"1\"}}");
+                }
+            } else if (method == "GET" && target.find("/receipts?") != std::string::npos) {
+                if (!committed_receipt_json.empty() && target.find(committed_ikey) != std::string::npos) {
+                    send_json(200, committed_receipt_json);
+                } else {
+                    send_json(404, R"({"error":{"code":"NOT_FOUND","message":"no receipt","retryable":false}})");
+                }
+            } else if (method == "GET" && target.find("/refs/") != std::string::npos) {
+                if (!committed_rev_hex.empty()) {
+                    send_json(200,
+                              "{\"name\":\"main\",\"revision_id\":\"" + committed_rev_hex +
+                                  "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                                  "\",\"generation\":\"1\",\"updated_at\":\"2026-12-20T00:00:05Z\","
+                                  "\"publisher\":\"test\",\"durability\":\"service-committed\"}");
+                } else {
+                    send_json(404, R"({"error":{"code":"NOT_FOUND","message":"no ref","retryable":false}})");
+                }
+            } else if (method == "GET" && target.find("/revisions/") != std::string::npos) {
+                send_json(404, R"({"error":{"code":"NOT_FOUND","message":"not yet uploaded","retryable":false}})");
+            } else if (method == "POST" && target.ends_with("/uploads")) {
+                int id = ++uploads_created;
+                if (expired_upload_once.exchange(false)) {
+                    send_json(201, "{\"upload_id\":\"upl_expired_" + std::to_string(id) +
+                                       "\",\"state\":\"expired\",\"expires_at\":\"2020-01-01T00:00:00Z\"}");
+                } else {
+                    send_json(201, "{\"upload_id\":\"upl_" + std::to_string(id) +
+                                       "\",\"state\":\"open\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
+                }
+            } else if (method == "POST" && target.ends_with("/renew")) {
+                send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
+            } else if (method == "POST" && target.ends_with("/objects:missing")) {
+                auto jp = rev_parse_json_strict(body);
+                std::string ids = jp.ok ? rev_serialize_json(jp.value.as_object().at("object_ids")) : "[]";
+                send_json(200, "{\"missing_object_ids\":" + ids + "}");
+            } else if (method == "POST" && target.ends_with("/packs")) {
+                if (fail_pack_once.exchange(false)) {
+                    send_json(503, R"({"error":{"code":"TRANSIENT_IO","message":"simulated pack drop","retryable":true}})");
+                } else {
+                    send_json(200, R"({"accepted_objects":"1"})");
+                }
+            } else if (method == "POST" && target.ends_with(":commit")) {
+                send_json(200,
+                          "{\"revision_id\":\"" + rev_hex_encode(rev_reconcile) +
+                              "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                              "\",\"parent_revision_id\":null,\"source_sequence\":\"1\","
+                              "\"object_count\":\"1\",\"payload_bytes\":\"1\","
+                              "\"inventory_root\":\"" + std::string(64, 'b') +
+                              "\",\"verified_at\":\"2026-12-20T00:00:05Z\"}");
+            } else if (method == "POST" && target.ends_with(":cas")) {
+                if (timeout_cas_before_commit_once.exchange(false)) {
+                    // Simulates CAS timing out while still in flight on the server (no receipt or ref update yet).
+                    send_json(504, R"({"error":{"code":"GATEWAY_TIMEOUT","message":"cas still in flight","retryable":true}})");
+                } else if (conflict_cas_once.exchange(false)) {
+                    send_json(409, R"({"error":{"code":"REF_CONFLICT","message":"gen mismatch","retryable":false}})");
+                } else {
+                    auto jp = rev_parse_json_strict(body);
+                    std::string rhex = jp.value.as_object().at("revision_id").as_string();
+                    std::string ikey = get_hdr("Idempotency-Key");
+                    std::string rcpt =
+                        "{\"receipt_id\":\"rcpt_001\",\"request_id\":\"" + ikey +
+                        "\",\"repository_id\":\"" + repo_id +
+                        "\",\"ref\":\"main\",\"revision_id\":\"" + rhex +
+                        "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                        "\",\"inventory_root\":\"" + std::string(64, 'b') +
+                        "\",\"generation\":\"1\",\"durability\":\"service-committed\","
+                        "\"committed_at\":\"2026-12-20T00:00:05Z\"}";
+                    committed_receipt_json = rcpt;
+                    committed_ikey = ikey;
+                    committed_rev_hex = rhex;
+                    if (drop_cas_once.exchange(false)) {
+                        send_json(503, R"({"error":{"code":"TRANSIENT_DROP","message":"response lost after commit","retryable":true}})");
+                    } else if (corrupt_cas_json_once.exchange(false)) {
+                        // Simulates a non-retryable 502/parse failure AFTER the service committed CAS!
+                        send_json(200, "not-valid-json-after-cas-commit");
+                    } else {
+                        send_json(200,
+                                  "{\"ref\":{\"name\":\"main\",\"revision_id\":\"" + rhex +
+                                      "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                                      "\",\"generation\":\"1\",\"updated_at\":\"2026-12-20T00:00:05Z\","
+                                      "\"publisher\":\"test\",\"durability\":\"service-committed\"},"
+                                      "\"receipt\":" + rcpt + "}");
+                    }
+                }
+            } else if (method == "DELETE" && target.find("/uploads/") != std::string::npos) {
+                ++uploads_aborted;
+                if (hold_delete_upload.load()) {
+                    delete_upload_entered.store(true);
+                    delete_hold_cv.notify_all();
+                    std::unique_lock<std::mutex> hlk(delete_hold_mu);
+                    delete_hold_cv.wait(hlk, [&] { return !hold_delete_upload.load() || stop.load(); });
+                }
+                std::string resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)::send(cfd, resp.data(), resp.size(), 0);
+            } else {
+                send_json(404, R"({"error":{"code":"NOT_FOUND","message":"unhandled","retryable":false}})");
+            }
+            ::close(cfd);
+        }
+    });
+
+    RemoteServiceConfig cfg;
+    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.repository_id = repo_id;
+    cfg.max_retries = 0;
+    RemoteRevisionProvider remote(cfg);
+
+    // (a) CAS response lost after server commit -> pin survives forget + GC -> resume reconciles receipt!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        PublishOptions opts;
+        opts.revision_selector = "r_reconcile";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-reconcile-test";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "simulated CAS response drop throws retryable error");
+
+        auto jobs = c.list_publish_jobs();
+        check(jobs.size() == 1, "failed publish job persisted");
+        auto job = PublishJobRecord::from_json(rev_parse_json_strict(jobs[0].second).value);
+        check(job.state == "FAILED" && !job.publish_pin_id.empty(),
+              "retryable publish failure keeps publish_pin alive");
+        check(c.list_publish_pins().size() == 1, "active publish_pin protects revision");
+
+        // Forget local revision label and run GC: publish_pin must keep revision alive!
+        Namespace(c).forget_revision("r_reconcile");
+        (void)c.collect_garbage();
+        check(local.has_complete_revision_closure(rev_reconcile),
+              "publish_pin protects failed job revision across offline GC");
+
+        // Cancelling a job whose CAS outcome is uncertain without reaching the service MUST fail
+        // and preserve both FAILED state and publish_pin.
+        bool cancel_offline_rejected = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, job.job_id, nullptr);
+        } catch (const std::runtime_error&) {
+            cancel_offline_rejected = true;
+        }
+        check(cancel_offline_rejected, "cancel_publish_job rejects uncertain CAS when remote is unavailable");
+        auto still_failed = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
+        check(still_failed.state == "FAILED" && still_failed.cas_attempted && !still_failed.publish_pin_id.empty(),
+              "uncertain CAS cancel failure preserves FAILED state and publish_pin");
+
+        int uploads_before_resume = uploads_created.load();
+        PublishResult resumed = remote.resume_publish_job(local, job.job_id);
+        check(resumed.job_id == job.job_id && resumed.receipt.receipt_id == "rcpt_001",
+              "resume_publish_job reconciles committed receipt");
+        check(uploads_created.load() == uploads_before_resume,
+              "reconciled resume performed zero redundant uploads");
+        check(c.list_publish_pins().empty(), "successful resume releases publish_pin");
+        std::string status_json = run_remote_revision_command(c, {"fs-publish-status", job.job_id});
+        check(status_json.find("\"receipt_id\":\"rcpt_001\"") != std::string::npos &&
+                  status_json.find("\"receipt\":{") != std::string::npos,
+              "reconciled destination-scoped receipt persisted and returned by fs-publish-status");
+        auto done_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
+        check(done_job.state == "REMOTE_PUBLISHED" && done_job.receipt_id == "rcpt_001",
+              "resumed job transitioned to REMOTE_PUBLISHED");
+    }
+
+    // (a1b) Non-retryable parse/502 error AFTER CAS commits MUST retain publish_pin and still reconcile!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        corrupt_cas_json_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-corrupt-cas-json";
+        bool got_proto_err = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            got_proto_err = (!e.retryable && e.code == "PROTOCOL_ERROR");
+        }
+        check(got_proto_err, "corrupt CAS response produces non-retryable PROTOCOL_ERROR");
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-corrupt-cas-json") {
+                jid = id;
+                check(j.state == "FAILED" && j.cas_attempted && !j.publish_pin_id.empty(),
+                      "non-retryable error during uncertain CAS retains publish_pin");
+            }
+        }
+        check(!jid.empty() && c.list_publish_pins().size() == 1, "uncertain CAS pin still active");
+        PublishResult rec = remote.resume_publish_job(local, jid);
+        check(rec.receipt.receipt_id == "rcpt_001" && c.list_publish_pins().empty(),
+              "resume reconciles uncertain CAS after non-retryable parse error and releases pin");
+    }
+
+    // (a2) Cancelling a job whose CAS committed remotely reconciles REMOTE_PUBLISHED & refuses CANCELLED!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-cancel-reconcile-test";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "simulated CAS drop for cancel reconciliation");
+
+        std::string uncertain_jid;
+        for (const auto& [jid, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-cancel-reconcile-test") uncertain_jid = jid;
+        }
+        check(!uncertain_jid.empty(), "found uncertain CAS job for cancel");
+
+        bool cancel_reconciled_rejected = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, uncertain_jid, &remote);
+        } catch (const std::runtime_error& e) {
+            cancel_reconciled_rejected = std::string(e.what()).find("already published") != std::string::npos;
+        }
+        check(cancel_reconciled_rejected, "cancel_publish_job refuses to cancel reconciled committed CAS");
+        auto rec_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(uncertain_jid)).value);
+        check(rec_job.state == "REMOTE_PUBLISHED" && rec_job.receipt_id == "rcpt_001" &&
+                  rec_job.publish_pin_id.empty(),
+              "cancel_publish_job reconciled committed CAS into REMOTE_PUBLISHED and released pin");
+        check(c.list_publish_pins().empty(), "reconciled cancel left zero publish pins");
+    }
+
+    // (a3) Preserves persisted destination on fs-publish-resume even if named remote profile changes!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        c.set_remote("origin", cfg.endpoint, repo_id);
+        fail_pack_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.remote_name = "origin";
+        opts.idempotency_key = "ikey-dest-preserve";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_IO");
+        }
+        check(failed, "initial named-remote publish failed on pack drop");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-dest-preserve") jid = id;
+        }
+        check(!jid.empty(), "found job for destination preservation test");
+
+        // Repoint named remote "origin" to a dead endpoint & different repository_id!
+        c.set_remote("origin", "http://127.0.0.1:1", "ffffffffffffffffffffffffffffffff");
+
+        // Explicit --remote origin pointing to a changed destination must be rejected.
+        bool mismatched_remote_rejected = false;
+        try {
+            (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--remote", "origin"});
+        } catch (const std::runtime_error& e) {
+            mismatched_remote_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+        }
+        check(mismatched_remote_rejected, "explicit --remote matching changed profile is rejected");
+
+        // Explicit --endpoint / --repo-id overrides must also be rejected to keep durable job consistent.
+        bool mismatched_ep_rejected = false;
+        try {
+            (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--endpoint", "http://127.0.0.1:1"});
+        } catch (const std::runtime_error& e) {
+            mismatched_ep_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+        }
+        check(mismatched_ep_rejected, "explicit --endpoint override is rejected for existing publish job");
+
+        bool mismatched_repo_rejected = false;
+        try {
+            (void)run_remote_revision_command(
+                c, {"fs-publish-resume", jid, "--repo-id", "ffffffffffffffffffffffffffffffff"});
+        } catch (const std::runtime_error& e) {
+            mismatched_repo_rejected = std::string(e.what()).find("persisted repository_id") != std::string::npos;
+        }
+        check(mismatched_repo_rejected, "explicit --repo-id override is rejected for existing publish job");
+
+        // Resuming without destination flags uses the job's persisted endpoint & repository_id and succeeds!
+        std::string resumed_json = run_remote_revision_command(c, {"fs-publish-resume", jid});
+        auto rj = rev_parse_json_strict(resumed_json);
+        check(rj.ok && rj.value.as_object().at("job_id").as_string() == jid,
+              "fs-publish-resume without flags uses persisted job destination even after named remote changed");
+        check(c.list_publish_pins().empty(), "destination-preserved resume released publish pin");
+
+        // Trailing-slash endpoint normalization: job created with trailing '/' accepts both
+        // trailing-slash and bare --endpoint on resume/cancel.
+        RemoteServiceConfig slash_cfg = cfg;
+        slash_cfg.endpoint = cfg.endpoint + "/";
+        RemoteRevisionProvider slash_remote(slash_cfg);
+        fail_pack_once.store(true);
+        PublishOptions slash_opts;
+        slash_opts.revision_selector = "r_cancel";
+        slash_opts.ref_name = "main";
+        slash_opts.idempotency_key = "ikey-slash-endpoint-norm";
+        bool slash_failed = false;
+        try {
+            (void)slash_remote.publish_revision(local, slash_opts);
+        } catch (const RevisionServiceError& e) {
+            slash_failed = (e.code == "TRANSIENT_IO");
+        }
+        check(slash_failed, "trailing-slash endpoint publish failed on pack drop");
+        std::string slash_jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-slash-endpoint-norm") slash_jid = id;
+        }
+        check(!slash_jid.empty(), "found trailing-slash endpoint job");
+        std::string slash_resumed =
+            run_remote_revision_command(c, {"fs-publish-resume", slash_jid, "--endpoint", slash_cfg.endpoint});
+        auto srj = rev_parse_json_strict(slash_resumed);
+        check(srj.ok && srj.value.as_object().at("job_id").as_string() == slash_jid,
+              "fs-publish-resume accepts matching trailing-slash --endpoint");
+        check(c.list_publish_pins().empty(), "trailing-slash endpoint resume released publish pin");
+    }
+
+    // (b) Pack failure -> cancel_publish_job aborts remote upload + releases local pin
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        fail_pack_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-cancel-test";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_IO");
+        }
+        check(failed, "simulated pack failure throws retryable error");
+
+        std::string cancel_job_id;
+        for (const auto& [jid, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-cancel-test") {
+                cancel_job_id = jid;
+                check(j.state == "FAILED" && !j.active_upload_id.empty() && !j.publish_pin_id.empty(),
+                      "pack failure retains active_upload_id and publish_pin_id");
+            }
+        }
+        check(!cancel_job_id.empty(), "found cancel target job");
+        check(c.list_publish_pins().size() == 1, "one active publish pin before cancel");
+
+        auto cancelled = RemoteRevisionProvider::cancel_publish_job(c, cancel_job_id, &remote);
+        check(cancelled.state == "CANCELLED" && cancelled.publish_pin_id.empty() &&
+                  cancelled.active_upload_id.empty(),
+              "cancel_publish_job marks CANCELLED and clears pin/upload");
+        check(uploads_aborted.load() == 1, "cancel_publish_job called DELETE /uploads/{id}");
+        check(c.list_publish_pins().empty(), "cancel_publish_job released publish_pin");
+    }
+
+    // (c) Non-retryable 409 REF_CONFLICT marks FAILED and immediately releases publish_pin
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        conflict_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_conflict";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-conflict-test";
+        bool got_conflict = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            got_conflict = (e.http_status == 409 && e.code == "REF_CONFLICT");
+        }
+        check(got_conflict, "409 REF_CONFLICT thrown");
+        check(c.list_publish_pins().empty(), "non-retryable 409 immediately releases publish_pin");
+    }
+
+    // (d) Expired upload tombstone on resume triggers fresh upload attempt while preserving original CAS key
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        expired_upload_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_conflict";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-expired-tombstone-test";
+        int before = uploads_created.load();
+        PublishResult ok = remote.publish_revision(local, opts);
+        // Ancestor chain has 3 revisions (r_reconcile -> r_cancel -> r_conflict); first hits expired tombstone and retries => 4 uploads.
+        check(!expired_upload_once.load() && uploads_created.load() == before + 4,
+              "expired upload tombstone triggered fresh upload attempt");
+        check(ok.receipt.request_id == "ikey-expired-tombstone-test",
+              "fresh upload attempt preserved original CAS idempotency key");
+        check(c.list_publish_pins().empty(), "atomic completion released publish_pin");
+    }
+
+    // (e) Concurrent resume_publish_job during cancel_publish_job is rejected while cancel owns slot
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        fail_pack_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-cancel-slot-race";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_IO");
+        }
+        check(failed, "setup failed job for concurrent cancel/resume slot test");
+
+        std::string race_jid;
+        for (const auto& [jid, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-cancel-slot-race") race_jid = jid;
+        }
+        check(!race_jid.empty(), "found job for concurrent cancel/resume slot test");
+
+        delete_upload_entered.store(false);
+        hold_delete_upload.store(true);
+        PublishJobRecord cancel_res;
+        std::string cancel_err;
+        std::thread cancel_thr([&]() {
+            try {
+                cancel_res = RemoteRevisionProvider::cancel_publish_job(c, race_jid, &remote);
+            } catch (const std::exception& e) {
+                cancel_err = e.what();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> hlk(delete_hold_mu);
+            bool entered = delete_hold_cv.wait_for(hlk, std::chrono::seconds(5),
+                                                   [&] { return delete_upload_entered.load(); });
+            check(entered, "cancel_publish_job reached DELETE /uploads/{id} while holding coordinator slot");
+        }
+
+        // While cancel_publish_job is in-flight over HTTP, concurrent resume_publish_job must be rejected.
+        bool resume_rejected = false;
+        try {
+            (void)remote.resume_publish_job(local, race_jid);
+        } catch (const std::runtime_error& e) {
+            resume_rejected = std::string(e.what()).find("already active or cancelling") != std::string::npos;
+        }
+        check(resume_rejected, "concurrent resume_publish_job rejected while cancel owns coordinator slot");
+
+        {
+            std::lock_guard<std::mutex> hlk(delete_hold_mu);
+            hold_delete_upload.store(false);
+        }
+        delete_hold_cv.notify_all();
+        cancel_thr.join();
+
+        check(cancel_err.empty() && cancel_res.state == "CANCELLED" && cancel_res.publish_pin_id.empty(),
+              "in-flight cancel_publish_job finished CANCELLED without resume interference");
+        check(c.list_publish_pins().empty(), "cancelled job left zero publish pins");
+    }
+
+    // (f) Pre-CAS non-retryable 401 while resuming an uncertain-CAS job preserves cas_attempted & pin
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-uncertain-401-resume";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "setup uncertain-CAS job for pre-CAS 401 test");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-uncertain-401-resume") jid = id;
+        }
+        check(!jid.empty(), "found uncertain-CAS job for pre-CAS 401 test");
+
+        // Resume via a fresh RemoteRevisionProvider hits non-retryable 401 on GET /capabilities before reaching CAS.
+        RemoteRevisionProvider fresh_remote(cfg);
+        unauth_caps_once.store(true);
+        bool got_401 = false;
+        try {
+            (void)fresh_remote.resume_publish_job(local, jid);
+        } catch (const RevisionServiceError& e) {
+            got_401 = (e.http_status == 401 && !e.retryable);
+        }
+        check(got_401, "pre-CAS 401 UNAUTHORIZED thrown on resume");
+
+        auto after_401 = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(after_401.state == "FAILED" && after_401.cas_attempted && !after_401.publish_pin_id.empty(),
+              "pre-CAS 401 on uncertain-CAS resume preserves cas_attempted and publish_pin");
+        check(c.list_publish_pins().size() == 1, "publish_pin still active after pre-CAS 401");
+
+        // Offline cancel must STILL refuse because CAS uncertainty was NOT cleared.
+        bool offline_cancel_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, nullptr);
+        } catch (const std::runtime_error&) {
+            offline_cancel_refused = true;
+        }
+        check(offline_cancel_refused, "offline cancel still refuses after pre-CAS 401 on uncertain-CAS job");
+
+        // Once credentials recover, resume reconciles the committed receipt and releases the pin.
+        PublishResult rec = remote.resume_publish_job(local, jid);
+        check(rec.receipt.receipt_id == "rcpt_001" && c.list_publish_pins().empty(),
+              "authenticated resume after pre-CAS 401 reconciles receipt and releases pin");
+    }
+
+    // (g) Cancelling an active resume of an uncertain-CAS job MUST NOT finalize CANCELLED in the worker;
+    // the worker exits preserving cas_attempted & pin, and cancel_publish_job reconciles the committed receipt!
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-active-cancel-uncertain-cas";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "setup uncertain-CAS job for active resume cancel test");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-active-cancel-uncertain-cas") jid = id;
+        }
+        check(!jid.empty(), "found uncertain-CAS job for active resume cancel test");
+
+        // Launch an active resume worker on a fresh RemoteRevisionProvider and pause it inside GET /capabilities.
+        RemoteRevisionProvider fresh_remote(cfg);
+        caps_entered.store(false);
+        hold_caps.store(true);
+        std::string resume_err;
+        std::thread resume_thr([&]() {
+            try {
+                (void)fresh_remote.resume_publish_job(local, jid);
+            } catch (const std::exception& e) {
+                resume_err = e.what();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> hlk(delete_hold_mu);
+            bool entered = delete_hold_cv.wait_for(hlk, std::chrono::seconds(5),
+                                                   [&] { return caps_entered.load(); });
+            check(entered, "active resume entered GET /capabilities");
+        }
+
+        // Start offline cancel_publish_job(c, jid, nullptr): it signals cancel_requested and waits for the worker.
+        std::string offline_cancel_err;
+        std::thread cancel_thr([&]() {
+            try {
+                (void)RemoteRevisionProvider::cancel_publish_job(c, jid, nullptr);
+            } catch (const std::exception& e) {
+                offline_cancel_err = e.what();
+            }
+        });
+
+        // Give cancel_publish_job a moment to register cancel_requested on the coordinator slot, then unblock caps.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        {
+            std::lock_guard<std::mutex> hlk(delete_hold_mu);
+            hold_caps.store(false);
+        }
+        delete_hold_cv.notify_all();
+        resume_thr.join();
+        cancel_thr.join();
+
+        check(resume_err.find("cancelled") != std::string::npos,
+              "active resume stopped on cancel signal");
+        check(offline_cancel_err.find("CAS outcome is uncertain") != std::string::npos,
+              "offline cancel still saw uncertain CAS instead of worker finalizing CANCELLED");
+        auto after_cancel = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(after_cancel.state == "FAILED" && after_cancel.cas_attempted && !after_cancel.publish_pin_id.empty(),
+              "cancelling active uncertain-CAS resume preserved FAILED state, cas_attempted, and pin");
+
+        // Now cancel with remote reconciles REMOTE_PUBLISHED and refuses CANCELLED.
+        bool reconciled_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        } catch (const std::runtime_error& e) {
+            reconciled_refused = std::string(e.what()).find("already published") != std::string::npos;
+        }
+        check(reconciled_refused, "online cancel after drained uncertain-CAS resume reconciled REMOTE_PUBLISHED");
+        auto final_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(final_job.state == "REMOTE_PUBLISHED" && final_job.receipt_id == "rcpt_001" &&
+                  c.list_publish_pins().empty(),
+              "final reconciled job is REMOTE_PUBLISHED with pin released");
+    }
+
+    // (h) Uncertain CAS where receipt is 404 AND ref has not moved past expected_generation MUST
+    // refuse cancel (in-flight CAS could still commit); once ref moves past expected_generation with
+    // no receipt for this key, cancel is fenced and allowed to mark CANCELLED.
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        {
+            std::lock_guard<std::mutex> lk(srv_mu);
+            committed_receipt_json.clear();
+            committed_ikey.clear();
+            committed_rev_hex.clear();
+        }
+        timeout_cas_before_commit_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-inflight-cas-404";
+        bool timed_out = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            timed_out = (e.http_status == 504 && e.retryable);
+        }
+        check(timed_out, "simulated in-flight CAS timeout throws retryable 504");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-inflight-cas-404") jid = id;
+        }
+        check(!jid.empty(), "found in-flight CAS job");
+
+        // Receipt is 404 and ref does not exist yet (not moved past expected_generation=null) -> MUST refuse cancel!
+        bool inflight_cancel_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        } catch (const std::runtime_error& e) {
+            inflight_cancel_refused = std::string(e.what()).find("still be in flight") != std::string::npos;
+        }
+        check(inflight_cancel_refused, "cancel refuses when receipt is 404 and ref has not fenced expected_generation");
+        auto still_uncertain = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(still_uncertain.state == "FAILED" && still_uncertain.cas_attempted &&
+                  !still_uncertain.publish_pin_id.empty(),
+              "refused cancel preserves FAILED, cas_attempted, and publish_pin");
+
+        // Simulate another publisher advancing ref 'main' to generation 1 (without matching this job's key).
+        {
+            std::lock_guard<std::mutex> lk(srv_mu);
+            committed_rev_hex = rev_hex_encode(rev_reconcile);
+        }
+        auto fenced_cancelled = RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
+        check(fenced_cancelled.state == "CANCELLED" && !fenced_cancelled.cas_attempted &&
+                  fenced_cancelled.publish_pin_id.empty() && c.list_publish_pins().empty(),
+              "cancel succeeds once ref moves past expected_generation and follow-up receipt check is 404");
+    }
+
+    stop.store(true);
+    int wake = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (wake >= 0) {
+        (void)::connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(wake);
+    }
+    server.join();
+    ::close(srv);
+}
+
 } // namespace
 
 int main() {
@@ -1023,6 +1894,7 @@ int main() {
         test_capabilities_and_async_verify_deadline(tmp);
         test_named_remotes_persistence_and_gc(tmp);
         test_remote_tree_reader_cache_sparse_and_offline(tmp);
+        test_publish_jobs_and_receipts_persistence_gc_and_recovery(tmp);
     } catch (const std::exception& e) {
         std::cerr << "UNCAUGHT EXCEPTION: " << e.what() << "\n";
         std::filesystem::remove_all(tmp);

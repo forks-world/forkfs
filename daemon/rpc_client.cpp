@@ -91,8 +91,8 @@ std::string encode_request(const std::vector<std::string>& fields,bool keepalive
 }
 Clock::time_point deadline_for(const std::vector<std::string>& fields){
     const bool remote_op=!fields.empty() &&
-        (fields[0]=="fs-publish" || fields[0]=="fs-pull" ||
-         fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
+        (fields[0]=="fs-publish" || fields[0]=="fs-publish-resume" || fields[0]=="fs-publish-cancel" ||
+         fields[0]=="fs-pull" || fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
     return Clock::now()+std::chrono::seconds(remote_op?300:10);
 }
 int open_rpc_socket(const std::string& path,const LoopbackEndpoint* loopback,Clock::time_point deadline){

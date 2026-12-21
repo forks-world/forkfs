@@ -183,6 +183,8 @@ class MockRevisionServiceState:
         self.short_lease_s = 0
         self.inject_pin_expired_once = False
         self.inject_pitr_410_once = False
+        self.fail_pack_remaining = 0
+        self.drop_cas_after_commit_remaining = 0
         self.async_commit_polls = 0
         self.max_object_bytes = 262144
         self.max_pack_records = 1024
@@ -192,6 +194,7 @@ class MockRevisionServiceState:
         self.capabilities_calls = 0
         self.missing_calls = 0
         self.upload_pack_calls = 0
+        self.uploads_aborted = 0
         self.batch_get_calls = 0
         self.async_status_polls = 0
         self.upload_renewals = 0
@@ -573,6 +576,10 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 if not upl:
                     self._send_error_json(404, "NOT_FOUND", "upload not found")
                     return
+                if st.fail_pack_remaining > 0:
+                    st.fail_pack_remaining -= 1
+                    self._send_error_json(503, "TRANSIENT_PACK_ERROR", "injected pack failure", retryable=True)
+                    return
                 ikey = self.headers.get("Idempotency-Key", "")
                 body_hash = sha256(body)
                 if ikey:
@@ -690,6 +697,12 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 req = json.loads(body)
                 ikey = self.headers.get("Idempotency-Key", "")
                 if ikey and (repo, ref_name, ikey) in st.cas_idempotency:
+                    if st.drop_cas_after_commit_remaining > 0:
+                        st.drop_cas_after_commit_remaining -= 1
+                        self._send_error_json(
+                            503, "TRANSIENT_CAS_DROP", "simulated lost CAS response", retryable=True
+                        )
+                        return
                     self._send_json(200, st.cas_idempotency[(repo, ref_name, ikey)])
                     return
 
@@ -727,7 +740,7 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 }
                 receipt = {
                     "receipt_id": st.next_id("rcpt"),
-                    "request_id": st.next_id("req"),
+                    "request_id": ikey if ikey else st.next_id("req"),
                     "repository_id": repo,
                     "ref": ref_name,
                     "revision_id": rev_hex,
@@ -756,6 +769,12 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 resp_obj = {"ref": ref_obj, "receipt": receipt}
                 if ikey:
                     st.cas_idempotency[(repo, ref_name, ikey)] = resp_obj
+                if st.drop_cas_after_commit_remaining > 0:
+                    st.drop_cas_after_commit_remaining -= 1
+                    self._send_error_json(
+                        503, "TRANSIENT_CAS_DROP", "simulated lost CAS response", retryable=True
+                    )
+                    return
                 self._send_json(200, resp_obj)
                 return
 
@@ -853,6 +872,17 @@ class MockRevisionHandler(http.server.BaseHTTPRequestHandler):
                 pid = urllib.parse.unquote(rest[len("pins/") :])
                 st.pins.pop((repo, pid), None)
                 st.pins_released += 1
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if rest.startswith("uploads/"):
+                uid = urllib.parse.unquote(rest[len("uploads/") :])
+                upl = st.uploads.get((repo, uid))
+                if upl:
+                    upl["state"] = "cancelled"
+                st.uploads_aborted += 1
                 self.send_response(204)
                 self.send_header("Content-Length", "0")
                 self.send_header("Connection", "close")
@@ -1945,6 +1975,155 @@ def main():
         finally:
             tls_server.shutdown()
             tls_server.server_close()
+
+        # 20. Persistent publish_job state machine: list/status/receipts, crash-resume reconciliation,
+        #     GC survival under publish_pin, cancel aborting remote upload, and 409 pin release
+        run([forkfsd, "fs-remote-set", repo_a, "origin", endpoint, "--repo-id", shared_repo_id])
+        env_tok_a = dict(os.environ, FORKFS_TEST_TOK=TOKEN)
+
+        # Previous publishes on repo_a should already have persisted jobs and receipts
+        pub_list = json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)
+        assert len(pub_list["jobs"]) >= 1 and pub_list["active_publish_pins"] == "0", pub_list
+        pub_rcpts = json.loads(run([forkfsd, "fs-publish-receipts", repo_a]).stdout)
+        assert len(pub_rcpts["receipts"]) >= 1, pub_rcpts
+        first_done = next(j for j in pub_list["jobs"] if j["state"] == "REMOTE_PUBLISHED")
+        first_status = json.loads(run([forkfsd, "fs-publish-status", repo_a, first_done["job_id"]]).stdout)
+        assert first_status["state"] == "REMOTE_PUBLISHED" and "receipt" in first_status, first_status
+
+        # (a) Simulate CAS response loss after server commit on a new revision -> pin survives forget+gc -> resume reconciles!
+        f_res = tmp / "resume.txt"
+        f_res.write_bytes(b"resumable-publish-payload")
+        run([forkfsd, "fs-write", repo_a, "/docs/resume.txt", str(f_res)])
+        run([forkfsd, "fs-snapshot", repo_a, "v-resume"])
+        state.drop_cas_after_commit_remaining = 6
+        drop_res = run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v-resume",
+                "resume-branch",
+                "--remote",
+                "origin",
+                "--token-env",
+                "FORKFS_TEST_TOK",
+                "--idempotency-key",
+                "e2e-resume-reconcile-key",
+            ],
+            env=env_tok_a,
+            expect_ok=False,
+        )
+        assert b"TRANSIENT_CAS_DROP" in drop_res.stderr, drop_res.stderr
+        state.drop_cas_after_commit_remaining = 0
+
+        jobs_after_drop = json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)
+        assert jobs_after_drop["active_publish_pins"] == "1", jobs_after_drop
+        failed_job = next(j for j in jobs_after_drop["jobs"] if j["idempotency_key"] == "e2e-resume-reconcile-key")
+        assert failed_job["state"] == "FAILED" and failed_job.get("publish_pin_id"), failed_job
+
+        # Forget local revision label & run GC + check; persistent publish_pin keeps revision objects alive!
+        run([forkfsd, "fs-forget-revision", repo_a, "v-resume"])
+        run([forkfsd, "gc", repo_a])
+        run([forkfsd, "check", repo_a])
+
+        packs_before_resume = state.upload_pack_calls
+        resumed = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish-resume",
+                    repo_a,
+                    failed_job["job_id"],
+                    "--token-env",
+                    "FORKFS_TEST_TOK",
+                ],
+                env=env_tok_a,
+            ).stdout
+        )
+        assert resumed["job_id"] == failed_job["job_id"], resumed
+        assert resumed["uploaded_revisions"] == "0" and state.upload_pack_calls == packs_before_resume, resumed
+        assert resumed["receipt"]["request_id"] == "e2e-resume-reconcile-key", resumed
+        status_after_resume = json.loads(run([forkfsd, "fs-publish-status", repo_a, failed_job["job_id"]]).stdout)
+        assert status_after_resume["state"] == "REMOTE_PUBLISHED" and "receipt" in status_after_resume
+        assert json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)["active_publish_pins"] == "0"
+
+        # (b) Simulate mid-upload failure -> fs-publish-cancel aborts upload and releases pin
+        f_can = tmp / "cancel.txt"
+        f_can.write_bytes(b"cancel-publish-payload")
+        run([forkfsd, "fs-write", repo_a, "/docs/cancel.txt", str(f_can)])
+        run([forkfsd, "fs-snapshot", repo_a, "v-cancel"])
+        state.fail_pack_remaining = 6
+        fail_pack_res = run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v-cancel",
+                "cancel-branch",
+                "--remote",
+                "origin",
+                "--token-env",
+                "FORKFS_TEST_TOK",
+                "--idempotency-key",
+                "e2e-cancel-job-key",
+            ],
+            env=env_tok_a,
+            expect_ok=False,
+        )
+        assert b"TRANSIENT_PACK_ERROR" in fail_pack_res.stderr, fail_pack_res.stderr
+        state.fail_pack_remaining = 0
+
+        jobs_after_pack_fail = json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)
+        assert jobs_after_pack_fail["active_publish_pins"] == "1", jobs_after_pack_fail
+        cancel_job = next(j for j in jobs_after_pack_fail["jobs"] if j["idempotency_key"] == "e2e-cancel-job-key")
+        assert cancel_job["state"] == "FAILED" and cancel_job.get("active_upload_id"), cancel_job
+
+        aborted_before = state.uploads_aborted
+        cancelled = json.loads(
+            run(
+                [
+                    forkfsd,
+                    "fs-publish-cancel",
+                    repo_a,
+                    cancel_job["job_id"],
+                    "--token-env",
+                    "FORKFS_TEST_TOK",
+                ],
+                env=env_tok_a,
+            ).stdout
+        )
+        assert cancelled["state"] == "CANCELLED" and not cancelled.get("publish_pin_id"), cancelled
+        assert state.uploads_aborted == aborted_before + 1
+        assert json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)["active_publish_pins"] == "0"
+
+        # (c) Non-retryable 409 REF_CONFLICT immediately releases publish_pin
+        conf_res = run(
+            [
+                forkfsd,
+                "fs-publish",
+                repo_a,
+                "v-cancel",
+                "resume-branch",
+                "--expected-generation",
+                "999",
+                "--remote",
+                "origin",
+                "--token-env",
+                "FORKFS_TEST_TOK",
+                "--idempotency-key",
+                "e2e-conflict-job-key",
+            ],
+            env=env_tok_a,
+            expect_ok=False,
+        )
+        assert b"REF_CONFLICT" in conf_res.stderr, conf_res.stderr
+        jobs_after_conf = json.loads(run([forkfsd, "fs-publish-list", repo_a]).stdout)
+        assert jobs_after_conf["active_publish_pins"] == "0", jobs_after_conf
+        conf_job = next(j for j in jobs_after_conf["jobs"] if j["idempotency_key"] == "e2e-conflict-job-key")
+        assert conf_job["state"] == "FAILED" and not conf_job.get("publish_pin_id"), conf_job
+
+        run([forkfsd, "check", repo_a])
+        run([forkfsd, "gc", repo_a])
 
         print("revision_service_e2e: ALL PASSED")
         return 0
