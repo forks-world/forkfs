@@ -12,9 +12,12 @@
 namespace forkfs {
 
 struct RemoteServiceConfig {
-    std::string endpoint;      // e.g. "http://127.0.0.1:8080"
+    std::string endpoint;      // e.g. "https://revsvc.example.com" or "http://127.0.0.1:8080"
     std::string repository_id; // 32 lowercase hex chars
     std::string bearer_token;  // optional Bearer token
+    std::string ca_cert_path;     // optional PEM CA bundle overriding system trust roots
+    std::string client_cert_path; // optional PEM client cert for mTLS
+    std::string client_key_path;  // optional PEM client private key for mTLS
     size_t read_cache_bytes = 64 * 1024 * 1024;
     int max_retries = 4;
     int connect_timeout_ms = 5000;

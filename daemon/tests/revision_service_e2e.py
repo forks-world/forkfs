@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -1763,6 +1764,187 @@ def main():
         assert json.loads(run([forkfsd, "fs-remote-list", repo_zero]).stdout)["remotes"] == []
         run([forkfsd, "check", repo_zero])
         run([forkfsd, "gc", repo_zero])
+
+        # --- Native HTTPS/TLS end-to-end verification ---
+        tls_dir = tmp / "tls"
+        tls_dir.mkdir()
+        ca_key = tls_dir / "ca.key"
+        ca_crt = tls_dir / "ca.crt"
+        other_ca_key = tls_dir / "other_ca.key"
+        other_ca_crt = tls_dir / "other_ca.crt"
+        srv_key = tls_dir / "srv.key"
+        srv_csr = tls_dir / "srv.csr"
+        srv_crt = tls_dir / "srv.crt"
+        ext_cfg = tls_dir / "ext.cnf"
+        ext_cfg.write_text(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=digitalSignature,keyEncipherment\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectAltName=IP:127.0.0.1,DNS:localhost\n"
+        )
+        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(ca_key), "-out", str(ca_crt),
+             "-subj", "/CN=ForkFS Test CA", "-days", "1"])
+        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(other_ca_key), "-out", str(other_ca_crt),
+             "-subj", "/CN=ForkFS Untrusted CA", "-days", "1"])
+        run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(srv_key), "-out", str(srv_csr),
+             "-subj", "/CN=localhost"])
+        run(["openssl", "x509", "-req", "-in", str(srv_csr),
+             "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+             "-out", str(srv_crt), "-days", "1", "-extfile", str(ext_cfg)])
+
+        tls_server = ReusableTCPServer(("127.0.0.1", 0), MockRevisionHandler)
+        tls_server.state = state
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ssl_ctx.load_cert_chain(certfile=str(srv_crt), keyfile=str(srv_key))
+        tls_server.socket = ssl_ctx.wrap_socket(tls_server.socket, server_side=True)
+        tls_port = tls_server.server_address[1]
+        tls_endpoint = f"https://127.0.0.1:{tls_port}"
+        tls_thread = threading.Thread(target=tls_server.serve_forever, daemon=True)
+        tls_thread.start()
+        try:
+            # Named remote accepts https:// endpoint
+            set_tls = json.loads(
+                run([forkfsd, "fs-remote-set", repo_zero, "tls-up", tls_endpoint, "--repo-id", shared_repo_id]).stdout
+            )
+            assert set_tls["endpoint"] == tls_endpoint, set_tls
+
+            # Fail closed without --ca-cert (self-signed CA not in system roots)
+            untrusted_res = run(
+                [forkfsd, "fs-remote-status", repo_zero, "--remote", "tls-up"],
+                env=env_tok2,
+                expect_ok=False,
+            )
+            assert untrusted_res.returncode != 0
+
+            # Fail closed with a different untrusted CA bundle
+            wrong_ca_res = run(
+                [forkfsd, "fs-remote-status", repo_zero, "--remote", "tls-up", "--ca-cert", str(other_ca_crt)],
+                env=env_tok2,
+                expect_ok=False,
+            )
+            assert wrong_ca_res.returncode != 0
+
+            # Succeed with --ca-cert on fs-remote-status, fs-remote-cat, and fs-pull
+            tls_status = json.loads(
+                run(
+                    [forkfsd, "fs-remote-status", repo_zero, "--remote", "tls-up", "--ca-cert", str(ca_crt)],
+                    env=env_tok2,
+                ).stdout
+            )
+            assert tls_status["protocol"] == "forkfs.revision-service/1", tls_status
+            assert tls_status["storage"]["state"] == "ready", tls_status
+
+            env_tls = dict(env_tok2)
+            env_tls["FORKFS_CA_CERT"] = str(ca_crt)
+            tls_cat = run(
+                [forkfsd, "fs-remote-cat", repo_zero, "main", "/docs/hello.txt", "--remote", "tls-up"],
+                env=env_tls,
+            ).stdout
+            assert tls_cat == f_hello2.read_bytes(), tls_cat
+
+            # Also verify DNS hostname SAN ("localhost") over HTTPS
+            tls_host_ep = f"https://localhost:{tls_port}"
+            tls_pull_repo = tmp / "repo_tls_pull"
+            run([forkfsd, "init", str(tls_pull_repo)])
+            tls_pull = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "fs-pull",
+                        str(tls_pull_repo),
+                        "main",
+                        "tls-v3",
+                        "--endpoint",
+                        tls_host_ep,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                        "--ca-cert",
+                        str(ca_crt),
+                        "--fork",
+                        "tls-work",
+                    ]
+                ).stdout
+            )
+            assert tls_pull["revision_id"] == newest_entry["revision_id"], tls_pull
+            assert run([forkfsd, "fs-cat", str(tls_pull_repo), "/docs/v3.txt", "--world", "tls-work"]).stdout == f_v3.read_bytes()
+
+            # Verify fs-publish over HTTPS as well
+            tls_pub = json.loads(
+                run(
+                    [
+                        forkfsd,
+                        "fs-publish",
+                        str(tls_pull_repo),
+                        "tls-v3",
+                        "tls-published",
+                        "--endpoint",
+                        tls_host_ep,
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                        "--ca-cert",
+                        str(ca_crt),
+                    ]
+                ).stdout
+            )
+            assert tls_pub["ref"]["name"] == "tls-published" and tls_pub["ref"]["revision_id"] == newest_entry["revision_id"], tls_pub
+
+            # Verify hostname/IP SAN mismatch fails closed even when signed by the trusted CA!
+            bad_san_cfg = tls_dir / "bad_san.cnf"
+            bad_san_cfg.write_text(
+                "basicConstraints=CA:FALSE\n"
+                "keyUsage=digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectAltName=DNS:wrong-host.example\n"
+            )
+            bad_key = tls_dir / "bad.key"
+            bad_csr = tls_dir / "bad.csr"
+            bad_crt = tls_dir / "bad.crt"
+            run(["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(bad_key), "-out", str(bad_csr),
+                 "-subj", "/CN=wrong-host.example"])
+            run(["openssl", "x509", "-req", "-in", str(bad_csr),
+                 "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
+                 "-out", str(bad_crt), "-days", "1", "-extfile", str(bad_san_cfg)])
+            bad_tls_server = ReusableTCPServer(("127.0.0.1", 0), MockRevisionHandler)
+            bad_tls_server.state = state
+            bad_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            bad_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            bad_ctx.load_cert_chain(certfile=str(bad_crt), keyfile=str(bad_key))
+            bad_tls_server.socket = bad_ctx.wrap_socket(bad_tls_server.socket, server_side=True)
+            bad_port = bad_tls_server.server_address[1]
+            threading.Thread(target=bad_tls_server.serve_forever, daemon=True).start()
+            try:
+                mismatch_res = run(
+                    [
+                        forkfsd,
+                        "fs-remote-status",
+                        repo_zero,
+                        "--endpoint",
+                        f"https://127.0.0.1:{bad_port}",
+                        "--repo-id",
+                        shared_repo_id,
+                        "--token",
+                        TOKEN,
+                        "--ca-cert",
+                        str(ca_crt),
+                    ],
+                    expect_ok=False,
+                )
+                assert mismatch_res.returncode != 0
+            finally:
+                bad_tls_server.shutdown()
+                bad_tls_server.server_close()
+        finally:
+            tls_server.shutdown()
+            tls_server.server_close()
 
         print("revision_service_e2e: ALL PASSED")
         return 0
