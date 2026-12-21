@@ -490,9 +490,34 @@ RemoteTierStats TieredRevisionService::stats() const {
     return s;
 }
 
+bool TieredRevisionService::serves_remote(const std::string& endpoint,
+                                          const std::string& repository_id) const {
+    auto norm_ep = [](std::string ep) {
+        while (!ep.empty() && ep.back() == '/') ep.pop_back();
+        return ep;
+    };
+    if (!remote_.config().repository_id.empty() && !repository_id.empty() &&
+        remote_.config().repository_id != repository_id) {
+        return false;
+    }
+    if (!remote_.config().endpoint.empty() && !endpoint.empty() &&
+        norm_ep(remote_.config().endpoint) != norm_ep(endpoint)) {
+        return false;
+    }
+    return true;
+}
+
 LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     if (opts.local_revision_name.empty()) {
         throw std::runtime_error("lazy pull requires non-empty local_revision_name");
+    }
+    if (auto attached = container_.remote_source();
+        attached && attached.get() != this &&
+        !attached->serves_remote(remote_.config().endpoint, remote_.config().repository_id)) {
+        throw std::runtime_error(
+            "cannot perform lazy pull from remote (" + remote_.config().endpoint + ", repo " +
+            remote_.config().repository_id +
+            "): container is attached to a different Revision Service; omit --lazy for an offline-complete pull");
     }
 
     const ServiceLimits limits = remote_.negotiate_capabilities();

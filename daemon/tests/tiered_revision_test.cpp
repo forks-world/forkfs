@@ -597,6 +597,59 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                   "lazy revision remains readable through attached service after optional fork fails");
         }
 
+        // 3f. Reject lazy pulls from a remote (repository_id or endpoint) that the attached service cannot serve,
+        //     while accepting matching remote with trailing-slash endpoint normalization!
+        {
+            const size_t backings_before = bc.list_remote_backings().size();
+
+            // Different repository_id -> rejected before importing or creating backing
+            RemoteServiceConfig diff_repo_cfg = cfg;
+            diff_repo_cfg.repository_id = "ffffffffffffffffffffffffffffffff";
+            auto diff_repo_puller = TieredRevisionService::create(bc, diff_repo_cfg, "other-repo");
+            PullOptions diff_repo_opts;
+            diff_repo_opts.ref_or_revision = "main";
+            diff_repo_opts.local_revision_name = "rejected-diff-repo";
+            bool diff_repo_rejected = false;
+            try {
+                (void)diff_repo_puller->pull_lazy(diff_repo_opts);
+            } catch (const std::runtime_error& e) {
+                diff_repo_rejected =
+                    std::string(e.what()).find("attached to a different Revision Service") != std::string::npos;
+            }
+            check(diff_repo_rejected, "lazy pull from different repository_id rejected while attached");
+            check(bc.list_remote_backings().size() == backings_before,
+                  "rejected diff-repo lazy pull did not persist remote backing");
+
+            // Different endpoint -> rejected before importing or creating backing
+            RemoteServiceConfig diff_ep_cfg = cfg;
+            diff_ep_cfg.endpoint = "http://127.0.0.1:1";
+            auto diff_ep_puller = TieredRevisionService::create(bc, diff_ep_cfg, "other-ep");
+            PullOptions diff_ep_opts;
+            diff_ep_opts.ref_or_revision = "main";
+            diff_ep_opts.local_revision_name = "rejected-diff-ep";
+            bool diff_ep_rejected = false;
+            try {
+                (void)diff_ep_puller->pull_lazy(diff_ep_opts);
+            } catch (const std::runtime_error& e) {
+                diff_ep_rejected =
+                    std::string(e.what()).find("attached to a different Revision Service") != std::string::npos;
+            }
+            check(diff_ep_rejected, "lazy pull from different endpoint rejected while attached");
+            check(bc.list_remote_backings().size() == backings_before,
+                  "rejected diff-endpoint lazy pull did not persist remote backing");
+
+            // Matching endpoint with trailing slash + same repository_id -> accepted!
+            RemoteServiceConfig slash_cfg = cfg;
+            slash_cfg.endpoint = cfg.endpoint + "/";
+            auto slash_puller = TieredRevisionService::create(bc, slash_cfg, "origin");
+            PullOptions slash_opts;
+            slash_opts.ref_or_revision = "main";
+            slash_opts.local_revision_name = "bo-v2-slash-ok";
+            auto slash_res = slash_puller->pull_lazy(slash_opts);
+            check(slash_res.local_revision == "bo-v2-slash-ok",
+                  "lazy pull with trailing-slash matching endpoint accepted while attached");
+        }
+
         tiered_rec->detach();
     }
 

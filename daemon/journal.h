@@ -48,6 +48,12 @@ public:
     virtual RemoteTierStats stats() const = 0;
     // Refreshes in-memory remote-backing mappings and active pins after a lazy pull or hydration.
     virtual void refresh_backings() {}
+    // Returns true if this attached source serves the given (endpoint, repository_id).
+    virtual bool serves_remote(const std::string& endpoint, const std::string& repository_id) const {
+        (void)endpoint;
+        (void)repository_id;
+        return true;
+    }
 };
 
 class Journal {

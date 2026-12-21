@@ -76,6 +76,7 @@ public:
     std::optional<Bytes> fetch_object(const ObjectId& id) override;
     RemoteTierStats stats() const override;
     void refresh_backings() override;
+    bool serves_remote(const std::string& endpoint, const std::string& repository_id) const override;
 
     RemoteRevisionProvider& remote() { return remote_; }
     const RemoteRevisionProvider& remote() const { return remote_; }
