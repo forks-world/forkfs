@@ -1107,12 +1107,17 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     std::atomic<bool> fail_pack_once{false};
     std::atomic<bool> conflict_cas_once{false};
     std::atomic<bool> expired_upload_once{false};
+    std::atomic<bool> unauth_caps_once{false};
+    std::atomic<bool> hold_delete_upload{false};
+    std::atomic<bool> delete_upload_entered{false};
     std::atomic<int> uploads_created{0};
     std::atomic<int> uploads_aborted{0};
     std::string committed_receipt_json;
     std::string committed_ikey;
     std::string committed_rev_hex;
     std::mutex srv_mu;
+    std::mutex delete_hold_mu;
+    std::condition_variable delete_hold_cv;
 
     std::thread server([&]() {
         while (!stop.load()) {
@@ -1172,20 +1177,24 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
             std::lock_guard<std::mutex> lk(srv_mu);
             if (method == "GET" && target.ends_with("/capabilities")) {
-                send_json(200,
-                          "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
-                              "\",\"profiles\":[\"revision-closure/1\"],"
-                              "\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
-                              "\"tree_nodes\":[\"FFTRNO01\"],\"inodes\":[\"FFINOD01\",\"FFINOD02\",\"FFINOD03\","
-                              "\"FFINOD04\",\"FFINOD05\"],\"packs\":[\"FFPK0001\"],\"inventory\":[\"FFIN0001\"]},"
-                              "\"limits\":{\"max_object_bytes\":\"67108864\",\"max_pack_records\":\"1024\","
-                              "\"max_pack_payload_bytes\":\"16777216\",\"max_missing_query_ids\":\"1000\","
-                              "\"max_pin_revisions\":\"32\",\"default_lease_seconds\":\"900\","
-                              "\"max_lease_seconds\":\"3600\",\"max_upload_lifetime_seconds\":\"86400\","
-                              "\"idempotency_ttl_seconds\":\"2592000\"},"
-                              "\"durability_class\":\"service-committed\",\"gc_mode\":\"dry-run-only\","
-                              "\"storage\":{\"state\":\"ready\",\"mode\":\"read_write\","
-                              "\"mount_generation\":\"1\",\"server_incarnation\":\"1\"}}");
+                if (unauth_caps_once.exchange(false)) {
+                    send_json(401, R"({"error":{"code":"UNAUTHORIZED","message":"expired token","retryable":false}})");
+                } else {
+                    send_json(200,
+                              "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
+                                  "\",\"profiles\":[\"revision-closure/1\"],"
+                                  "\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
+                                  "\"tree_nodes\":[\"FFTRNO01\"],\"inodes\":[\"FFINOD01\",\"FFINOD02\",\"FFINOD03\","
+                                  "\"FFINOD04\",\"FFINOD05\"],\"packs\":[\"FFPK0001\"],\"inventory\":[\"FFIN0001\"]},"
+                                  "\"limits\":{\"max_object_bytes\":\"67108864\",\"max_pack_records\":\"1024\","
+                                  "\"max_pack_payload_bytes\":\"16777216\",\"max_missing_query_ids\":\"1000\","
+                                  "\"max_pin_revisions\":\"32\",\"default_lease_seconds\":\"900\","
+                                  "\"max_lease_seconds\":\"3600\",\"max_upload_lifetime_seconds\":\"86400\","
+                                  "\"idempotency_ttl_seconds\":\"2592000\"},"
+                                  "\"durability_class\":\"service-committed\",\"gc_mode\":\"dry-run-only\","
+                                  "\"storage\":{\"state\":\"ready\",\"mode\":\"read_write\","
+                                  "\"mount_generation\":\"1\",\"server_incarnation\":\"1\"}}");
+                }
             } else if (method == "GET" && target.find("/receipts?") != std::string::npos) {
                 if (!committed_receipt_json.empty() && target.find(committed_ikey) != std::string::npos) {
                     send_json(200, committed_receipt_json);
@@ -1267,6 +1276,12 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                 }
             } else if (method == "DELETE" && target.find("/uploads/") != std::string::npos) {
                 ++uploads_aborted;
+                if (hold_delete_upload.load()) {
+                    delete_upload_entered.store(true);
+                    delete_hold_cv.notify_all();
+                    std::unique_lock<std::mutex> hlk(delete_hold_mu);
+                    delete_hold_cv.wait(hlk, [&] { return !hold_delete_upload.load() || stop.load(); });
+                }
                 std::string resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 (void)::send(cfd, resp.data(), resp.size(), 0);
             } else {
@@ -1546,6 +1561,125 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(ok.receipt.request_id == "ikey-expired-tombstone-test",
               "fresh upload attempt preserved original CAS idempotency key");
         check(c.list_publish_pins().empty(), "atomic completion released publish_pin");
+    }
+
+    // (e) Concurrent resume_publish_job during cancel_publish_job is rejected while cancel owns slot
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        fail_pack_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-cancel-slot-race";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_IO");
+        }
+        check(failed, "setup failed job for concurrent cancel/resume slot test");
+
+        std::string race_jid;
+        for (const auto& [jid, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-cancel-slot-race") race_jid = jid;
+        }
+        check(!race_jid.empty(), "found job for concurrent cancel/resume slot test");
+
+        delete_upload_entered.store(false);
+        hold_delete_upload.store(true);
+        PublishJobRecord cancel_res;
+        std::string cancel_err;
+        std::thread cancel_thr([&]() {
+            try {
+                cancel_res = RemoteRevisionProvider::cancel_publish_job(c, race_jid, &remote);
+            } catch (const std::exception& e) {
+                cancel_err = e.what();
+            }
+        });
+
+        {
+            std::unique_lock<std::mutex> hlk(delete_hold_mu);
+            bool entered = delete_hold_cv.wait_for(hlk, std::chrono::seconds(5),
+                                                   [&] { return delete_upload_entered.load(); });
+            check(entered, "cancel_publish_job reached DELETE /uploads/{id} while holding coordinator slot");
+        }
+
+        // While cancel_publish_job is in-flight over HTTP, concurrent resume_publish_job must be rejected.
+        bool resume_rejected = false;
+        try {
+            (void)remote.resume_publish_job(local, race_jid);
+        } catch (const std::runtime_error& e) {
+            resume_rejected = std::string(e.what()).find("already active or cancelling") != std::string::npos;
+        }
+        check(resume_rejected, "concurrent resume_publish_job rejected while cancel owns coordinator slot");
+
+        {
+            std::lock_guard<std::mutex> hlk(delete_hold_mu);
+            hold_delete_upload.store(false);
+        }
+        delete_hold_cv.notify_all();
+        cancel_thr.join();
+
+        check(cancel_err.empty() && cancel_res.state == "CANCELLED" && cancel_res.publish_pin_id.empty(),
+              "in-flight cancel_publish_job finished CANCELLED without resume interference");
+        check(c.list_publish_pins().empty(), "cancelled job left zero publish pins");
+    }
+
+    // (f) Pre-CAS non-retryable 401 while resuming an uncertain-CAS job preserves cas_attempted & pin
+    {
+        Container c(dir);
+        LocalRevisionProvider local(c);
+        drop_cas_once.store(true);
+        PublishOptions opts;
+        opts.revision_selector = "r_cancel";
+        opts.ref_name = "main";
+        opts.idempotency_key = "ikey-uncertain-401-resume";
+        bool failed = false;
+        try {
+            (void)remote.publish_revision(local, opts);
+        } catch (const RevisionServiceError& e) {
+            failed = (e.code == "TRANSIENT_DROP");
+        }
+        check(failed, "setup uncertain-CAS job for pre-CAS 401 test");
+
+        std::string jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-uncertain-401-resume") jid = id;
+        }
+        check(!jid.empty(), "found uncertain-CAS job for pre-CAS 401 test");
+
+        // Resume via a fresh RemoteRevisionProvider hits non-retryable 401 on GET /capabilities before reaching CAS.
+        RemoteRevisionProvider fresh_remote(cfg);
+        unauth_caps_once.store(true);
+        bool got_401 = false;
+        try {
+            (void)fresh_remote.resume_publish_job(local, jid);
+        } catch (const RevisionServiceError& e) {
+            got_401 = (e.http_status == 401 && !e.retryable);
+        }
+        check(got_401, "pre-CAS 401 UNAUTHORIZED thrown on resume");
+
+        auto after_401 = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
+        check(after_401.state == "FAILED" && after_401.cas_attempted && !after_401.publish_pin_id.empty(),
+              "pre-CAS 401 on uncertain-CAS resume preserves cas_attempted and publish_pin");
+        check(c.list_publish_pins().size() == 1, "publish_pin still active after pre-CAS 401");
+
+        // Offline cancel must STILL refuse because CAS uncertainty was NOT cleared.
+        bool offline_cancel_refused = false;
+        try {
+            (void)RemoteRevisionProvider::cancel_publish_job(c, jid, nullptr);
+        } catch (const std::runtime_error&) {
+            offline_cancel_refused = true;
+        }
+        check(offline_cancel_refused, "offline cancel still refuses after pre-CAS 401 on uncertain-CAS job");
+
+        // Once credentials recover, resume reconciles the committed receipt and releases the pin.
+        PublishResult rec = remote.resume_publish_job(local, jid);
+        check(rec.receipt.receipt_id == "rcpt_001" && c.list_publish_pins().empty(),
+              "authenticated resume after pre-CAS 401 reconciles receipt and releases pin");
     }
 
     stop.store(true);

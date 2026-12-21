@@ -1275,15 +1275,22 @@ public:
 
     struct Slot {
         bool active = false;
+        bool cancelling = false;
         bool cancel_requested = false;
+        size_t waiters = 0;
     };
 
     using Key = std::pair<const Container*, std::string>;
 
     bool try_acquire(const Container& c, const std::string& job_id) {
         std::lock_guard lock(mu_);
-        auto& slot = slots_[{&c, job_id}];
-        if (slot.active) return false;
+        Key key{&c, job_id};
+        auto it = slots_.find(key);
+        if (it != slots_.end() &&
+            (it->second.active || it->second.cancelling || it->second.waiters > 0)) {
+            return false;
+        }
+        auto& slot = slots_[key];
         slot.active = true;
         slot.cancel_requested = false;
         return true;
@@ -1295,7 +1302,9 @@ public:
             auto it = slots_.find({&c, job_id});
             if (it != slots_.end()) {
                 it->second.active = false;
-                if (!it->second.cancel_requested) slots_.erase(it);
+                if (!it->second.cancelling && it->second.waiters == 0) {
+                    slots_.erase(it);
+                }
             }
         }
         cv_.notify_all();
@@ -1307,19 +1316,42 @@ public:
         return it != slots_.end() && it->second.cancel_requested;
     }
 
-    // Signals cancellation and waits for any active worker on (c, job_id) to exit before
-    // releasing local pins or updating durable job state. Returns true if an active worker was awaited.
-    bool request_cancel_and_wait(const Container& c, const std::string& job_id) {
+    // Reserves exclusive cancellation ownership for (c, job_id), signalling and awaiting any
+    // active worker (and serializing behind any concurrent cancel) until release_cancel() runs.
+    void acquire_cancel(const Container& c, const std::string& job_id) {
         std::unique_lock lock(mu_);
-        auto it = slots_.find({&c, job_id});
-        if (it == slots_.end() || !it->second.active) return false;
-        it->second.cancel_requested = true;
+        Key key{&c, job_id};
+        auto& slot = slots_[key];
+        ++slot.waiters;
         cv_.wait(lock, [&] {
-            auto cur = slots_.find({&c, job_id});
-            return cur == slots_.end() || !cur->second.active;
+            auto cur = slots_.find(key);
+            return cur == slots_.end() || !cur->second.cancelling;
         });
-        slots_.erase({&c, job_id});
-        return true;
+        auto& owned = slots_[key];
+        owned.cancelling = true;
+        --owned.waiters;
+        if (owned.active) {
+            owned.cancel_requested = true;
+            cv_.wait(lock, [&] {
+                auto cur = slots_.find(key);
+                return cur == slots_.end() || !cur->second.active;
+            });
+        }
+    }
+
+    void release_cancel(const Container& c, const std::string& job_id) {
+        {
+            std::lock_guard lock(mu_);
+            auto it = slots_.find({&c, job_id});
+            if (it != slots_.end()) {
+                it->second.cancelling = false;
+                it->second.cancel_requested = false;
+                if (!it->second.active && it->second.waiters == 0) {
+                    slots_.erase(it);
+                }
+            }
+        }
+        cv_.notify_all();
     }
 
 private:
@@ -1334,7 +1366,7 @@ struct ActivePublishJobGuard {
 
     ActivePublishJobGuard(const Container& c, std::string id) : container(&c), job_id(std::move(id)) {
         if (!ActivePublishCoordinator::instance().try_acquire(c, job_id)) {
-            throw std::runtime_error("publish job is already active: " + job_id);
+            throw std::runtime_error("publish job is already active or cancelling: " + job_id);
         }
     }
     ~ActivePublishJobGuard() {
@@ -1342,6 +1374,20 @@ struct ActivePublishJobGuard {
     }
     ActivePublishJobGuard(const ActivePublishJobGuard&) = delete;
     ActivePublishJobGuard& operator=(const ActivePublishJobGuard&) = delete;
+};
+
+struct CancelPublishJobGuard {
+    const Container* container = nullptr;
+    std::string job_id;
+
+    CancelPublishJobGuard(const Container& c, std::string id) : container(&c), job_id(std::move(id)) {
+        ActivePublishCoordinator::instance().acquire_cancel(c, job_id);
+    }
+    ~CancelPublishJobGuard() {
+        if (container) ActivePublishCoordinator::instance().release_cancel(*container, job_id);
+    }
+    CancelPublishJobGuard(const CancelPublishJobGuard&) = delete;
+    CancelPublishJobGuard& operator=(const CancelPublishJobGuard&) = delete;
 };
 
 PublishJobRecord load_publish_job(Container& container, const std::string& job_id) {
@@ -1516,6 +1562,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         }
     };
 
+    bool in_cas_request = false;
     try {
         check_cancelled();
         // Negotiate service capabilities and limits before constructing any transfer batches (§4.1).
@@ -1834,6 +1881,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
             cas_body["expected_generation"] = nullptr;
         }
 
+        in_cas_request = true;
         auto cas_resp = do_request_with_retry(
             "POST", repo_prefix() + "/refs/" + rev_url_encode(job.ref_name) + ":cas",
             {{"Content-Type", "application/json"},
@@ -1843,6 +1891,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         if (!cas_resp.transport_error.empty() || cas_resp.status != 200) {
             throw_api_error(cas_resp, "POST refs:cas " + job.ref_name);
         }
+        in_cas_request = false;
         RevJson cas_j = parse_json_response(cas_resp, "POST refs:cas");
         const auto& co = cas_j.as_object();
         auto rfit = co.find("ref");
@@ -1856,9 +1905,11 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         throw;
     } catch (const RevisionServiceError& e) {
         // Keep publish_pin alive for retryable/transient failures AND whenever CAS outcome is uncertain
-        // (e.g., proxy 502/504 or malformed CAS response after commit) so GC cannot collect before resume;
-        // release pin atomically only on definitive non-retryable rejections where CAS did not commit.
-        if (!e.retryable && e.http_status >= 400 && e.http_status < 500) {
+        // (e.g., proxy 502/504, malformed CAS response after commit, or a pre-CAS 4xx error when
+        // resuming a job with a prior uncertain CAS); clear cas_attempted and release pin atomically
+        // only when the CAS request itself returned a definitive non-retryable 4xx rejection
+        // (or when no CAS has ever been attempted).
+        if (in_cas_request && !e.retryable && e.http_status >= 400 && e.http_status < 500) {
             job.cas_attempted = false;
         }
         record_failure(e.what(), !e.retryable && !job.cas_attempted);
@@ -1872,9 +1923,10 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container,
                                                             const std::string& job_id,
                                                             RemoteRevisionProvider* remote) {
-    // If an active worker is currently publishing/resuming this job, signal cancel and wait
-    // for the worker to acknowledge cancellation and release its pin atomically before returning.
-    (void)ActivePublishCoordinator::instance().request_cancel_and_wait(container, job_id);
+    // Hold exclusive cancellation ownership for (container, job_id) across active-worker drain,
+    // remote receipt reconciliation/abort, and durable CANCELLED transition so a concurrent
+    // resume_publish_job() cannot interleave.
+    CancelPublishJobGuard cancel_guard(container, job_id);
 
     PublishJobRecord job = load_publish_job(container, job_id);
     if (remote && ((!job.endpoint.empty() && remote->cfg_.endpoint != job.endpoint) ||
