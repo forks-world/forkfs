@@ -1398,8 +1398,14 @@ PublishJobRecord load_publish_job(Container& container, const std::string& job_i
     return PublishJobRecord::from_json(parsed.value);
 }
 
+std::string normalize_endpoint(std::string ep) {
+    while (!ep.empty() && ep.back() == '/') ep.pop_back();
+    return ep;
+}
+
 std::string publish_receipt_scope(const PublishJobRecord& job) {
-    return std::to_string(job.endpoint.size()) + ":" + job.endpoint + "|" +
+    std::string norm_ep = normalize_endpoint(job.endpoint);
+    return std::to_string(norm_ep.size()) + ":" + norm_ep + "|" +
            std::to_string(job.repository_id.size()) + ":" + job.repository_id;
 }
 
@@ -1441,7 +1447,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
     PublishJobRecord job;
     job.job_id = "pj-" + rev_random_hex(12);
     job.state = "PINNED";
-    job.endpoint = cfg_.endpoint;
+    job.endpoint = normalize_endpoint(cfg_.endpoint);
     job.remote_name = opts.remote_name;
     job.repository_id = cfg_.repository_id;
     job.ref_name = opts.ref_name;
@@ -1465,7 +1471,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     ActivePublishJobGuard active_guard(local.container(), job_id);
 
     PublishJobRecord job = load_publish_job(local.container(), job_id);
-    if ((!job.endpoint.empty() && cfg_.endpoint != job.endpoint) ||
+    if ((!job.endpoint.empty() && normalize_endpoint(cfg_.endpoint) != normalize_endpoint(job.endpoint)) ||
         (!job.repository_id.empty() && cfg_.repository_id != job.repository_id)) {
         throw std::runtime_error(
             "cannot resume publish job " + job_id + " against different destination (" +
@@ -1932,8 +1938,9 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     CancelPublishJobGuard cancel_guard(container, job_id);
 
     PublishJobRecord job = load_publish_job(container, job_id);
-    if (remote && ((!job.endpoint.empty() && remote->cfg_.endpoint != job.endpoint) ||
-                   (!job.repository_id.empty() && remote->cfg_.repository_id != job.repository_id))) {
+    if (remote &&
+        ((!job.endpoint.empty() && normalize_endpoint(remote->cfg_.endpoint) != normalize_endpoint(job.endpoint)) ||
+         (!job.repository_id.empty() && remote->cfg_.repository_id != job.repository_id))) {
         throw std::runtime_error(
             "cannot cancel publish job " + job_id + " against different destination (" +
             remote->cfg_.endpoint + ", repo " + remote->cfg_.repository_id +
@@ -3249,7 +3256,8 @@ std::string run_remote_revision_command(Container& container,
             throw std::runtime_error("remote not found: " + remote_name);
         }
         if (saved_job) {
-            const bool ep_mismatch = !saved_job->endpoint.empty() && prof->endpoint != saved_job->endpoint;
+            const bool ep_mismatch = !saved_job->endpoint.empty() &&
+                                     normalize_endpoint(prof->endpoint) != normalize_endpoint(saved_job->endpoint);
             const bool repo_mismatch =
                 !has_repo_id_flag && !saved_job->repository_id.empty() && prof->repository_id != saved_job->repository_id;
             if (ep_mismatch || repo_mismatch) {
@@ -3264,9 +3272,9 @@ std::string run_remote_revision_command(Container& container,
         if (!has_repo_id_flag) repo_id = prof->repository_id;
     }
     if (saved_job) {
-        std::string norm_ep = endpoint;
-        while (!norm_ep.empty() && norm_ep.back() == '/') norm_ep.pop_back();
-        if (has_endpoint_flag && !saved_job->endpoint.empty() && norm_ep != saved_job->endpoint) {
+        std::string norm_ep = normalize_endpoint(endpoint);
+        std::string norm_saved_ep = normalize_endpoint(saved_job->endpoint);
+        if (has_endpoint_flag && !norm_saved_ep.empty() && norm_ep != norm_saved_ep) {
             throw std::runtime_error(
                 op + ": --endpoint '" + endpoint +
                 "' does not match publish job's persisted destination (" + saved_job->endpoint +

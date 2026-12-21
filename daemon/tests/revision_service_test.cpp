@@ -1494,6 +1494,36 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(rj.ok && rj.value.as_object().at("job_id").as_string() == jid,
               "fs-publish-resume without flags uses persisted job destination even after named remote changed");
         check(c.list_publish_pins().empty(), "destination-preserved resume released publish pin");
+
+        // Trailing-slash endpoint normalization: job created with trailing '/' accepts both
+        // trailing-slash and bare --endpoint on resume/cancel.
+        RemoteServiceConfig slash_cfg = cfg;
+        slash_cfg.endpoint = cfg.endpoint + "/";
+        RemoteRevisionProvider slash_remote(slash_cfg);
+        fail_pack_once.store(true);
+        PublishOptions slash_opts;
+        slash_opts.revision_selector = "r_cancel";
+        slash_opts.ref_name = "main";
+        slash_opts.idempotency_key = "ikey-slash-endpoint-norm";
+        bool slash_failed = false;
+        try {
+            (void)slash_remote.publish_revision(local, slash_opts);
+        } catch (const RevisionServiceError& e) {
+            slash_failed = (e.code == "TRANSIENT_IO");
+        }
+        check(slash_failed, "trailing-slash endpoint publish failed on pack drop");
+        std::string slash_jid;
+        for (const auto& [id, raw] : c.list_publish_jobs()) {
+            auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
+            if (j.idempotency_key == "ikey-slash-endpoint-norm") slash_jid = id;
+        }
+        check(!slash_jid.empty(), "found trailing-slash endpoint job");
+        std::string slash_resumed =
+            run_remote_revision_command(c, {"fs-publish-resume", slash_jid, "--endpoint", slash_cfg.endpoint});
+        auto srj = rev_parse_json_strict(slash_resumed);
+        check(srj.ok && srj.value.as_object().at("job_id").as_string() == slash_jid,
+              "fs-publish-resume accepts matching trailing-slash --endpoint");
+        check(c.list_publish_pins().empty(), "trailing-slash endpoint resume released publish pin");
     }
 
     // (b) Pack failure -> cancel_publish_job aborts remote upload + releases local pin
