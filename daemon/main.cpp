@@ -419,6 +419,9 @@ int main(int argc, char** argv) {
             std::string endpoint;
             std::string repo_id;
             std::string token;
+            std::string ca_cert_path;
+            std::string client_cert_path;
+            std::string client_key_path;
             size_t read_cache_bytes = 64 * 1024 * 1024;
             for (int i = 5; i < argc; ++i) {
                 std::string arg = argv[i];
@@ -441,6 +444,12 @@ int main(int argc, char** argv) {
                     const char* env_val = std::getenv(argv[++i]);
                     if (!env_val || *env_val == '\0') throw std::runtime_error("serve --token-env variable unset or empty");
                     token = env_val;
+                } else if (arg == "--ca-cert" && i + 1 < argc) {
+                    ca_cert_path = argv[++i];
+                } else if (arg == "--client-cert" && i + 1 < argc) {
+                    client_cert_path = argv[++i];
+                } else if (arg == "--client-key" && i + 1 < argc) {
+                    client_key_path = argv[++i];
                 } else if (arg == "--read-cache-bytes" && i + 1 < argc) {
                     char* end = nullptr;
                     unsigned long long v = std::strtoull(argv[++i], &end, 10);
@@ -476,10 +485,28 @@ int main(int argc, char** argv) {
                         token = env_tok;
                     }
                 }
+                if (ca_cert_path.empty()) {
+                    if (const char* env_ca = std::getenv("FORKFS_CA_CERT"); env_ca && *env_ca != '\0') {
+                        ca_cert_path = env_ca;
+                    }
+                }
+                if (client_cert_path.empty()) {
+                    if (const char* env_cc = std::getenv("FORKFS_CLIENT_CERT"); env_cc && *env_cc != '\0') {
+                        client_cert_path = env_cc;
+                    }
+                }
+                if (client_key_path.empty()) {
+                    if (const char* env_ck = std::getenv("FORKFS_CLIENT_KEY"); env_ck && *env_ck != '\0') {
+                        client_key_path = env_ck;
+                    }
+                }
                 forkfs::RemoteServiceConfig rcfg;
                 rcfg.endpoint = endpoint;
                 rcfg.repository_id = repo_id.empty() ? container.repository_id() : repo_id;
                 rcfg.bearer_token = token;
+                rcfg.ca_cert_path = ca_cert_path;
+                rcfg.client_cert_path = client_cert_path;
+                rcfg.client_key_path = client_key_path;
                 rcfg.read_cache_bytes = read_cache_bytes;
                 tiered = forkfs::TieredRevisionService::create(container, std::move(rcfg), remote_name);
                 tiered->attach();
