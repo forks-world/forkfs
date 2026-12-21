@@ -701,6 +701,54 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
 }
 
+void RevSvcStore::apply_pin_create_tx(const std::string& repo_id, const RevJson::Object& tx) const {
+    const std::string& pin_id = tx.at("pin_id").as_string();
+    const std::string& principal_id = tx.at("principal_id").as_string();
+    const std::string& scope_key = tx.at("scope_key").as_string();
+    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
+    const std::string& request_hash = tx.at("request_hash").as_string();
+    const RevJson& pin_j = tx.at("pin");
+    const std::string& resp_body_str = tx.at("response_body").as_string();
+
+    auto pp = pin_path(repo_id, pin_id);
+    if (!std::filesystem::exists(pp)) {
+        write_json_file(pp, pin_j);
+    }
+
+    StoredResponse resp;
+    resp.http_status = 201;
+    resp.content_type = "application/json";
+    resp.body = str_to_bytes(resp_body_str);
+    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
+}
+
+void RevSvcStore::apply_upload_create_tx(const std::string& repo_id, const RevJson::Object& tx) const {
+    const std::string& upload_id = tx.at("upload_id").as_string();
+    const std::string& principal_id = tx.at("principal_id").as_string();
+    const std::string& scope_key = tx.at("scope_key").as_string();
+    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
+    const std::string& request_hash = tx.at("request_hash").as_string();
+    const RevJson& upl_j = tx.at("upload");
+    const bool create_stage_dir = tx.at("create_stage_dir").as_bool();
+    const std::string& location = tx.at("location").as_string();
+    const std::string& resp_body_str = tx.at("response_body").as_string();
+
+    if (create_stage_dir) {
+        create_directories_durable(upload_stage_dir(repo_id, upload_id));
+    }
+    auto up = upload_meta_path(repo_id, upload_id);
+    if (!std::filesystem::exists(up)) {
+        write_json_file(up, upl_j);
+    }
+
+    StoredResponse resp;
+    resp.http_status = 201;
+    resp.content_type = "application/json";
+    resp.body = str_to_bytes(resp_body_str);
+    resp.extra_headers["Location"] = location;
+    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
+}
+
 void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const {
     if (cfg_.read_only) return;
     auto tdir = tx_dir(repo_id);
@@ -721,8 +769,15 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
         if (!tx_j || !tx_j->is_object()) continue;
         const auto& txo = tx_j->as_object();
         auto kind_it = txo.find("kind");
-        if (kind_it != txo.end() && kind_it->second.is_string() && kind_it->second.as_string() == "cas") {
-            apply_cas_tx(repo_id, txo);
+        if (kind_it != txo.end() && kind_it->second.is_string()) {
+            const std::string& kind = kind_it->second.as_string();
+            if (kind == "cas") {
+                apply_cas_tx(repo_id, txo);
+            } else if (kind == "pin_create") {
+                apply_pin_create_tx(repo_id, txo);
+            } else if (kind == "upload_create") {
+                apply_upload_create_tx(repo_id, txo);
+            }
         }
         std::filesystem::remove(tf, ec);
         fsync_dir(tdir);
@@ -1765,19 +1820,40 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
         if (auto meta = read_json_file(revision_path(repo_id, *rev_id))) {
             upl["revision"] = *meta;
         }
-    } else {
-        std::filesystem::create_directories(upload_stage_dir(repo_id, upload_id));
     }
 
     RevJson upl_j(std::move(upl));
-    write_json_file(upload_meta_path(repo_id, upload_id), upl_j);
+    std::string resp_body_str = rev_serialize_json(upl_j);
+    std::string location = "/v1/repositories/" + repo_id + "/uploads/" + upload_id;
+
+    // Commit upload creation + idempotency replay record atomically via WAL tx/.
+    RevJson::Object tx_obj;
+    tx_obj["kind"] = "upload_create";
+    tx_obj["upload_id"] = upload_id;
+    tx_obj["principal_id"] = principal_id;
+    tx_obj["scope_key"] = scope_key;
+    tx_obj["idempotency_key"] = idempotency_key;
+    tx_obj["request_hash"] = req_hash;
+    tx_obj["create_stage_dir"] = !already_verified;
+    tx_obj["location"] = location;
+    tx_obj["upload"] = upl_j;
+    tx_obj["response_body"] = resp_body_str;
+
+    auto tdir = tx_dir(repo_id);
+    auto tfile = tdir / (upload_id + ".json");
+    write_json_file(tfile, RevJson(tx_obj));
+    st->has_pending_tx = true;
+    apply_upload_create_tx(repo_id, tx_obj);
+    std::error_code ec;
+    std::filesystem::remove(tfile, ec);
+    fsync_dir(tdir);
+    st->has_pending_tx = false;
 
     StoredResponse resp;
     resp.http_status = 201;
     resp.content_type = "application/json";
-    resp.body = str_to_bytes(rev_serialize_json(upl_j));
-    resp.extra_headers["Location"] = "/v1/repositories/" + repo_id + "/uploads/" + upload_id;
-    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    resp.body = str_to_bytes(resp_body_str);
+    resp.extra_headers["Location"] = std::move(location);
     return resp;
 }
 
@@ -1785,6 +1861,9 @@ RevJson RevSvcStore::get_upload(const std::string& repo_id, const std::string& u
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found: " + upload_id);
     auto o = j->as_object();
@@ -1815,6 +1894,9 @@ RevJson RevSvcStore::renew_upload(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto o = j->as_object();
@@ -1844,6 +1926,9 @@ RevJson RevSvcStore::delete_upload(const std::string& repo_id, const std::string
     require_writable();
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto o = j->as_object();
@@ -1890,6 +1975,9 @@ RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     const auto& uo = uj->as_object();
@@ -2513,13 +2601,33 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     pin["max_expires_at"] = format_rfc3339_utc(max_exp);
 
     RevJson pin_j(std::move(pin));
-    write_json_file(pin_path(repo_id, pin_id), pin_j);
+    std::string resp_body_str = rev_serialize_json(pin_j);
+
+    // Commit pin creation + idempotency replay record atomically via WAL tx/.
+    RevJson::Object tx_obj;
+    tx_obj["kind"] = "pin_create";
+    tx_obj["pin_id"] = pin_id;
+    tx_obj["principal_id"] = principal_id;
+    tx_obj["scope_key"] = scope_key;
+    tx_obj["idempotency_key"] = idempotency_key;
+    tx_obj["request_hash"] = req_hash;
+    tx_obj["pin"] = pin_j;
+    tx_obj["response_body"] = resp_body_str;
+
+    auto tdir = tx_dir(repo_id);
+    auto tfile = tdir / (pin_id + ".json");
+    write_json_file(tfile, RevJson(tx_obj));
+    st->has_pending_tx = true;
+    apply_pin_create_tx(repo_id, tx_obj);
+    std::error_code ec;
+    std::filesystem::remove(tfile, ec);
+    fsync_dir(tdir);
+    st->has_pending_tx = false;
 
     StoredResponse resp;
     resp.http_status = 201;
     resp.content_type = "application/json";
-    resp.body = str_to_bytes(rev_serialize_json(pin_j));
-    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    resp.body = str_to_bytes(resp_body_str);
     return resp;
 }
 
@@ -2527,6 +2635,9 @@ RevJson RevSvcStore::get_pin(const std::string& repo_id, const std::string& pin_
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
     auto o = j->as_object();
@@ -2557,6 +2668,9 @@ RevJson RevSvcStore::renew_pin(const std::string& repo_id,
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
     auto o = j->as_object();
@@ -2584,6 +2698,9 @@ RevJson RevSvcStore::delete_pin(const std::string& repo_id, const std::string& p
     require_writable();
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
+    if (st->has_pending_tx) {
+        recover_repo_pending_transactions_locked(*st, repo_id);
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
     auto o = j->as_object();

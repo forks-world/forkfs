@@ -257,6 +257,8 @@ private:
     std::filesystem::path tx_dir(const std::string& repo_id) const;
 
     void apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const;
+    void apply_pin_create_tx(const std::string& repo_id, const RevJson::Object& tx) const;
+    void apply_upload_create_tx(const std::string& repo_id, const RevJson::Object& tx) const;
     void recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const;
     void recover_pending_transactions();
 

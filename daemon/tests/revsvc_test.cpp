@@ -815,6 +815,116 @@ void test_store_scope_idempotency_cas_and_auth(const std::filesystem::path& tmp)
             check(flog.as_object().at("items").as_array().size() == 1,
                   "fenced-ref reflog has exactly one generation-1 entry");
         }
+
+        // Atomic pin_create & upload_create WAL recovery regression: obstructing idempotency write
+        // after resource creation MUST fence retries (no duplicate pin/upload created) and replay
+        // the exact same pin_id / upload_id once the obstruction clears!
+        {
+            auto tuple_idemp_path = [&](const std::string& principal,
+                                        const std::string& scope,
+                                        const std::string& ikey) {
+                std::string k = std::to_string(principal.size()) + ":" + principal + "|" +
+                                std::to_string(scope.size()) + ":" + scope + "|" +
+                                std::to_string(ikey.size()) + ":" + ikey;
+                std::string h = rev_hex_encode(rev_sha256(k));
+                return cfg.data_dir / "repos" / repo_id / "idempotency" / h.substr(0, 2) / (h + ".json");
+            };
+            auto count_json_files = [](const std::filesystem::path& dir) {
+                size_t n = 0;
+                std::error_code ec;
+                if (std::filesystem::exists(dir, ec)) {
+                    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                        if (e.is_regular_file() && e.path().extension() == ".json") ++n;
+                    }
+                }
+                return n;
+            };
+
+            // (1) create_pin atomic WAL recovery
+            auto pins_dir = cfg.data_dir / "repos" / repo_id / "pins";
+            size_t pins_before = count_json_files(pins_dir);
+            auto pin_idemp = tuple_idemp_path("bob", "POST:/pins", "ik-atomic-pin");
+            std::filesystem::create_directories(pin_idemp.parent_path());
+            std::filesystem::create_directory(pin_idemp); // obstruct rename into idempotency path
+
+            RevJson::Object pin_req;
+            pin_req["selectors"] = RevJson::Array{RevJson::Object{{"revision_id", rev_hex_encode(rev_a)}}};
+            pin_req["ttl_seconds"] = "600";
+            pin_req["reason"] = "mount_ro";
+
+            bool pin_first_failed = false;
+            try {
+                (void)tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            } catch (const ApiError&) {
+                pin_first_failed = true;
+            }
+            check(pin_first_failed, "obstructed idempotency caused create_pin apply failure leaving pending WAL");
+            check(count_json_files(pins_dir) == pins_before + 1, "first create_pin persisted exactly one pin");
+
+            // Retry while obstructed MUST be fenced and MUST NOT create a second pin!
+            bool pin_retry_fenced = false;
+            try {
+                (void)tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            } catch (const ApiError& e) {
+                pin_retry_fenced = (e.http_status == 500);
+            }
+            check(pin_retry_fenced, "create_pin retry fenced while pending WAL cannot be applied");
+            check(count_json_files(pins_dir) == pins_before + 1, "obstructed create_pin retry did not duplicate pin");
+
+            // Remove obstruction: retry recovers pending WAL and replays the original pin_id with 0 duplicates!
+            std::filesystem::remove(pin_idemp);
+            auto pin_replay = tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            check(pin_replay.http_status == 201, "create_pin retry succeeds via WAL recovery");
+            check(count_json_files(pins_dir) == pins_before + 1, "create_pin recovery left zero duplicate pins");
+            auto pin_replay2 = tiny_store.create_pin(repo_id, "bob", "ik-atomic-pin", RevJson(pin_req));
+            auto p1_id = rev_parse_json_strict(std::string(pin_replay.body.begin(), pin_replay.body.end()))
+                             .value.as_object().at("pin_id").as_string();
+            auto p2_id = rev_parse_json_strict(std::string(pin_replay2.body.begin(), pin_replay2.body.end()))
+                             .value.as_object().at("pin_id").as_string();
+            check(p1_id == p2_id, "subsequent create_pin replay returns identical pin_id");
+
+            // (2) create_upload atomic WAL recovery
+            auto uploads_dir = cfg.data_dir / "repos" / repo_id / "uploads";
+            size_t uploads_before = count_json_files(uploads_dir);
+            auto upl_idemp = tuple_idemp_path("bob", "POST:/uploads", "ik-atomic-upl");
+            std::filesystem::create_directories(upl_idemp.parent_path());
+            std::filesystem::create_directory(upl_idemp);
+
+            RevJson::Object upl_req;
+            upl_req["revision_id"] = rev_hex_encode(rev_a);
+
+            bool upl_first_failed = false;
+            try {
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            } catch (const ApiError&) {
+                upl_first_failed = true;
+            }
+            check(upl_first_failed, "obstructed idempotency caused create_upload apply failure leaving pending WAL");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "first create_upload persisted exactly one upload");
+
+            bool upl_retry_fenced = false;
+            try {
+                (void)tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            } catch (const ApiError& e) {
+                upl_retry_fenced = (e.http_status == 500);
+            }
+            check(upl_retry_fenced, "create_upload retry fenced while pending WAL cannot be applied");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "obstructed create_upload retry did not duplicate upload");
+
+            std::filesystem::remove(upl_idemp);
+            auto upl_replay = tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            check(upl_replay.http_status == 201, "create_upload retry succeeds via WAL recovery");
+            check(count_json_files(uploads_dir) == uploads_before + 1,
+                  "create_upload recovery left zero duplicate uploads");
+            auto upl_replay2 = tiny_store.create_upload(repo_id, "bob", "ik-atomic-upl", RevJson(upl_req));
+            auto u1_id = rev_parse_json_strict(std::string(upl_replay.body.begin(), upl_replay.body.end()))
+                             .value.as_object().at("upload_id").as_string();
+            auto u2_id = rev_parse_json_strict(std::string(upl_replay2.body.begin(), upl_replay2.body.end()))
+                             .value.as_object().at("upload_id").as_string();
+            check(u1_id == u2_id, "subsequent create_upload replay returns identical upload_id");
+        }
     }
 
     // Oversized revision (> max_scope_cache_entries) MUST still serve inventory nodes via the
