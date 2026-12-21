@@ -1,9 +1,11 @@
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 #include <set>
@@ -23,6 +25,37 @@ struct Mutation {
     std::optional<std::array<unsigned char,32>> reference = std::nullopt;
 };
 class LevelStore;
+
+struct RemoteTierStats {
+    bool attached = false;
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t remote_fetches = 0;
+    uint64_t remote_errors = 0;
+    size_t cache_bytes = 0;
+    size_t active_pins = 0;
+    std::string last_error;
+};
+
+// Optional read-through backing for lazy/remote-mounted revisions.
+// ReadCache is owned strictly outside LevelStore / GcEngine.
+class RemoteObjectSource {
+public:
+    virtual ~RemoteObjectSource() = default;
+    // Fetch a remote-backed object by canonical ID (via ReadCache + singleflight + RemoteRevisionProvider).
+    // Throws std::system_error(EIO, std::generic_category(), "REMOTE_UNAVAILABLE: ...") on offline/network/integrity errors.
+    virtual std::optional<std::vector<unsigned char>> fetch_object(const std::array<unsigned char,32>& id) = 0;
+    virtual RemoteTierStats stats() const = 0;
+    // Refreshes in-memory remote-backing mappings and active pins after a lazy pull or hydration.
+    virtual void refresh_backings() {}
+    // Returns true if this attached source serves the given (endpoint, repository_id).
+    virtual bool serves_remote(const std::string& endpoint, const std::string& repository_id) const {
+        (void)endpoint;
+        (void)repository_id;
+        return true;
+    }
+};
+
 class Journal {
 public:
     ~Journal();
@@ -46,6 +79,17 @@ public:
     std::array<unsigned char,32> root_object(const std::string& key) const;
     std::vector<unsigned char> get_object(const std::array<unsigned char,32>& id) const;
     uint64_t object_size(const std::array<unsigned char,32>& id) const;
+    bool has_local_object(const std::array<unsigned char,32>& id) const;
+    bool is_remote_backed(const std::array<unsigned char,32>& id) const;
+    std::optional<uint32_t> remote_object_size(const std::array<unsigned char,32>& id) const;
+    std::set<std::array<unsigned char,32>> snapshot_remote_backed_ids() const;
+    void set_remote_backing_index(std::map<std::array<unsigned char,32>, uint32_t> sizes);
+    void set_remote_source(std::shared_ptr<RemoteObjectSource> source);
+    std::shared_ptr<RemoteObjectSource> remote_source() const {
+        std::shared_lock lock(remote_backing_mu_);
+        return remote_source_;
+    }
+    bool has_remote_backing_entries() const { return has_remote_backings_.load(std::memory_order_acquire); }
     bool requires_reopen() const;
     static std::array<unsigned char,32> object_id(const std::vector<unsigned char>& value);
     std::vector<std::string> keys(const std::string& prefix) const;
@@ -71,5 +115,9 @@ private:
     std::vector<unsigned char> read_object(const std::array<unsigned char,32>& id) const;
     bool tail_ = false;
     bool poisoned_ = false;
+    mutable std::shared_mutex remote_backing_mu_;
+    std::atomic<bool> has_remote_backings_{false};
+    std::map<std::array<unsigned char,32>, uint32_t> remote_object_sizes_;
+    std::shared_ptr<RemoteObjectSource> remote_source_;
 };
 }

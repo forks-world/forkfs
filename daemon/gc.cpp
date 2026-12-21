@@ -173,8 +173,20 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
             require(b.size() == 80 && !memcmp(b.data(), "FFREV001", 8), "invalid GC revision");
             auto manifest = extract_id(b, 8);
             auto parent = extract_id(b, 40);
-            if (manifest != Id{}) pending_.emplace_back(manifest, 1);
-            if (parent != Id{}) pending_.emplace_back(parent, 0);
+            if (manifest != Id{}) {
+                if (store.has_object_at(snap, manifest) || !remote_backed_ids_.contains(manifest)) {
+                    pending_.emplace_back(manifest, 1);
+                } else {
+                    live_remote_refs_.insert(manifest);
+                }
+            }
+            if (parent != Id{}) {
+                if (store.has_object_at(snap, parent) || !remote_backed_ids_.contains(parent)) {
+                    pending_.emplace_back(parent, 0);
+                } else {
+                    live_remote_refs_.insert(parent);
+                }
+            }
         } else if (kind == 1) {
             require(b.size() == 40 && !memcmp(b.data(), "FFTREE01", 8), "GC requires CoW tree manifests");
             auto root_node = extract_id(b, 8);
@@ -184,8 +196,12 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
                     decode_le(b.data() + 8, 4) == b.size() - 108, "invalid GC tree node");
             auto value_id = extract_id(b, 12);
             if (!live_.contains(value_id)) {
-                (void)store.object_at(snap, value_id);
-                live_.insert(value_id);
+                if (store.has_object_at(snap, value_id) || !remote_backed_ids_.contains(value_id)) {
+                    (void)store.object_at(snap, value_id);
+                    live_.insert(value_id);
+                } else {
+                    live_remote_refs_.insert(value_id);
+                }
             }
             auto left = extract_id(b, 44);
             auto right = extract_id(b, 76);
@@ -212,6 +228,8 @@ void GcEngine::drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
     }
     if (!dirty_roots.empty() || !dirty_manifests.empty() || !dirty_objects.empty()) {
         remark_snap = store.gc_snapshot();
+        auto latest_remote = container_.journal_->snapshot_remote_backed_ids();
+        remote_backed_ids_.insert(latest_remote.begin(), latest_remote.end());
     }
 }
 
@@ -231,6 +249,7 @@ void GcEngine::cleanup_round_locked() {
     start_snap_ = {};
     remark_snap_ = {};
     live_.clear();
+    remote_backed_ids_.clear();
     expanded_.clear();
     pending_.clear();
     pending_sweep_objects_.clear();
@@ -306,6 +325,12 @@ GcStatus GcEngine::start(const GcOptions& options) {
         }
         auto& store = j.level_store();
         start_snap_ = store.gc_snapshot();
+        remote_backed_ids_ = j.snapshot_remote_backed_ids();
+        start_backing_revs_.clear();
+        const std::string hdr_pfx = history_prefix + "remote_backing/";
+        for (const auto& k : j.keys(hdr_pfx)) {
+            start_backing_revs_.insert(k.substr(hdr_pfx.size()));
+        }
         store.set_gc_barrier(true);
         {
             std::lock_guard slock(state_mutex_);
@@ -326,6 +351,7 @@ GcStatus GcEngine::start(const GcOptions& options) {
 
     options_ = options;
     live_.clear();
+    live_remote_refs_.clear();
     expanded_.clear();
     pending_.clear();
     pending_sweep_objects_.clear();
@@ -538,8 +564,11 @@ GcStatus GcEngine::step() {
                 }
             }
             if (phase_ == Phase::SweepingObjects && pending_sweep_objects_.empty() && object_eof_) {
+                bool pruned_backings = false;
                 {
                     std::lock_guard lock(container_.mutex_);
+                    pruned_backings = container_.prune_unreachable_remote_backings_locked(
+                        live_, live_remote_refs_, &start_backing_revs_);
                     store.set_gc_barrier(false);
                     {
                         std::lock_guard slock(state_mutex_);
@@ -551,10 +580,15 @@ GcStatus GcEngine::step() {
                     container_.metadata_node_cache_->prune();
                     container_.tree_height_cache_->prune();
                 }
+                if (pruned_backings) {
+                    if (auto src = container_.remote_source()) src->refresh_backings();
+                }
                 // Release snapshots before compaction so LevelDB physically drops tombstones.
                 start_snap_ = {};
                 remark_snap_ = {};
                 live_.clear();
+                live_remote_refs_.clear();
+                start_backing_revs_.clear();
                 expanded_.clear();
                 pending_.clear();
                 if (options_.compact && (collected_objects_ > 0 || collected_roots_ > 0 || store.segmented())) {

@@ -576,6 +576,11 @@ public:
         for(const auto& key:keys_(chunks_)) {
             uint64_t index;need(parse_chunk_suffix(std::string_view(key).substr(chunks_.size()),index),"invalid file chunk key");
             need(index*chunk_size<n_.size,"file chunk beyond EOF");
+            if(view_ && view_->is_remote_backed_deferred(key)) {
+                auto sz=view_->value_size(key);
+                need(sz>0 && sz<=std::min<uint64_t>(chunk_size,n_.size-index*chunk_size),"invalid deferred remote chunk size");
+                continue;
+            }
             auto data=get(key);need(!data.empty() && data.size()<=std::min<uint64_t>(chunk_size,n_.size-index*chunk_size) && data.back()!=0,"invalid file chunk");
         }
     }

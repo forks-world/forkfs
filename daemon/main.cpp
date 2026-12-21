@@ -2,6 +2,7 @@
 #include "namespace.h"
 #include "remote_revision_provider.h"
 #include "rpc.h"
+#include "tiered_revision_service.h"
 #include <cerrno>
 #include <charconv>
 #include <csignal>
@@ -212,6 +213,7 @@ int main(int argc, char** argv) {
                          "forkfsd fs-remote-set CONTAINER NAME ENDPOINT [--repo-id HEX32]\n"
                          "forkfsd fs-remote-list CONTAINER\n"
                          "forkfsd fs-remote-remove CONTAINER NAME\n"
+                         "forkfsd fs-remote-backings CONTAINER\n"
                          "forkfsd fs-remote-status CONTAINER [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR]\n"
                          "forkfsd fs-remote-refs CONTAINER [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--prefix PFX]\n"
                          "forkfsd fs-remote-reflog CONTAINER REF [--since RFC3339] [--until RFC3339] [--limit N] [--cursor C] [--remote NAME | --endpoint URL] ...\n"
@@ -226,7 +228,7 @@ int main(int argc, char** argv) {
                          "forkfsd fs-publish-receipts CONTAINER\n"
                          "forkfsd fs-publish-resume CONTAINER JOB_ID [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR]\n"
                          "forkfsd fs-publish-cancel CONTAINER JOB_ID [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR]\n"
-                         "forkfsd fs-pull CONTAINER REF LOCAL_REVISION_NAME [--at RFC3339] [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
+                         "forkfsd fs-pull CONTAINER REF LOCAL_REVISION_NAME [--lazy] [--at RFC3339] [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
                          "forkfsd fs-hydrate CONTAINER REVISION_ID LOCAL_REVISION_NAME [--remote NAME | --endpoint URL] [--repo-id HEX32] [--token TOK|--token-env VAR] [--fork WORLD]\n"
                          "fs-* read commands accept --world NAME or --revision NAME.\n"
                          "fs-* write commands accept --world NAME.\n"
@@ -413,6 +415,14 @@ int main(int argc, char** argv) {
             bool use_rpc = false;
             bool buffered = false;
             uint32_t flush_ms = 50;
+            std::string remote_name;
+            std::string endpoint;
+            std::string repo_id;
+            std::string token;
+            std::string ca_cert_path;
+            std::string client_cert_path;
+            std::string client_key_path;
+            size_t read_cache_bytes = 64 * 1024 * 1024;
             for (int i = 5; i < argc; ++i) {
                 std::string arg = argv[i];
                 if (arg == "--rpc") { use_rpc = true; }
@@ -422,6 +432,29 @@ int main(int argc, char** argv) {
                     unsigned long v = std::strtoul(argv[++i], &end, 10);
                     if (!end || *end != '\0' || v > 60000) throw std::runtime_error("invalid --flush-ms value");
                     flush_ms = static_cast<uint32_t>(v);
+                } else if (arg == "--remote" && i + 1 < argc) {
+                    remote_name = argv[++i];
+                } else if (arg == "--endpoint" && i + 1 < argc) {
+                    endpoint = argv[++i];
+                } else if (arg == "--repo-id" && i + 1 < argc) {
+                    repo_id = argv[++i];
+                } else if (arg == "--token" && i + 1 < argc) {
+                    token = argv[++i];
+                } else if (arg == "--token-env" && i + 1 < argc) {
+                    const char* env_val = std::getenv(argv[++i]);
+                    if (!env_val || *env_val == '\0') throw std::runtime_error("serve --token-env variable unset or empty");
+                    token = env_val;
+                } else if (arg == "--ca-cert" && i + 1 < argc) {
+                    ca_cert_path = argv[++i];
+                } else if (arg == "--client-cert" && i + 1 < argc) {
+                    client_cert_path = argv[++i];
+                } else if (arg == "--client-key" && i + 1 < argc) {
+                    client_key_path = argv[++i];
+                } else if (arg == "--read-cache-bytes" && i + 1 < argc) {
+                    char* end = nullptr;
+                    unsigned long long v = std::strtoull(argv[++i], &end, 10);
+                    if (!end || *end != '\0' || v < 65536) throw std::runtime_error("invalid --read-cache-bytes value");
+                    read_cache_bytes = static_cast<size_t>(v);
                 } else {
                     throw std::runtime_error("invalid serve option: " + arg);
                 }
@@ -435,7 +468,51 @@ int main(int argc, char** argv) {
             signal(SIGPIPE, SIG_IGN);
             forkfs::Container container(argv[2]);
             if (buffered) container.set_durability(forkfs::DurabilityMode::Buffered, flush_ms);
+
+            std::shared_ptr<forkfs::TieredRevisionService> tiered;
+            if (!remote_name.empty() && !endpoint.empty()) {
+                throw std::runtime_error("serve accepts either --remote or --endpoint, not both");
+            }
+            if (!remote_name.empty()) {
+                auto prof = container.get_remote(remote_name);
+                if (!prof) throw std::runtime_error("remote not found: " + remote_name);
+                endpoint = prof->endpoint;
+                if (repo_id.empty()) repo_id = prof->repository_id;
+            }
+            if (!endpoint.empty()) {
+                if (token.empty()) {
+                    if (const char* env_tok = std::getenv("FORKFS_REVISION_TOKEN"); env_tok && *env_tok != '\0') {
+                        token = env_tok;
+                    }
+                }
+                if (ca_cert_path.empty()) {
+                    if (const char* env_ca = std::getenv("FORKFS_CA_CERT"); env_ca && *env_ca != '\0') {
+                        ca_cert_path = env_ca;
+                    }
+                }
+                if (client_cert_path.empty()) {
+                    if (const char* env_cc = std::getenv("FORKFS_CLIENT_CERT"); env_cc && *env_cc != '\0') {
+                        client_cert_path = env_cc;
+                    }
+                }
+                if (client_key_path.empty()) {
+                    if (const char* env_ck = std::getenv("FORKFS_CLIENT_KEY"); env_ck && *env_ck != '\0') {
+                        client_key_path = env_ck;
+                    }
+                }
+                forkfs::RemoteServiceConfig rcfg;
+                rcfg.endpoint = endpoint;
+                rcfg.repository_id = repo_id.empty() ? container.repository_id() : repo_id;
+                rcfg.bearer_token = token;
+                rcfg.ca_cert_path = ca_cert_path;
+                rcfg.client_cert_path = client_cert_path;
+                rcfg.client_key_path = client_key_path;
+                rcfg.read_cache_bytes = read_cache_bytes;
+                tiered = forkfs::TieredRevisionService::create(container, std::move(rcfg), remote_name);
+                tiered->attach();
+            }
             serve(container, argv[4], use_rpc);
+            if (tiered) tiered->detach();
         } else throw std::runtime_error("invalid arguments; use forkfsd --help");
         return 0;
     } catch (const std::exception& e) {

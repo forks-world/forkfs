@@ -35,6 +35,12 @@ public:
     std::vector<std::string> keys(const std::string& prefix) const;
     Map references() const;
     std::optional<ObjectId> reference(const std::string& key) const {return lookup(key);}
+    bool is_remote_backed_deferred(const std::string& key) const {
+        auto id=lookup(key);
+        if(!id)return false;
+        if(pending_ && pending_->contains(*id))return false;
+        return !journal_.has_local_object(*id) && journal_.is_remote_backed(*id);
+    }
     uint64_t allocated_bytes(const std::string& prefix,AllocationCache& cache) const;
     const std::optional<ObjectId>& manifest_id() const {return manifest_id_;}
     bool legacy() const {return legacy_;}

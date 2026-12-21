@@ -1,5 +1,6 @@
 #include "remote_revision_provider.h"
 #include "namespace.h"
+#include "tiered_revision_service.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -2246,6 +2247,16 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
         throw;
     }
 
+    // Clear any deferred lazy remote backings for fully hydrated revisions so offline_complete becomes true,
+    // and refresh any attached RemoteObjectSource BEFORE the optional fork so stale remote pins are
+    // released even if Namespace::fork() throws (e.g., target World already exists).
+    for (const auto& rev_id : verified_chain) {
+        local.container().remove_remote_backing(rev_hex_encode(rev_id));
+    }
+    if (auto attached = local.container().remote_source()) {
+        attached->refresh_backings();
+    }
+
     // 6. Optional: fork a writable World directly from the newly hydrated revision
     if (!opts.fork_world_name.empty()) {
         Namespace(local.container()).fork(opts.local_revision_name, opts.fork_world_name);
@@ -2933,6 +2944,7 @@ bool is_remote_revision_command(const std::string& command) {
            command == "fs-publish-cancel" || command == "fs-publish-receipts" ||
            command == "fs-pull" || command == "fs-hydrate" ||
            command == "fs-remote-set" || command == "fs-remote-list" || command == "fs-remote-remove" ||
+           command == "fs-remote-backings" ||
            command == "fs-remote-status" || command == "fs-remote-refs" ||
            command == "fs-remote-reflog" || command == "fs-remote-history" ||
            command == "fs-remote-receipt" ||
@@ -2964,6 +2976,7 @@ std::string run_remote_revision_command(Container& container,
     bool has_expected_gen = false;
     std::string idempotency_key;
     std::string fork_world;
+    bool lazy_mode = false;
     std::string prefix;
     bool by_id = false;
     bool lstat_mode = false;
@@ -2990,6 +3003,7 @@ std::string run_remote_revision_command(Container& container,
 
     const bool is_local_remote_mgmt =
         (op == "fs-remote-set" || op == "fs-remote-list" || op == "fs-remote-remove" ||
+         op == "fs-remote-backings" ||
          op == "fs-publish-list" || op == "fs-publish-status" || op == "fs-publish-receipts");
 
     for (size_t i = 1; i < args.size(); ++i) {
@@ -3072,6 +3086,11 @@ std::string run_remote_revision_command(Container& container,
             }
             if (!fork_world.empty()) throw std::runtime_error("duplicate --fork flag");
             fork_world = next_val(i, a);
+        } else if (a == "--lazy") {
+            if (op != "fs-pull") {
+                throw std::runtime_error("--lazy is only valid for fs-pull");
+            }
+            lazy_mode = true;
         } else if (a == "--prefix") {
             if (op != "fs-remote-refs") throw std::runtime_error("--prefix is only valid for fs-remote-refs");
             if (!prefix.empty()) throw std::runtime_error("duplicate --prefix flag");
@@ -3199,6 +3218,22 @@ std::string run_remote_revision_command(Container& container,
         RevJson::Object out;
         out["removed"] = true;
         out["name"] = positional[0];
+        return rev_serialize_json(RevJson(std::move(out))) + "\n";
+    }
+    if (op == "fs-remote-backings") {
+        if (!positional.empty()) {
+            throw std::runtime_error("fs-remote-backings takes no positional arguments");
+        }
+        auto backings = container.list_remote_backings();
+        RevJson::Array arr;
+        arr.reserve(backings.size());
+        for (const auto& [_, raw] : backings) {
+            auto p = rev_parse_json_strict(raw);
+            if (p.ok) arr.push_back(std::move(p.value));
+        }
+        RevJson::Object out;
+        out["offline_complete"] = container.is_offline_complete();
+        out["backings"] = RevJson(std::move(arr));
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
     if (op == "fs-publish-list") {
@@ -3615,13 +3650,22 @@ std::string run_remote_revision_command(Container& container,
                                  (op == "fs-pull" ? "REF" : "REVISION_ID") +
                                  " and LOCAL_REVISION_NAME");
     }
-    LocalRevisionProvider local(container);
     PullOptions opts;
     opts.ref_or_revision = positional[0];
     opts.by_id = (op == "fs-hydrate");
     opts.at_timestamp = std::move(at_timestamp);
     opts.local_revision_name = positional[1];
     opts.fork_world_name = std::move(fork_world);
+    if (lazy_mode) {
+        auto tiered = TieredRevisionService::create(container, remote.config(),
+                                                    has_remote_flag ? remote_name : "");
+        auto json = tiered->pull_lazy(opts).to_json();
+        if (auto attached = container.remote_source()) {
+            attached->refresh_backings();
+        }
+        return json;
+    }
+    LocalRevisionProvider local(container);
     return remote.pull_revision(local, opts).to_json();
 }
 

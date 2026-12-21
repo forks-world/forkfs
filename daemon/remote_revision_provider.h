@@ -247,6 +247,7 @@ public:
 
     ReadCache& read_cache() { return cache_; }
     const ReadCache& read_cache() const { return cache_; }
+    const RemoteServiceConfig& config() const { return cfg_; }
 
 private:
     RevHttpResponse do_request_with_retry(const std::string& method,

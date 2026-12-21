@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #ifdef FORKFS_TEST_FAULTS
 #include <cstdlib>
@@ -159,7 +160,12 @@ Container::Container(const std::string& path)
      gc_(std::make_unique<GcEngine>(*this)) {
     struct stat backing{};
     if(lstat(path.c_str(),&backing)==0 && S_ISDIR(backing.st_mode)) {
-        journal_=std::make_unique<Journal>(path);id_=journal_->repository();Namespace::recover_orphans(*this);
+        journal_=std::make_unique<Journal>(path);id_=journal_->repository();
+        {
+            std::lock_guard lock(mutex_);
+            reload_remote_backings_locked();
+        }
+        Namespace::recover_orphans(*this);
         if (const char* env = std::getenv("FORKFS_DURABILITY"); env && std::string(env) == "buffered") {
             uint32_t ms = 50;
             if (const char* fenv = std::getenv("FORKFS_FLUSH_MS"); fenv && *fenv) {
@@ -217,6 +223,15 @@ Container::~Container() {
     if (gc_) { gc_->stop_worker(); (void)gc_->cancel(); }
     stop_compaction();
     stop_flush_worker();
+    if (journal_) {
+        std::shared_ptr<RemoteObjectSource> detached;
+        {
+            std::lock_guard lock(mutex_);
+            detached = journal_->remote_source();
+            journal_->set_remote_source(nullptr);
+        }
+        detached.reset();
+    }
     if (journal_ && !journal_->requires_reopen()) {
         try { journal_->sync(); } catch (...) {}
     }
@@ -335,7 +350,10 @@ std::string Container::storage_profile() const {
 std::string Container::status() const {
     const auto gcs = gc_ ? gc_->status() : GcStatus{};
     std::lock_guard lock(mutex_);
-    return "{\"service\":\"forkfsd\",\"state\":\"" +
+    auto rsrc = journal_->remote_source();
+    RemoteTierStats rstats = rsrc ? rsrc->stats() : RemoteTierStats{};
+    const bool offline_complete = (remote_backing_count_ == 0);
+    std::string out = "{\"service\":\"forkfsd\",\"state\":\"" +
         (journal_->is_leveldb()?std::string("leveldb"):std::string("object-journal")) + "\",\"storage_engine\":\"" +
         (journal_->is_leveldb()?std::string("leveldb"):std::string("legacy")) + "\",\"storage_format\":\"" +
         (journal_->is_leveldb()?journal_->level_store().format():std::string("legacy")) + "\",\"repository_id\":\"" + id_ +
@@ -357,22 +375,38 @@ std::string Container::status() const {
         ",\"gc_rounds_completed\":" + std::to_string(gcs.rounds_completed) +
         ",\"gc_total_collected_objects\":" + std::to_string(gcs.total_collected_objects) +
         ",\"gc_total_reclaimed_bytes\":" + std::to_string(gcs.total_reclaimed_bytes) +
-        ",\"metadata_prepare_ns\":" + std::to_string(metadata_prepare_ns_) +
+        ",\"offline_complete\":" + (offline_complete ? "true" : "false") +
+        ",\"remote_backings\":" + std::to_string(remote_backing_count_) +
+        ",\"tiered_remote_attached\":" + (rstats.attached ? "true" : "false");
+    if (rstats.attached) {
+        out += ",\"read_cache_hits\":" + std::to_string(rstats.cache_hits) +
+               ",\"read_cache_misses\":" + std::to_string(rstats.cache_misses) +
+               ",\"read_cache_bytes\":" + std::to_string(rstats.cache_bytes) +
+               ",\"remote_fetches\":" + std::to_string(rstats.remote_fetches) +
+               ",\"remote_errors\":" + std::to_string(rstats.remote_errors) +
+               ",\"remote_active_pins\":" + std::to_string(rstats.active_pins) +
+               ",\"last_remote_error\":" + json_string(rstats.last_error);
+    }
+    out += ",\"metadata_prepare_ns\":" + std::to_string(metadata_prepare_ns_) +
         ",\"storage_metrics\":" + journal_->metrics_json() +
         ",\"uncommitted_tail\":" + (journal_->pending_tail() ? "true" : "false") + "}\n";
+    return out;
 }
 }
 
 namespace forkfs {
 size_t Container::collect_garbage() {
     require(!gc_ || !gc_->status().active,"GC round already active");
+    size_t removed = 0;
+    bool pruned_backings = false;
+    {
     std::lock_guard lock(mutex_);auto& j=*journal_;
     require(j.is_leveldb(),"physical GC requires LevelDB");
     require(handles_.empty() && !compaction_running_,"GC requires an idle offline repository");
     for(const auto& pin:directory_pins_)require(pin.expired(),"GC requires closed directory cursors");
     j.verify();
     const std::string h("\0forkfs-history/",16);
-    using Id=std::array<unsigned char,32>;std::set<Id> live;std::set<std::pair<Id,int>> expanded;
+    using Id=std::array<unsigned char,32>;std::set<Id> live;std::set<Id> live_remote_refs;std::set<std::pair<Id,int>> expanded;
     auto mark=[&](const Id& id){auto payload=j.get_object(id);live.insert(id);return payload;};
     auto extract=[](const std::vector<unsigned char>& b,size_t at){
         require(at<=b.size() && b.size()-at>=32,"truncated GC reference");Id id{};std::copy_n(b.data()+at,32,id.begin());return id;
@@ -398,26 +432,44 @@ size_t Container::collect_garbage() {
         auto b=mark(id);
         if(kind==0) {
             require(b.size()==80 && !memcmp(b.data(),"FFREV001",8),"invalid GC revision");
-            trace(extract(b,8),1);trace(extract(b,40),0);
+            auto manifest=extract(b,8);
+            if(manifest!=Id{}) {
+                if(j.has_local_object(manifest) || !j.is_remote_backed(manifest)) trace(manifest,1);
+                else live_remote_refs.insert(manifest);
+            }
+            auto parent=extract(b,40);
+            if(parent!=Id{}) {
+                if(j.has_local_object(parent) || !j.is_remote_backed(parent)) trace(parent,0);
+                else live_remote_refs.insert(parent);
+            }
         } else if(kind==1) {
             require(b.size()==40 && !memcmp(b.data(),"FFTREE01",8),"GC requires CoW tree manifests");
             trace(extract(b,8),2);
         } else {
             require(b.size()>=108 && !memcmp(b.data(),"FFTRNO01",8) &&
                     decode_le(b.data()+8,4)==b.size()-108,"invalid GC tree node");
-            mark(extract(b,12));trace(extract(b,44),2);trace(extract(b,76),2);
+            auto val_id=extract(b,12);
+            if(j.has_local_object(val_id) || !j.is_remote_backed(val_id)) mark(val_id);
+            else live_remote_refs.insert(val_id);
+            trace(extract(b,44),2);trace(extract(b,76),2);
         }
     }
     // Registry names are internal staging/index roots, not user retention pins.
     // Remove only unreachable entries; live indices remain usable for dedup.
     std::vector<std::string> obsolete;
     for(const auto& key:registry)if(!live.contains(j.root_object(key)))obsolete.push_back(key);
-    auto removed=j.collect(j.sequence(),live,obsolete);
+    removed=j.collect(j.sequence(),live,obsolete);
+    pruned_backings = prune_unreachable_remote_backings_locked(live, live_remote_refs);
     allocation_cache_->prune();
     metadata_node_cache_->prune();
     tree_height_cache_->prune();
     (void)j.level_store().reclaim_segments(true,true);
-    j.compact();return removed;
+    j.compact();
+    }
+    if (pruned_backings) {
+        if (auto src = remote_source()) src->refresh_backings();
+    }
+    return removed;
 }
 }
 
@@ -682,6 +734,20 @@ std::string publish_receipt_storage_key(const std::string& receipt_id, const std
     }
     return pfx + scope_hex + "/" + encode_opaque_key(receipt_id);
 }
+
+void validate_hex64(const std::string& h) {
+    require(h.size() == 64 &&
+            std::all_of(h.begin(), h.end(), [](unsigned char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            }),
+            "invalid 64-hex revision identifier");
+}
+
+std::string shard_index_str(size_t idx) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%06zu", idx);
+    return std::string(buf);
+}
 } // namespace
 
 void Container::put_publish_job(const std::string& job_id, const std::string& json_payload) {
@@ -778,5 +844,242 @@ std::vector<std::pair<std::string, std::string>> Container::list_publish_receipt
         out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record"));
     }
     return out;
+}
+
+void Container::reload_remote_backings_locked() {
+    const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_pfx = h + "remote_backing/";
+    const std::string shd_pfx = h + "remote_backing_shard/";
+    remote_backing_count_ = journal_->keys(hdr_pfx).size();
+
+    std::map<std::array<unsigned char,32>, uint32_t> merged;
+    for (const auto& key : journal_->keys(shd_pfx)) {
+        auto raw = journal_->get(key);
+        require(raw.size() >= 12 && !std::memcmp(raw.data(), "FFRSHD01", 8),
+                "corrupt remote backing shard header");
+        uint32_t count = static_cast<uint32_t>(decode_le(raw.data() + 8, 4));
+        require(raw.size() == 12 + static_cast<size_t>(count) * 36,
+                "corrupt remote backing shard length");
+        size_t pos = 12;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::array<unsigned char,32> oid{};
+            std::memcpy(oid.data(), raw.data() + pos, 32);
+            uint32_t sz = static_cast<uint32_t>(decode_le(raw.data() + pos + 32, 4));
+            merged[oid] = sz;
+            pos += 36;
+        }
+    }
+    journal_->set_remote_backing_index(std::move(merged));
+}
+
+bool Container::prune_unreachable_remote_backings_locked(
+    const std::set<std::array<unsigned char,32>>& live_local,
+    const std::set<std::array<unsigned char,32>>& live_remote_refs,
+    const std::set<std::string>* only_revs) {
+    const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_pfx = h + "remote_backing/";
+    const std::string shd_pfx = h + "remote_backing_shard/";
+
+    auto decode_hex64 = [](const std::string& hex, std::array<unsigned char,32>& out) -> bool {
+        if (hex.size() != 64) return false;
+        auto hv = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            return -1;
+        };
+        for (size_t i = 0; i < 32; ++i) {
+            int hi = hv(hex[i * 2]);
+            int lo = hv(hex[i * 2 + 1]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = static_cast<unsigned char>((hi << 4) | lo);
+        }
+        return true;
+    };
+
+    std::vector<Mutation> deletions;
+    for (const auto& hdr_key : journal_->keys(hdr_pfx)) {
+        std::string rhex = hdr_key.substr(hdr_pfx.size());
+        if (only_revs && !only_revs->contains(rhex)) continue;
+        std::array<unsigned char,32> rev_id{};
+        if (!decode_hex64(rhex, rev_id)) continue;
+        if (live_local.contains(rev_id)) continue;
+        // During online GC, if the revision object was concurrently re-imported, keep its backing.
+        if (only_revs && journal_->has_local_object(rev_id)) continue;
+
+        auto shard_keys = journal_->keys(shd_pfx + rhex + "/");
+        bool still_referenced = false;
+        for (const auto& sk : shard_keys) {
+            auto raw = journal_->get(sk);
+            if (raw.size() < 12 || std::memcmp(raw.data(), "FFRSHD01", 8) != 0) {
+                still_referenced = true;
+                break;
+            }
+            uint32_t count = static_cast<uint32_t>(decode_le(raw.data() + 8, 4));
+            if (raw.size() != 12 + static_cast<size_t>(count) * 36) {
+                still_referenced = true;
+                break;
+            }
+            size_t pos = 12;
+            for (uint32_t i = 0; i < count; ++i) {
+                std::array<unsigned char,32> oid{};
+                std::memcpy(oid.data(), raw.data() + pos, 32);
+                if (live_remote_refs.contains(oid)) {
+                    still_referenced = true;
+                    break;
+                }
+                pos += 36;
+            }
+            if (still_referenced) break;
+        }
+        if (still_referenced) continue;
+
+        deletions.push_back({hdr_key, std::nullopt});
+        for (auto& sk : shard_keys) deletions.push_back({std::move(sk), std::nullopt});
+    }
+
+    if (deletions.empty()) return false;
+    for (size_t i = 0; i < deletions.size(); i += 1024) {
+        size_t e = std::min(i + 1024, deletions.size());
+        std::vector<Mutation> slice(
+            std::make_move_iterator(deletions.begin() + static_cast<std::ptrdiff_t>(i)),
+            std::make_move_iterator(deletions.begin() + static_cast<std::ptrdiff_t>(e)));
+        journal_->transact(journal_->sequence(), slice, true);
+    }
+    reload_remote_backings_locked();
+    return true;
+}
+
+bool Container::is_remote_backed_object_locked(const std::array<unsigned char,32>& id) const {
+    return journal_->is_remote_backed(id);
+}
+
+void Container::put_remote_backing(const std::string& revision_hex,
+                                   const std::string& metadata_json,
+                                   const std::map<std::array<unsigned char,32>, uint32_t>& deferred_objects) {
+    validate_hex64(revision_hex);
+    require(!metadata_json.empty() && metadata_json.size() <= 200 * 1024, "invalid remote backing metadata size");
+    const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_key = h + "remote_backing/" + revision_hex;
+    const std::string shd_base = h + "remote_backing_shard/" + revision_hex + "/";
+
+    std::lock_guard lock(mutex_);
+    // Overwrite retained shard keys directly and delete only obsolete shards so no root key
+    // ever appears twice in a single LevelStore::transact() batch.
+    auto old_shards = journal_->keys(shd_base);
+    std::set<std::string> written_shards;
+    std::vector<Mutation> batch;
+
+    std::string encoded_hdr = "FFRBAK01\n" + metadata_json;
+    batch.push_back({hdr_key, std::vector<unsigned char>(encoded_hdr.begin(), encoded_hdr.end())});
+
+    // Pack up to 4096 entries per shard (12 + 4096*36 = 147,468 bytes < 256 KiB).
+    constexpr size_t kPerShard = 4096;
+    std::vector<std::pair<std::array<unsigned char,32>, uint32_t>> items(deferred_objects.begin(), deferred_objects.end());
+    size_t shard_idx = 0;
+    for (size_t off = 0; off < items.size(); off += kPerShard, ++shard_idx) {
+        size_t end = std::min(off + kPerShard, items.size());
+        uint32_t cnt = static_cast<uint32_t>(end - off);
+        std::vector<unsigned char> sb(12 + static_cast<size_t>(cnt) * 36);
+        std::memcpy(sb.data(), "FFRSHD01", 8);
+        encode_le(sb.data() + 8, cnt, 4);
+        size_t pos = 12;
+        for (size_t i = off; i < end; ++i) {
+            std::memcpy(sb.data() + pos, items[i].first.data(), 32);
+            encode_le(sb.data() + pos + 32, items[i].second, 4);
+            pos += 36;
+        }
+        std::string sk = shd_base + shard_index_str(shard_idx);
+        written_shards.insert(sk);
+        batch.push_back({std::move(sk), std::move(sb)});
+    }
+    for (const auto& sk : old_shards) {
+        if (!written_shards.contains(sk)) {
+            batch.push_back({sk, std::nullopt});
+        }
+    }
+
+    // Commit in chunks bounded by BOTH mutation count (<= 1024) and cumulative payload bytes (<= 8 MiB,
+    // safely under LevelStore::transact()'s 16 MiB transaction payload limit).
+    constexpr size_t kMaxBatchMutations = 1024;
+    constexpr size_t kMaxBatchPayloadBytes = 8 * 1024 * 1024;
+    size_t i = 0;
+    while (i < batch.size()) {
+        std::vector<Mutation> slice;
+        size_t slice_bytes = 0;
+        while (i < batch.size() && slice.size() < kMaxBatchMutations) {
+            size_t mbytes = batch[i].value ? batch[i].value->size() : 0;
+            if (!slice.empty() && slice_bytes + mbytes > kMaxBatchPayloadBytes) break;
+            slice_bytes += mbytes;
+            slice.push_back(std::move(batch[i]));
+            ++i;
+        }
+        journal_->transact(journal_->sequence(), slice, true);
+    }
+    reload_remote_backings_locked();
+}
+
+void Container::remove_remote_backing(const std::string& revision_hex) {
+    validate_hex64(revision_hex);
+    const std::string h("\0forkfs-history/", 16);
+    const std::string hdr_key = h + "remote_backing/" + revision_hex;
+    const std::string shd_base = h + "remote_backing_shard/" + revision_hex + "/";
+
+    std::lock_guard lock(mutex_);
+    std::vector<Mutation> batch;
+    if (journal_->contains(hdr_key)) batch.push_back({hdr_key, std::nullopt});
+    for (const auto& sk : journal_->keys(shd_base)) batch.push_back({sk, std::nullopt});
+    if (batch.empty()) return;
+    for (size_t i = 0; i < batch.size(); i += 1024) {
+        size_t e = std::min(i + 1024, batch.size());
+        std::vector<Mutation> slice(std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(i)),
+                                    std::make_move_iterator(batch.begin() + static_cast<std::ptrdiff_t>(e)));
+        journal_->transact(journal_->sequence(), slice, true);
+    }
+    reload_remote_backings_locked();
+}
+
+std::optional<std::string> Container::get_remote_backing(const std::string& revision_hex) const {
+    validate_hex64(revision_hex);
+    const std::string key = std::string("\0forkfs-history/", 16) + "remote_backing/" + revision_hex;
+    std::lock_guard lock(mutex_);
+    if (!journal_->contains(key)) return std::nullopt;
+    auto raw = journal_->get(key);
+    std::string s(raw.begin(), raw.end());
+    require(s.size() > 9 && s.starts_with("FFRBAK01\n"), "corrupt remote backing record");
+    return s.substr(9);
+}
+
+std::vector<std::pair<std::string, std::string>> Container::list_remote_backings() const {
+    const std::string pfx = std::string("\0forkfs-history/", 16) + "remote_backing/";
+    std::lock_guard lock(mutex_);
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto& key : journal_->keys(pfx)) {
+        std::string rhex = key.substr(pfx.size());
+        auto raw = journal_->get(key);
+        std::string s(raw.begin(), raw.end());
+        require(s.size() > 9 && s.starts_with("FFRBAK01\n"), "corrupt remote backing record");
+        out.emplace_back(std::move(rhex), s.substr(9));
+    }
+    return out;
+}
+
+bool Container::has_remote_backings() const {
+    std::lock_guard lock(mutex_);
+    return remote_backing_count_ > 0;
+}
+
+bool Container::is_offline_complete() const {
+    std::lock_guard lock(mutex_);
+    return remote_backing_count_ == 0;
+}
+
+void Container::set_remote_source(std::shared_ptr<RemoteObjectSource> source) {
+    std::lock_guard lock(mutex_);
+    journal_->set_remote_source(std::move(source));
+}
+
+std::shared_ptr<RemoteObjectSource> Container::remote_source() const {
+    std::lock_guard lock(mutex_);
+    return journal_->remote_source();
 }
 }

@@ -22,7 +22,8 @@ function(forkfs_object target)
     endif()
 endfunction()
 forkfs_object(forkfs_common namespace.cpp metadata_view.cpp maintenance.cpp gc.cpp
-    revision_wire.cpp revision_service.cpp revision_http.cpp remote_revision_provider.cpp)
+    revision_wire.cpp revision_service.cpp revision_http.cpp remote_revision_provider.cpp
+    tiered_revision_service.cpp)
 forkfs_object(forkfs_cli main.cpp rpc.cpp rpc_client.cpp)
 forkfs_object(forkfs_metadata_tree_obj metadata_tree.cpp)
 forkfs_object(forkfs_journal_obj journal.cpp)
@@ -533,6 +534,19 @@ set_tests_properties(forkfs_revsvc_unit PROPERTIES TIMEOUT 120)
 add_test(NAME forkfs_revsvc_e2e COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/revsvc_e2e.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfs-revsvc>)
 set_tests_properties(forkfs_revsvc_e2e PROPERTIES TIMEOUT 120)
+
+add_executable(forkfsd_tiered_revision_test tests/tiered_revision_test.cpp
+    $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
+    $<TARGET_OBJECTS:forkfs_compaction_obj>)
+target_include_directories(forkfsd_tiered_revision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(forkfsd_tiered_revision_test PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(forkfsd_tiered_revision_test PRIVATE forkfs_metadata Threads::Threads)
+add_test(NAME forkfsd_tiered_revision COMMAND forkfsd_tiered_revision_test)
+set_tests_properties(forkfsd_tiered_revision PROPERTIES TIMEOUT 120)
+
+add_test(NAME forkfsd_tiered_mount_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/tiered_mount_e2e.py $<TARGET_FILE:forkfsd>)
+set_tests_properties(forkfsd_tiered_mount_e2e PROPERTIES TIMEOUT 120)
 
 add_test(NAME forkfsd_buffered_durability COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/buffered_durability.py $<TARGET_FILE:forkfsd>)

@@ -166,6 +166,16 @@ public:
     // while holding Container::mutex_ so concurrent online GC cannot sweep staged batches.
     size_t import_objects_pinned(const std::vector<RevPackRecord>& records, uint64_t hydration_pin_id);
 
+    // Atomically checks `candidates` under Container::mutex_, pins all currently present objects under
+    // `hydration_pin_id` (notifying active online GC's barrier), and returns the IDs not present locally.
+    std::vector<ObjectId> pin_existing_and_find_missing(const std::vector<ObjectId>& candidates,
+                                                        uint64_t hydration_pin_id);
+
+    // Atomically under Container::mutex_, reads and pins (under `hydration_pin_id`) every object
+    // in `ids` that is currently present locally, returning {found_records, missing_ids}.
+    std::pair<std::vector<RevPackRecord>, std::vector<ObjectId>>
+    read_and_pin_existing_objects(const std::vector<ObjectId>& ids, uint64_t hydration_pin_id);
+
     // Atomically imports `records`, re-checks that every ID in `required_ids` is present under
     // Container::mutex_, and if complete acquires a persistent local publish_pin for `revision_id`
     // while still holding Container::mutex_ (eliminating online-GC sweep windows).

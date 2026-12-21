@@ -408,12 +408,68 @@ std::array<unsigned char,32> Journal::root_object(const std::string& key) const 
     auto it=roots_.find(key);need(it!=roots_.end(),"object root not found");return it->second;
 }
 Bytes Journal::get_object(const Hash& id) const {
-    if(leveldb_)return leveldb_->object(id);
+    if(leveldb_) {
+        if(!has_remote_backings_.load(std::memory_order_acquire)) return leveldb_->object(id);
+        if(auto local=leveldb_->try_object(id)) return std::move(*local);
+        bool backed = false;
+        std::shared_ptr<RemoteObjectSource> src;
+        {
+            std::shared_lock lock(remote_backing_mu_);
+            backed = remote_object_sizes_.contains(id);
+            if(backed) src = remote_source_;
+        }
+        if(backed) {
+            if(src) {
+                if(auto fetched=src->fetch_object(id)) return std::move(*fetched);
+            }
+            throw std::system_error(EIO,std::generic_category(),
+                                    "REMOTE_UNAVAILABLE: remote-backed object requires active Revision Service");
+        }
+        throw std::runtime_error("object not indexed");
+    }
     need(!poisoned_,"journal requires reopen after write failure");return read_object(id);
 }
 uint64_t Journal::object_size(const Hash& id) const {
-    if(leveldb_)return leveldb_->object_size(id);
+    if(leveldb_) {
+        if(!has_remote_backings_.load(std::memory_order_acquire)) return leveldb_->object_size(id);
+        if(auto sz=leveldb_->try_object_size(id)) return *sz;
+        if(auto sz=remote_object_size(id)) return *sz;
+        throw std::runtime_error("object not indexed");
+    }
     need(!poisoned_,"journal requires reopen after write failure");return read_object(id).size();
+}
+bool Journal::has_local_object(const Hash& id) const {
+    if(leveldb_) return leveldb_->has_object(id);
+    need(!poisoned_,"journal requires reopen after write failure");
+    return objects_.contains(id);
+}
+bool Journal::is_remote_backed(const Hash& id) const {
+    if(!has_remote_backings_.load(std::memory_order_acquire)) return false;
+    std::shared_lock lock(remote_backing_mu_);
+    return remote_object_sizes_.contains(id);
+}
+std::optional<uint32_t> Journal::remote_object_size(const Hash& id) const {
+    if(!has_remote_backings_.load(std::memory_order_acquire)) return std::nullopt;
+    std::shared_lock lock(remote_backing_mu_);
+    auto it=remote_object_sizes_.find(id);
+    if(it==remote_object_sizes_.end()) return std::nullopt;
+    return it->second;
+}
+std::set<std::array<unsigned char,32>> Journal::snapshot_remote_backed_ids() const {
+    std::set<Hash> out;
+    if(!has_remote_backings_.load(std::memory_order_acquire)) return out;
+    std::shared_lock lock(remote_backing_mu_);
+    for(const auto& [oid, _] : remote_object_sizes_) out.insert(oid);
+    return out;
+}
+void Journal::set_remote_backing_index(std::map<Hash, uint32_t> sizes) {
+    std::unique_lock lock(remote_backing_mu_);
+    remote_object_sizes_=std::move(sizes);
+    has_remote_backings_.store(!remote_object_sizes_.empty(), std::memory_order_release);
+}
+void Journal::set_remote_source(std::shared_ptr<RemoteObjectSource> source) {
+    std::unique_lock lock(remote_backing_mu_);
+    remote_source_=std::move(source);
 }
 bool Journal::requires_reopen() const {return leveldb_?leveldb_->requires_reopen():poisoned_;}
 bool Journal::contains(const std::string& key) const {
