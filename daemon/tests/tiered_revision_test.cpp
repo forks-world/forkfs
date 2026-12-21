@@ -650,6 +650,33 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                   "lazy pull with trailing-slash matching endpoint accepted while attached");
         }
 
+        // 3g. Hydrating with a failing optional --fork (existing World "main") MUST still refresh
+        //     the attached service and release stale remote pins!
+        {
+            check(!bc.list_remote_backings().empty(), "bc has active remote backing before hydration");
+            check(tiered_rec->stats().active_pins >= 1, "attached service holds active remote pin before hydration");
+            int rel_before_hyd = pins_released.load();
+
+            RemoteRevisionProvider hyd_remote(cfg);
+            LocalRevisionProvider hyd_local(bc);
+            PullOptions hyd_opts;
+            hyd_opts.ref_or_revision = rev_hex_encode(hyd_local.resolve_revision_selector("bo-v2-slash-ok"));
+            hyd_opts.by_id = true;
+            hyd_opts.local_revision_name = "bo-v2-hyd-forkfail";
+            hyd_opts.fork_world_name = "main"; // already exists!
+            bool hyd_fork_threw = false;
+            try {
+                (void)hyd_remote.pull_revision(hyd_local, hyd_opts);
+            } catch (const std::exception&) {
+                hyd_fork_threw = true;
+            }
+            check(hyd_fork_threw, "pull_revision with existing fork_world_name throws");
+            check(bc.list_remote_backings().empty() && bc.is_offline_complete(),
+                  "hydration cleared remote backings despite optional fork failure");
+            check(tiered_rec->stats().active_pins == 0 && pins_released.load() >= rel_before_hyd + 1,
+                  "attached service refreshed and released stale remote pin even when hydration fork threw");
+        }
+
         tiered_rec->detach();
     }
 

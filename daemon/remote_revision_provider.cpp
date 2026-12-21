@@ -2247,9 +2247,14 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
         throw;
     }
 
-    // Clear any deferred lazy remote backings for fully hydrated revisions so offline_complete becomes true.
+    // Clear any deferred lazy remote backings for fully hydrated revisions so offline_complete becomes true,
+    // and refresh any attached RemoteObjectSource BEFORE the optional fork so stale remote pins are
+    // released even if Namespace::fork() throws (e.g., target World already exists).
     for (const auto& rev_id : verified_chain) {
         local.container().remove_remote_backing(rev_hex_encode(rev_id));
+    }
+    if (auto attached = local.container().remote_source()) {
+        attached->refresh_backings();
     }
 
     // 6. Optional: fork a writable World directly from the newly hydrated revision
@@ -3661,11 +3666,7 @@ std::string run_remote_revision_command(Container& container,
         return json;
     }
     LocalRevisionProvider local(container);
-    auto json = remote.pull_revision(local, opts).to_json();
-    if (auto attached = container.remote_source()) {
-        attached->refresh_backings();
-    }
-    return json;
+    return remote.pull_revision(local, opts).to_json();
 }
 
 } // namespace forkfs
