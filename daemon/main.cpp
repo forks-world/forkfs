@@ -29,7 +29,7 @@ void stop(int) { stopping = 1; }
 }
 struct Socket {
     int fd = -1;
-    std::string path;
+    forkfs::String path;
     dev_t dev{};
     ino_t ino{};
     ~Socket() {
@@ -39,7 +39,7 @@ struct Socket {
             st.st_dev == dev && st.st_ino == ino) unlink(path.c_str());
     }
 };
-uint64_t file_number(const std::string& text,int base=10) {
+uint64_t file_number(const forkfs::String& text,int base=10) {
     uint64_t value=0;auto parsed=std::from_chars(text.data(),text.data()+text.size(),value,base);
     if(parsed.ec!=std::errc{} || parsed.ptr!=text.data()+text.size())throw std::runtime_error("invalid file offset/count");
     return value;
@@ -80,10 +80,10 @@ std::vector<forkfs::Mutation> load_batch(const char* path) {
     if(pos!=b.size()) throw std::runtime_error("trailing batch input bytes");
     return result;
 }
-void serve(forkfs::Container& container, const std::string& path,bool rpc=false) {
+void serve(forkfs::Container& container, const forkfs::String& path,bool rpc=false) {
     // Use a private, pre-created runtime directory. Never unlink an existing
     // socket: it may be the control endpoint of a live service.
-    auto parent = std::filesystem::path(path).parent_path();
+    auto parent = std::filesystem::path(std::string_view(path)).parent_path();
     struct stat st{};
     if (parent.empty() || lstat(parent.c_str(), &st) < 0 || !S_ISDIR(st.st_mode) ||
         st.st_uid != geteuid() || (st.st_mode & 077) != 0)
@@ -138,7 +138,7 @@ void serve(forkfs::Container& container, const std::string& path,bool rpc=false)
 }
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string(argv[1]) == "--help") {
+        if (argc == 2 && forkfs::String(argv[1]) == "--help") {
             std::cout << "forkfsd init REPOSITORY_DIRECTORY\nforkfsd check CONTAINER\n"
                          "forkfsd serve CONTAINER --socket PATH [--rpc] [--buffered] [--flush-ms MS]\n"
                          "forkfsd request SOCKET COMMAND [ARGS...]\n"
@@ -239,10 +239,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc < 3) throw std::runtime_error("use forkfsd --help");
-        std::string command = argv[1];
+        forkfs::String command = argv[1];
         if(command=="request") {
             if(argc<4)throw std::runtime_error("request requires socket and command");
-            std::vector<std::string> fields(argv+3,argv+argc);
+            std::vector<forkfs::String> fields(argv+3,argv+argc);
             if(fields[0]=="fs-write" || fields[0]=="fs-save" || fields[0]=="fs-write-at" || fields[0]=="fs-append" || fields[0]=="fs-hwrite" || fields[0]=="fs-hwriteback" || fields[0]=="fs-happend" || fields[0]=="fs-hwrite-next" || fields[0]=="fs-xattr-set" || fields[0]=="fs-hxattr-set" || fields[0]=="inode-xattr-set") {
                 size_t index=(fields[0]=="fs-xattr-set" || fields[0]=="fs-hxattr-set" || fields[0]=="inode-xattr-set")?4:(fields[0]=="fs-write-at" || fields[0]=="fs-hwrite" || fields[0]=="fs-hwriteback")?3:2;
                 if(fields.size()!=index+1 && fields.size()!=index+3 && fields.size()!=index+5)throw std::runtime_error("write command requires input file");
@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
         }
         if (forkfs::is_remote_revision_command(command)) {
             forkfs::Container container(argv[2]);
-            std::vector<std::string> remote_args;
+            std::vector<forkfs::String> remote_args;
             remote_args.reserve(static_cast<size_t>(argc - 2));
             remote_args.push_back(command);
             for (int i = 3; i < argc; ++i) remote_args.emplace_back(argv[i]);
@@ -263,9 +263,9 @@ int main(int argc, char** argv) {
             if (!std::cout) throw std::runtime_error("cannot write remote revision output");
             return 0;
         }
-        std::string view="main";bool revision_view=false;
+        forkfs::String view="main";bool revision_view=false;
         int base_argc=4;
-        if((command=="fs-mkfifo" || command=="fs-mksocket") && argc>=5 && std::string(argv[4])!="--world" && std::string(argv[4])!="--revision")base_argc=5;
+        if((command=="fs-mkfifo" || command=="fs-mksocket") && argc>=5 && forkfs::String(argv[4])!="--world" && forkfs::String(argv[4])!="--revision")base_argc=5;
         if(command=="fs-init" || command=="fs-check" || command=="fs-worlds" || command=="fs-revisions" || command=="fs-compact" || command=="fs-layout" || command=="fs-volume-name")base_argc=3;
         if(command=="fs-write" || command=="fs-save" || command=="fs-clone-file" || command=="fs-link" || command=="fs-rename" || command=="fs-rename-excl" || command=="fs-exchange" || command=="fs-fork" || command=="fs-restore" || command=="fs-append" || command=="fs-truncate" || command=="fs-symlink" || command=="fs-lchmod" || command=="fs-chmod" || command=="fs-setmtime")base_argc=5;
         if(command=="fs-setflags" || command=="fs-lsetflags")base_argc=5;
@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
         if(command=="fs-xattr-set")base_argc=7;
         if(command=="fs-settimes" || command=="fs-lsettimes")base_argc=7;
         if(command!="fs-diff" && command!="fs-history" && command!="fs-drop-world" && command!="fs-forget-revision" && command.starts_with("fs-") && argc==base_argc+2) {
-            std::string selector=argv[argc-2];
+            forkfs::String selector=argv[argc-2];
             if(selector=="--world" || selector=="--revision") {
                 view=argv[argc-1];revision_view=selector=="--revision";argc-=2;
             }
@@ -354,8 +354,8 @@ int main(int argc, char** argv) {
             else if(command=="fs-init" && argc==3) fs.initialize();
             else if(command=="fs-check" && argc==3) {container.verify();fs.verify();}
             else if((command=="fs-settimes" || command=="fs-lsettimes") && argc==7) {
-                forkfs::Namespace::Attributes a;if(std::string(argv[4])!="-")a.accessed_ns=file_number(argv[4]);
-                if(std::string(argv[5])!="-")a.modified_ns=file_number(argv[5]);if(std::string(argv[6])!="-")a.birth_ns=file_number(argv[6]);if(command=="fs-lsettimes")fs.set_link_attributes(argv[3],a);else fs.set_attributes(argv[3],a);
+                forkfs::Namespace::Attributes a;if(forkfs::String(argv[4])!="-")a.accessed_ns=file_number(argv[4]);
+                if(forkfs::String(argv[5])!="-")a.modified_ns=file_number(argv[5]);if(forkfs::String(argv[6])!="-")a.birth_ns=file_number(argv[6]);if(command=="fs-lsettimes")fs.set_link_attributes(argv[3],a);else fs.set_attributes(argv[3],a);
             }
             else if((command=="fs-setflags" || command=="fs-lsetflags") && argc==5) {
                 auto flags=file_number(argv[4]);if(flags>UINT32_MAX || (flags&~uint64_t(forkfs::supported_file_flags)))throw std::runtime_error("unsupported file flags");
@@ -411,20 +411,20 @@ int main(int argc, char** argv) {
                 return 0;
             } else throw std::runtime_error("invalid filesystem command arguments");
             std::cout<<container.status();
-        } else if (command == "serve" && argc >= 5 && std::string(argv[3]) == "--socket") {
+        } else if (command == "serve" && argc >= 5 && forkfs::String(argv[3]) == "--socket") {
             bool use_rpc = false;
             bool buffered = false;
             uint32_t flush_ms = 50;
-            std::string remote_name;
-            std::string endpoint;
-            std::string repo_id;
-            std::string token;
-            std::string ca_cert_path;
-            std::string client_cert_path;
-            std::string client_key_path;
+            forkfs::String remote_name;
+            forkfs::String endpoint;
+            forkfs::String repo_id;
+            forkfs::String token;
+            forkfs::String ca_cert_path;
+            forkfs::String client_cert_path;
+            forkfs::String client_key_path;
             size_t read_cache_bytes = 64 * 1024 * 1024;
             for (int i = 5; i < argc; ++i) {
-                std::string arg = argv[i];
+                forkfs::String arg = argv[i];
                 if (arg == "--rpc") { use_rpc = true; }
                 else if (arg == "--buffered") { buffered = true; }
                 else if (arg == "--flush-ms" && i + 1 < argc) {
@@ -456,7 +456,7 @@ int main(int argc, char** argv) {
                     if (!end || *end != '\0' || v < 65536) throw std::runtime_error("invalid --read-cache-bytes value");
                     read_cache_bytes = static_cast<size_t>(v);
                 } else {
-                    throw std::runtime_error("invalid serve option: " + arg);
+                    throw std::runtime_error(("invalid serve option: " + arg).c_str());
                 }
             }
             umask(0077);
@@ -475,7 +475,7 @@ int main(int argc, char** argv) {
             }
             if (!remote_name.empty()) {
                 auto prof = container.get_remote(remote_name);
-                if (!prof) throw std::runtime_error("remote not found: " + remote_name);
+                if (!prof) throw std::runtime_error(("remote not found: " + remote_name).c_str());
                 endpoint = prof->endpoint;
                 if (repo_id.empty()) repo_id = prof->repository_id;
             }

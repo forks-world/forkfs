@@ -34,20 +34,20 @@ void print_usage() {
               << "  --help                         Show this help\n";
 }
 
-bool parse_host_port(const std::string& spec, std::string& host, uint16_t& port) {
+bool parse_host_port(const forkfs::String& spec, forkfs::String& host, uint16_t& port) {
     if (spec.empty()) return false;
-    size_t colon = std::string::npos;
+    size_t colon = forkfs::String::npos;
     if (spec.front() == '[') {
         size_t close = spec.find(']');
-        if (close == std::string::npos || close + 1 >= spec.size() || spec[close + 1] != ':') return false;
+        if (close == forkfs::String::npos || close + 1 >= spec.size() || spec[close + 1] != ':') return false;
         host = spec.substr(1, close - 1);
         colon = close + 1;
     } else {
         colon = spec.rfind(':');
-        if (colon == std::string::npos) return false;
+        if (colon == forkfs::String::npos) return false;
         host = spec.substr(0, colon);
     }
-    std::string pstr = spec.substr(colon + 1);
+    forkfs::String pstr = spec.substr(colon + 1);
     auto p = forkfs::rev_parse_u64_string(pstr);
     if (!p || *p > 65535) return false;
     port = static_cast<uint16_t>(*p);
@@ -63,25 +63,25 @@ int main(int argc, char** argv) {
         srv_cfg.bind_host = "127.0.0.1";
         srv_cfg.bind_port = 8080;
         forkfs::revsvc::AuthManager auth;
-        std::string audit_log_path;
-        std::string ready_file;
+        forkfs::String audit_log_path;
+        forkfs::String ready_file;
         bool allow_anon = false;
 
         for (int i = 1; i < argc; ++i) {
-            std::string arg = argv[i];
-            auto need_val = [&](const char* flag) -> std::string {
-                if (i + 1 >= argc) throw std::invalid_argument(std::string(flag) + " requires a value");
+            forkfs::String arg = argv[i];
+            auto need_val = [&](const char* flag) -> forkfs::String {
+                if (i + 1 >= argc) throw std::invalid_argument((forkfs::String(flag) + " requires a value").c_str());
                 return argv[++i];
             };
             if (arg == "--help" || arg == "-h") {
                 print_usage();
                 return 0;
             } else if (arg == "--data-dir") {
-                store_cfg.data_dir = need_val("--data-dir");
+                store_cfg.data_dir = std::string_view(need_val("--data-dir"));
             } else if (arg == "--listen") {
-                std::string spec = need_val("--listen");
+                forkfs::String spec = need_val("--listen");
                 if (!parse_host_port(spec, srv_cfg.bind_host, srv_cfg.bind_port)) {
-                    throw std::invalid_argument("invalid --listen address: " + spec);
+                    throw std::invalid_argument(("invalid --listen address: " + spec).c_str());
                 }
             } else if (arg == "--token") {
                 auth.add_token_spec(need_val("--token"));
@@ -100,7 +100,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--ready-file") {
                 ready_file = need_val("--ready-file");
             } else {
-                throw std::invalid_argument("unknown argument: " + arg);
+                throw std::invalid_argument(("unknown argument: " + arg).c_str());
             }
         }
 
@@ -122,9 +122,9 @@ int main(int argc, char** argv) {
         forkfs::revsvc::RevSvcServer server(std::move(srv_cfg), store, auth, audit);
         server.start();
 
-        std::string url = server.listen_url();
+        forkfs::String url = server.listen_url();
         if (!ready_file.empty()) {
-            std::filesystem::path rp(ready_file);
+            std::filesystem::path rp{std::string_view(ready_file)};
             std::filesystem::path tmp = rp;
             tmp += ".tmp";
             {

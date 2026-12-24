@@ -7,24 +7,24 @@
 using forkfs::Container;using forkfs::Namespace;using forkfs::Journal;
 using Bytes=std::vector<unsigned char>;
 static constexpr uint64_t chunks=5120,chunk=65536,dense_size=chunks*chunk;
-static const std::string history("\0forkfs-history/",16),prefix("\0forkfs/",8);
+static const forkfs::String history("\0forkfs-history/",16),prefix("\0forkfs/",8);
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("chunk retirement check failed at line "+std::to_string(line));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
-static uint64_t number(const std::string& json,const std::string& key){auto at=json.find("\""+key+"\":");check(at!=json.npos);return std::stoull(json.substr(at+key.size()+3));}
-static std::string hex(const std::array<unsigned char,32>& id){std::string result;const char* h="0123456789abcdef";for(auto c:id){result+=h[c>>4];result+=h[c&15];}return result;}
+static uint64_t number(const forkfs::String& json,const forkfs::String& key){auto at=json.find("\""+key+"\":");check(at!=json.npos);return std::stoull(std::string(json.substr(at+key.size()+3)));}
+static forkfs::String hex(const std::array<unsigned char,32>& id){forkfs::String result;const char* h="0123456789abcdef";for(auto c:id){result+=h[c>>4];result+=h[c&15];}return result;}
 static void put64(Bytes& b,size_t at,uint64_t value){for(unsigned i=0;i<8;++i)b[at+i]=static_cast<unsigned char>(value>>(8*i));}
 static void put32(Bytes& b,size_t at,uint32_t value){for(unsigned i=0;i<4;++i)b[at+i]=static_cast<unsigned char>(value>>(8*i));}
 static Bytes flat_inode(uint32_t mode,uint64_t size,bool xattrs=false){
     Bytes b(64);memcpy(b.data(),"FFINOD02",8);put32(b,8,1);put32(b,12,mode|(xattrs?0x80000000U:0));
     put64(b,16,1);put64(b,24,size);put64(b,32,1);put64(b,40,1);put64(b,48,1);put64(b,56,1);return b;
 }
-static std::string suffix(uint64_t index){auto n=std::to_string(index);return index<1024?std::string(4-n.size(),'0')+n:"x"+std::string(8-n.size(),'0')+n;}
+static forkfs::String suffix(uint64_t index){auto n=forkfs::to_string(index);return index<1024?forkfs::String(4-n.size(),'0')+n:"x"+forkfs::String(8-n.size(),'0')+n;}
 // Publish a small, independently encoded main namespace in the old flat-key
 // layout. In particular, do not create the history/world/main root.
-static std::string flat_retirement_fixture(const std::string& path){
-    Container::create(path);std::string root;
+static forkfs::String flat_retirement_fixture(const forkfs::String& path){
+    Container::create(path);forkfs::String root;
     {Container store(path);Namespace fs(store);fs.initialize();root=fs.stat("/").id;}
-    const auto victim=std::string(32,'a'),replacement=std::string(32,'b');
+    const auto victim=forkfs::String(32,'a'),replacement=forkfs::String(32,'b');
     Journal journal(path);check(!journal.contains(history+"world/main"));
     auto root_inode=journal.get(prefix+"inode/"+root);put64(root_inode,16,2);put64(root_inode,40,2);
     std::vector<forkfs::Mutation> batch{
@@ -41,7 +41,7 @@ static std::string flat_retirement_fixture(const std::string& path){
     };
     journal.transact(journal.sequence(),batch);return victim;
 }
-static void flat_retirement(const std::string& path,bool replace){
+static void flat_retirement(const forkfs::String& path,bool replace){
     auto victim=flat_retirement_fixture(path);auto orphan=history+"orphan/main/"+victim+"/";
     {
         Container store(path);Namespace fs(store);auto before=store.status();auto handle=fs.open("/victim",Namespace::Access::ReadWrite);
@@ -69,12 +69,12 @@ static void flat_retirement(const std::string& path,bool replace){
 // Construct a valid dense file with independently encoded records. Stage
 // immutable objects in bounded batches, then publish one World head. Reusing
 // identical nonzero chunk objects keeps this 320 MiB logical fixture small.
-static void fixture(const std::string& path){
-    Container::create(path);std::string id;
+static void fixture(const forkfs::String& path){
+    Container::create(path);forkfs::String id;
     {Container store(path);Namespace fs(store);fs.initialize();fs.write("/dense",{});fs.write("/other",Bytes{'S'});
         fs.set_xattr("/dense","user.marker",Bytes{'X'});id=fs.stat("/dense").id;}
     {Journal j(path);forkfs::NamespaceView view(j,"main");forkfs::NamespaceView::Changes delta;
-        std::map<std::string,Bytes> objects;
+        std::map<forkfs::String,Bytes> objects;
         auto add=[&](Bytes b){auto hash=Journal::object_id(b);objects.emplace(history+"object/"+hex(hash),std::move(b));return hash;};
         auto inode=view.get(prefix+"inode/"+id);memcpy(inode.data(),"FFINOD03",8);inode[8]=4;put64(inode,24,dense_size);
         delta[prefix+"inode/"+id]=add(inode);delta[prefix+"content/"+id]=std::nullopt;auto data=add(Bytes(chunk,0x5a));
@@ -87,7 +87,7 @@ static void fixture(const std::string& path){
     }
     {Container store(path);Namespace fs(store);fs.verify();fs.snapshot("base");}
 }
-static void inspect(const std::string& path){
+static void inspect(const forkfs::String& path){
     Journal j(path);auto fields=j.keys(history+"orphan/main/");
     if(fields.empty()){std::cout<<"{\"roots\":0}\n";return;}
     check(fields.size()==2);auto pre=fields.front().substr(0,fields.front().rfind('/')+1);auto inode=j.get(pre+"inode");
@@ -96,7 +96,7 @@ static void inspect(const std::string& path){
     auto bytes=retained.get(prefix+"chunk/"+id+"/0000");
     std::cout<<"{\"roots\":2,\"size\":"<<size<<",\"first\":"<<unsigned(bytes[0])<<"}\n";
 }
-static void crash(const std::string& path,const std::string& action,const char* stage){
+static void crash(const forkfs::String& path,const forkfs::String& action,const char* stage){
     unsetenv("FORKFS_TEST_CRASH");Container store(path);Namespace fs(store);auto fd=fs.open("/dense",Namespace::Access::ReadWrite);
     if(action.starts_with("orphan-") || action=="last-close")fs.remove("/dense",false);
     setenv("FORKFS_TEST_CRASH",stage,1);
@@ -109,10 +109,10 @@ static void crash(const std::string& path,const std::string& action,const char* 
     throw std::runtime_error("fault injection did not terminate operation");
 }
 int main(int argc,char** argv){
-    if(argc==3 && std::string(argv[1])=="--fixture"){fixture(argv[2]);return 0;}
-    if(argc==3 && std::string(argv[1])=="--inspect"){inspect(argv[2]);return 0;}
+    if(argc==3 && forkfs::String(argv[1])=="--fixture"){fixture(argv[2]);return 0;}
+    if(argc==3 && forkfs::String(argv[1])=="--inspect"){inspect(argv[2]);return 0;}
     if(argc==4){crash(argv[1],argv[2],argv[3]);return 1;}
-    char pattern[]="/tmp/ff-io-retire-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=std::string(tmp)+"/db";
+    char pattern[]="/tmp/ff-io-retire-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=forkfs::String(tmp)+"/db";
     try{
         flat_retirement(path+"-flat-unlink",false);flat_retirement(path+"-flat-replace",true);
         fixture(path);
@@ -142,7 +142,7 @@ int main(int argc,char** argv){
         // Independently encode stale flat orphan roots from older daemons.
         // Startup must still recognize and release both inline/chunked layouts.
         {Journal j(path);std::vector<forkfs::Mutation> batch;
-            for(unsigned kind=0;kind<2;++kind){auto id=std::string(32,kind?'f':'e');auto pre=history+"orphan/main/"+id+"/";
+            for(unsigned kind=0;kind<2;++kind){auto id=forkfs::String(32,kind?'f':'e');auto pre=history+"orphan/main/"+id+"/";
                 Bytes inode(64);memcpy(inode.data(),"FFINOD02",8);inode[8]=kind?4:1;put64(inode,24,kind?1024*1024:6);
                 batch.push_back({pre+"inode",inode});batch.push_back({pre+(kind?"chunk/0001":"content"),Bytes{'l','e','g','a','c','y'}});
                 batch.push_back({pre+"xattr/user.legacy",Bytes{'X'}});

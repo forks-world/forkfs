@@ -3,9 +3,9 @@
 
 namespace forkfs {
 namespace {
-const std::string history("\0forkfs-history/",16);
+const forkfs::String history("\0forkfs-history/",16);
 }
-void Container::schedule_compaction_locked(const std::string& world) {
+void Container::schedule_compaction_locked(const forkfs::String& world) {
     if(compaction_running_ && !compaction_stop_ && compaction_pending_.insert(world).second) {
         try {compaction_queue_.push_back(world);}
         catch(...){compaction_pending_.erase(world);throw;}
@@ -15,7 +15,7 @@ void Container::schedule_compaction_locked(const std::string& world) {
 void Container::start_compaction() {
     std::lock_guard lifecycle(compaction_lifecycle_mutex_);
     std::lock_guard lock(mutex_);if(compaction_running_ || journal_->is_leveldb())return;
-    std::vector<std::string> due;
+    std::vector<forkfs::String> due;
     for(const auto& key:journal_->keys(history+"world/")) {
         auto name=key.substr((history+"world/").size());
         NamespaceView view(*journal_,name,false,false);
@@ -40,14 +40,14 @@ bool Container::wait_compaction(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
     return compaction_cv_.wait_for(lock,timeout,[&]{return !compaction_active_ && compaction_queue_.empty();});
 }
-std::string Container::compaction_error() const {std::lock_guard lock(mutex_);return compaction_error_;}
+forkfs::String Container::compaction_error() const {std::lock_guard lock(mutex_);return compaction_error_;}
 void Container::compaction_loop() {
     std::unique_lock lock(mutex_);
     while(true) {
         compaction_cv_.wait(lock,[&]{return compaction_stop_ || !compaction_queue_.empty();});
         if(compaction_stop_)break;
         auto world=std::move(compaction_queue_.front());compaction_queue_.pop_front();compaction_pending_.erase(world);
-        compaction_active_=true;lock.unlock();bool installed=false;std::string error;
+        compaction_active_=true;lock.unlock();bool installed=false;forkfs::String error;
         try {
             Compaction task(*this,world);task.prepare();task.build();installed=task.install();
             if(installed && task.output_runs()>=NamespaceView::hard_run_limit)

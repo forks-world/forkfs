@@ -6,7 +6,7 @@ using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("symlink handle check failed at line "+std::to_string(line));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
 int main(){
-    char pattern[]="/tmp/ff-linkhandle-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=std::string(tmp)+"/db";
+    char pattern[]="/tmp/ff-linkhandle-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=forkfs::String(tmp)+"/db";
     try{
         Container::create(path);
         {

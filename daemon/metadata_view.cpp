@@ -9,7 +9,7 @@ namespace forkfs {
 namespace {
 using Bytes=NamespaceView::Bytes;
 using Id=NamespaceView::ObjectId;
-const std::string prefix("\0forkfs/",8),history("\0forkfs-history/",16);
+const forkfs::String prefix("\0forkfs/",8),history("\0forkfs-history/",16);
 void need(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 uint32_t u32(const Bytes& b,size_t at) {
     need(at<=b.size() && b.size()-at>=4,"truncated metadata integer");
@@ -20,21 +20,21 @@ void put32(Bytes& b,size_t at,uint32_t n) {
 }
 bool magic(const Bytes& b,const char* text) {return b.size()>=12 && !memcmp(b.data(),text,8);}
 }
-void NamespaceView::valid_name(const std::string& name) {
+void NamespaceView::valid_name(const forkfs::String& name) {
     need(!name.empty() && name.size()<=64 && name!="." && name!=".." &&
         std::all_of(name.begin(),name.end(),[](unsigned char c){
             return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.';
         }),"invalid World/revision name");
 }
 NamespaceView::~NamespaceView()=default;
-uint64_t NamespaceView::allocated_bytes(const std::string& prefix,AllocationCache& cache) const {
+uint64_t NamespaceView::allocated_bytes(const forkfs::String& prefix,AllocationCache& cache) const {
     if(tree_)return tree_->allocated_bytes(prefix,cache);
     uint64_t result=0;for(const auto& key:keys(prefix)) {
         auto length=journal_.object_size(*reference(key));auto rounded=((length+511)/512)*512;
         need(rounded<=UINT64_MAX-result,"allocation size overflow");result+=rounded;
     }return result;
 }
-NamespaceView::NamespaceView(const Journal& journal,const std::string& name,bool revision,bool validate_root,
+NamespaceView::NamespaceView(const Journal& journal,const forkfs::String& name,bool revision,bool validate_root,
                              MetadataNodeCache* shared_nodes):journal_(journal) {
     valid_name(name);
     legacy_=name=="main" && !revision && !journal.contains(history+"world/main");
@@ -81,12 +81,12 @@ const NamespaceView::Changes& NamespaceView::run(const Id& id) const {
 NamespaceView::Changes NamespaceView::decode_run(const Bytes& b) {
     bool full=magic(b,"FFMAN001");need(full || magic(b,"FFRUN001"),"unsupported sorted run");
     auto count=u32(b,8);need(count>0 && count<=(b.size()-12)/(full?44:48),"invalid sorted run count");
-    Changes result;size_t at=12;std::string previous;
+    Changes result;size_t at=12;forkfs::String previous;
     for(uint32_t i=0;i<count;++i) {
         uint32_t op=full?1:u32(b,at);if(!full)at+=4;
         auto n=u32(b,at);at+=4;
         need((op==1 || op==2) && n>=8 && n<=1024 && b.size()-at>=uint64_t(n)+32,"invalid run entry");
-        std::string key(b.begin()+at,b.begin()+at+n);at+=n;
+        forkfs::String key(b.begin()+at,b.begin()+at+n);at+=n;
         Id target{};std::copy_n(b.data()+at,32,target.begin());at+=32;
         need(key.starts_with(prefix) && (i==0 || previous<key),"unordered run keys");previous=key;
         if(op==1){need(target!=Id{},"zero PUT reference");result.emplace(key,target);}
@@ -95,7 +95,7 @@ NamespaceView::Changes NamespaceView::decode_run(const Bytes& b) {
     need(at==b.size(),"unexpected sorted run suffix");
     return result;
 }
-std::optional<Id> NamespaceView::lookup(const std::string& key) const {
+std::optional<Id> NamespaceView::lookup(const forkfs::String& key) const {
     if(candidate_){
         auto it=candidate_->find(key);
         return it==candidate_->end()?std::nullopt:std::optional<Id>(it->second);
@@ -105,13 +105,13 @@ std::optional<Id> NamespaceView::lookup(const std::string& key) const {
     for(const auto& id:runs_) {const auto& entries=run(id);auto it=entries.find(key);if(it!=entries.end())return it->second;}
     return std::nullopt;
 }
-bool NamespaceView::contains(const std::string& key) const {
+bool NamespaceView::contains(const forkfs::String& key) const {
     const auto allocations=prefix+"allocated/";
     if(key.starts_with(allocations) &&
        (journal_.contains(key) || journal_.contains(history+"allocated/"+key.substr(allocations.size()))))return true;
     return lookup(key).has_value();
 }
-uint64_t NamespaceView::value_size(const std::string& key) const {
+uint64_t NamespaceView::value_size(const forkfs::String& key) const {
     auto id=lookup(key);need(id.has_value(),"namespace key not found");
     return object_size(*id);
 }
@@ -119,20 +119,20 @@ uint64_t NamespaceView::object_size(const ObjectId& id) const {
     if(pending_)if(auto it=pending_->find(id);it!=pending_->end())return it->second.size();
     return journal_.object_size(id);
 }
-Bytes NamespaceView::get(const std::string& key) const {
+Bytes NamespaceView::get(const forkfs::String& key) const {
     auto value=get_if_present(key);
     need(value.has_value(),"namespace key not found");
     return std::move(*value);
 }
-std::optional<NamespaceView::Bytes> NamespaceView::get_if_present(const std::string& key) const {
+std::optional<NamespaceView::Bytes> NamespaceView::get_if_present(const forkfs::String& key) const {
     auto id=lookup(key);
     if(!id)return std::nullopt;
     if(pending_)if(auto it=pending_->find(*id);it!=pending_->end())return it->second;
     return journal_.get_object(*id);
 }
-std::vector<std::string> NamespaceView::keys(const std::string& key_prefix) const {
+std::vector<forkfs::String> NamespaceView::keys(const forkfs::String& key_prefix) const {
     if(candidate_){
-        std::vector<std::string> result;
+        std::vector<forkfs::String> result;
         for(auto it=candidate_->lower_bound(key_prefix);it!=candidate_->end() && it->first.starts_with(key_prefix);++it)
             result.push_back(it->first);
         return result;
@@ -146,9 +146,9 @@ std::vector<std::string> NamespaceView::keys(const std::string& key_prefix) cons
         for(auto it=entries.lower_bound(key_prefix);it!=entries.end() && it->first.starts_with(key_prefix);++it)
             selected.emplace(it->first,it->second);
     }
-    std::vector<std::string> result;for(const auto& [key,id]:selected)if(id)result.push_back(key);return result;
+    std::vector<forkfs::String> result;for(const auto& [key,id]:selected)if(id)result.push_back(key);return result;
 }
-std::vector<std::string> NamespaceView::page(const std::string& prefix,const std::string& after,size_t limit) const {
+std::vector<forkfs::String> NamespaceView::page(const forkfs::String& prefix,const forkfs::String& after,size_t limit) const {
     if(tree_)return tree_->page(prefix,after,limit);
     // Historical flat/sorted-run views have no tree cursor. Keep their read
     // compatibility; active LevelDB views still use bounded tree traversal.
@@ -156,11 +156,11 @@ std::vector<std::string> NamespaceView::page(const std::string& prefix,const std
     auto all=keys(prefix);auto begin=std::upper_bound(all.begin(),all.end(),after);
     return {begin,begin+std::min<size_t>(limit,all.end()-begin)};
 }
-std::vector<std::pair<std::string,NamespaceView::ObjectId>> NamespaceView::page_references(
-    const std::string& prefix,const std::string& after,size_t limit) const {
+std::vector<std::pair<forkfs::String,NamespaceView::ObjectId>> NamespaceView::page_references(
+    const forkfs::String& prefix,const forkfs::String& after,size_t limit) const {
     if(tree_)return tree_->page_references(prefix,after,limit);
     auto keys=page(prefix,after,limit);
-    std::vector<std::pair<std::string,ObjectId>> result;
+    std::vector<std::pair<forkfs::String,ObjectId>> result;
     result.reserve(keys.size());
     for(auto& key:keys){
         auto id=lookup(key);

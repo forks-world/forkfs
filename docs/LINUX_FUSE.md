@@ -12,7 +12,7 @@ Install `libfuse3` development headers and `fusermount3` (`fuse3-devel` on Fedor
 `libfuse3-dev fuse3` on Ubuntu/Debian), plus OpenSSL development headers for `forkfsd`:
 
 ```sh
-git submodule update --init third_party/leveldb
+git submodule update --init third_party/leveldb third_party/smallstring third_party/fmt
 cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release -DWFS_FUSE=ON
 cmake --build build/Release --parallel 4
 ctest --test-dir build/Release --output-on-failure --no-tests=error

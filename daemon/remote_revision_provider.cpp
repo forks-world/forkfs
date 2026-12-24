@@ -20,8 +20,8 @@
 namespace forkfs {
 namespace {
 
-std::string bytes_to_str(const Bytes& b) {
-    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+forkfs::String bytes_to_str(const Bytes& b) {
+    return forkfs::String(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
 Bytes str_to_bytes(std::string_view s) {
@@ -29,7 +29,7 @@ Bytes str_to_bytes(std::string_view s) {
                  reinterpret_cast<const unsigned char*>(s.data() + s.size()));
 }
 
-std::string req_str_field(const RevJson::Object& obj, const std::string& key, const std::string& ctx) {
+forkfs::String req_str_field(const RevJson::Object& obj, const forkfs::String& key, const forkfs::String& ctx) {
     auto it = obj.find(key);
     if (it == obj.end() || !it->second.is_string()) {
         throw RevisionServiceError(502, "PROTOCOL_ERROR", ctx + ": missing string field " + key, false);
@@ -37,8 +37,8 @@ std::string req_str_field(const RevJson::Object& obj, const std::string& key, co
     return it->second.as_string();
 }
 
-uint64_t req_u64_str_field(const RevJson::Object& obj, const std::string& key, const std::string& ctx) {
-    std::string s = req_str_field(obj, key, ctx);
+uint64_t req_u64_str_field(const RevJson::Object& obj, const forkfs::String& key, const forkfs::String& ctx) {
+    forkfs::String s = req_str_field(obj, key, ctx);
     auto parsed = rev_parse_u64_string(s);
     if (!parsed) {
         throw RevisionServiceError(502, "PROTOCOL_ERROR", ctx + ": invalid u64 string field " + key, false);
@@ -46,8 +46,8 @@ uint64_t req_u64_str_field(const RevJson::Object& obj, const std::string& key, c
     return *parsed;
 }
 
-ObjectId req_hex32_field(const RevJson::Object& obj, const std::string& key, const std::string& ctx) {
-    std::string s = req_str_field(obj, key, ctx);
+ObjectId req_hex32_field(const RevJson::Object& obj, const forkfs::String& key, const forkfs::String& ctx) {
+    forkfs::String s = req_str_field(obj, key, ctx);
     auto h = rev_hex_decode_32(s);
     if (!h) {
         throw RevisionServiceError(502, "PROTOCOL_ERROR", ctx + ": invalid 64-hex field " + key, false);
@@ -155,10 +155,10 @@ struct LeaseRenewTracker {
 
 struct RemotePinGuard {
     RemoteRevisionProvider* provider = nullptr;
-    std::string pin_id;
+    forkfs::String pin_id;
 
     RemotePinGuard() = default;
-    RemotePinGuard(RemoteRevisionProvider& p, std::string id) : provider(&p), pin_id(std::move(id)) {}
+    RemotePinGuard(RemoteRevisionProvider& p, forkfs::String id) : provider(&p), pin_id(std::move(id)) {}
     RemotePinGuard(RemotePinGuard&& other) noexcept
         : provider(other.provider), pin_id(std::move(other.pin_id)) {
         other.provider = nullptr;
@@ -189,7 +189,7 @@ struct RemotePinGuard {
     RemotePinGuard& operator=(const RemotePinGuard&) = delete;
 };
 
-std::string utc_now_rfc3339() {
+forkfs::String utc_now_rfc3339() {
     std::time_t now = std::time(nullptr);
     struct tm tm_utc{};
     gmtime_r(&now, &tm_utc);
@@ -197,7 +197,7 @@ std::string utc_now_rfc3339() {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
                   tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
-    return std::string(buf);
+    return forkfs::String(buf);
 }
 
 RevJson receipt_to_json(const PublishReceipt& receipt) {
@@ -209,7 +209,7 @@ RevJson receipt_to_json(const PublishReceipt& receipt) {
     rc["revision_id"] = rev_hex_encode(receipt.revision_id);
     rc["manifest_id"] = rev_hex_encode(receipt.manifest_id);
     rc["inventory_root"] = rev_hex_encode(receipt.inventory_root);
-    rc["generation"] = std::to_string(receipt.generation);
+    rc["generation"] = forkfs::to_string(receipt.generation);
     rc["durability"] = receipt.durability;
     rc["committed_at"] = receipt.committed_at;
     return RevJson(std::move(rc));
@@ -226,7 +226,7 @@ RevJson PublishJobRecord::to_json() const {
     o["repository_id"] = repository_id;
     o["ref"] = ref_name;
     o["revision_id"] = rev_hex_encode(revision_id);
-    if (expected_generation) o["expected_generation"] = std::to_string(*expected_generation);
+    if (expected_generation) o["expected_generation"] = forkfs::to_string(*expected_generation);
     else o["expected_generation"] = nullptr;
     o["idempotency_key"] = idempotency_key;
     if (!publish_pin_id.empty()) o["publish_pin_id"] = publish_pin_id;
@@ -242,18 +242,18 @@ RevJson PublishJobRecord::to_json() const {
 PublishJobRecord PublishJobRecord::from_json(const RevJson& v) {
     if (!v.is_object()) throw std::runtime_error("corrupt publish job JSON");
     const auto& o = v.as_object();
-    auto get_req = [&](const char* k) -> std::string {
+    auto get_req = [&](const char* k) -> forkfs::String {
         auto it = o.find(k);
         if (it == o.end() || !it->second.is_string()) {
-            throw std::runtime_error(std::string("corrupt publish job missing ") + k);
+            throw std::runtime_error((forkfs::String("corrupt publish job missing ") + k).c_str());
         }
         return it->second.as_string();
     };
-    auto get_opt = [&](const char* k) -> std::string {
+    auto get_opt = [&](const char* k) -> forkfs::String {
         auto it = o.find(k);
         if (it == o.end() || it->second.is_null()) return {};
         if (!it->second.is_string()) {
-            throw std::runtime_error(std::string("corrupt publish job field ") + k);
+            throw std::runtime_error((forkfs::String("corrupt publish job field ") + k).c_str());
         }
         return it->second.as_string();
     };
@@ -287,12 +287,12 @@ PublishJobRecord PublishJobRecord::from_json(const RevJson& v) {
     return job;
 }
 
-std::string PublishResult::to_json() const {
+forkfs::String PublishResult::to_json() const {
     RevJson::Object r;
     r["name"] = ref.name;
     r["revision_id"] = rev_hex_encode(ref.revision_id);
     r["manifest_id"] = rev_hex_encode(ref.manifest_id);
-    r["generation"] = std::to_string(ref.generation);
+    r["generation"] = forkfs::to_string(ref.generation);
     r["updated_at"] = ref.updated_at;
     r["publisher"] = ref.publisher;
     r["durability"] = ref.durability;
@@ -301,23 +301,23 @@ std::string PublishResult::to_json() const {
     if (!job_id.empty()) out["job_id"] = job_id;
     out["ref"] = RevJson(std::move(r));
     out["receipt"] = receipt_to_json(receipt);
-    out["uploaded_revisions"] = std::to_string(uploaded_revisions);
-    out["skipped_revisions"] = std::to_string(skipped_revisions);
-    out["uploaded_objects"] = std::to_string(uploaded_objects);
-    out["uploaded_bytes"] = std::to_string(uploaded_bytes);
+    out["uploaded_revisions"] = forkfs::to_string(uploaded_revisions);
+    out["skipped_revisions"] = forkfs::to_string(skipped_revisions);
+    out["uploaded_objects"] = forkfs::to_string(uploaded_objects);
+    out["uploaded_bytes"] = forkfs::to_string(uploaded_bytes);
     return rev_serialize_json(RevJson(std::move(out))) + "\n";
 }
 
-std::string PullResult::to_json() const {
+forkfs::String PullResult::to_json() const {
     RevJson::Object out;
     out["revision_id"] = rev_hex_encode(revision_id);
     out["local_revision"] = local_revision;
     if (!forked_world.empty()) out["forked_world"] = forked_world;
-    out["ancestors_hydrated"] = std::to_string(ancestors_hydrated);
-    out["hydrated_objects"] = std::to_string(hydrated_objects);
-    out["hydrated_bytes"] = std::to_string(hydrated_bytes);
-    out["reused_local_objects"] = std::to_string(reused_local_objects);
-    out["cache_hits"] = std::to_string(cache_hits);
+    out["ancestors_hydrated"] = forkfs::to_string(ancestors_hydrated);
+    out["hydrated_objects"] = forkfs::to_string(hydrated_objects);
+    out["hydrated_bytes"] = forkfs::to_string(hydrated_bytes);
+    out["reused_local_objects"] = forkfs::to_string(reused_local_objects);
+    out["cache_hits"] = forkfs::to_string(cache_hits);
     return rev_serialize_json(RevJson(std::move(out))) + "\n";
 }
 
@@ -334,7 +334,7 @@ RemoteRevisionProvider::RemoteRevisionProvider(RemoteServiceConfig config)
     repo_bytes_ = *rb;
 }
 
-std::string RemoteRevisionProvider::repo_prefix() const {
+forkfs::String RemoteRevisionProvider::repo_prefix() const {
     return "/v1/repositories/" + cfg_.repository_id;
 }
 
@@ -349,7 +349,7 @@ int64_t RemoteRevisionProvider::resolve_lease_seconds(int64_t requested) const {
 ServiceLimits RemoteRevisionProvider::parse_and_cache_capabilities(const RevJson& j) {
     const auto& o = j.as_object();
 
-    std::string proto = req_str_field(o, "protocol", "GET capabilities");
+    forkfs::String proto = req_str_field(o, "protocol", "GET capabilities");
     if (proto != "forkfs.revision-service/1") {
         throw RevisionServiceError(502, "PROTOCOL_ERROR",
                                    "unsupported revision service protocol: " + proto, false);
@@ -366,7 +366,7 @@ ServiceLimits RemoteRevisionProvider::parse_and_cache_capabilities(const RevJson
         throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET capabilities missing codecs object", false);
     }
     const auto& codecs = cit->second.as_object();
-    auto require_codec = [&](const std::string& group, const std::string& needed) {
+    auto require_codec = [&](const forkfs::String& group, const forkfs::String& needed) {
         auto git = codecs.find(group);
         if (git == codecs.end() || !git->second.is_array()) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR",
@@ -391,7 +391,7 @@ ServiceLimits RemoteRevisionProvider::parse_and_cache_capabilities(const RevJson
         throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET capabilities missing limits object", false);
     }
     const auto& lo = lit->second.as_object();
-    auto parse_pos_limit = [&](const std::string& key, size_t client_max) -> size_t {
+    auto parse_pos_limit = [&](const forkfs::String& key, size_t client_max) -> size_t {
         uint64_t v = req_u64_str_field(lo, key, "GET capabilities limits");
         if (v == 0) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR",
@@ -471,12 +471,12 @@ ServiceLimits RemoteRevisionProvider::negotiate_capabilities() {
 }
 
 RevHttpResponse RemoteRevisionProvider::do_request_with_retry(
-    const std::string& method,
-    const std::string& path_and_query,
-    const std::map<std::string, std::string>& extra_headers,
+    const forkfs::String& method,
+    const forkfs::String& path_and_query,
+    const std::map<forkfs::String, forkfs::String>& extra_headers,
     const Bytes& body,
     bool allow_retry) const {
-    std::map<std::string, std::string> hdrs = extra_headers;
+    std::map<forkfs::String, forkfs::String> hdrs = extra_headers;
     hdrs["X-ForkFS-Protocol"] = "forkfs.revision-service/1";
     if (!cfg_.bearer_token.empty()) {
         hdrs["Authorization"] = "Bearer " + cfg_.bearer_token;
@@ -516,15 +516,15 @@ RevHttpResponse RemoteRevisionProvider::do_request_with_retry(
     return last;
 }
 
-void RemoteRevisionProvider::throw_api_error(const RevHttpResponse& resp, const std::string& context) {
+void RemoteRevisionProvider::throw_api_error(const RevHttpResponse& resp, const forkfs::String& context) {
     if (!resp.transport_error.empty()) {
         throw RevisionServiceError(resp.client_error ? 400 : 0,
                                    resp.client_error ? "INVALID_ARGUMENT" : "TRANSPORT_ERROR",
                                    context + ": " + resp.transport_error,
                                    !resp.client_error);
     }
-    std::string code = "HTTP_" + std::to_string(resp.status);
-    std::string msg = context + " failed (HTTP " + std::to_string(resp.status) + ")";
+    forkfs::String code = "HTTP_" + forkfs::to_string(resp.status);
+    forkfs::String msg = context + " failed (HTTP " + forkfs::to_string(resp.status) + ")";
     bool retryable = (resp.status == 429 || resp.status == 503);
 
     auto parsed = rev_parse_json_strict(bytes_to_str(resp.body));
@@ -545,10 +545,10 @@ void RemoteRevisionProvider::throw_api_error(const RevHttpResponse& resp, const 
                 const auto& det = dit->second.as_object();
                 if (auto cr = det.find("current_ref"); cr != det.end() && cr->second.is_object()) {
                     const auto& cro = cr->second.as_object();
-                    std::string gen_str = (cro.count("generation") && cro.at("generation").is_string())
+                    forkfs::String gen_str = (cro.count("generation") && cro.at("generation").is_string())
                                               ? cro.at("generation").as_string()
                                               : "?";
-                    std::string rev_str = (cro.count("revision_id") && cro.at("revision_id").is_string())
+                    forkfs::String rev_str = (cro.count("revision_id") && cro.at("revision_id").is_string())
                                               ? cro.at("revision_id").as_string()
                                               : "?";
                     msg += " (current_ref generation=" + gen_str + ", revision_id=" + rev_str + ")";
@@ -559,7 +559,7 @@ void RemoteRevisionProvider::throw_api_error(const RevHttpResponse& resp, const 
     throw RevisionServiceError(resp.status, std::move(code), msg, retryable);
 }
 
-RevJson RemoteRevisionProvider::parse_json_response(const RevHttpResponse& resp, const std::string& context) {
+RevJson RemoteRevisionProvider::parse_json_response(const RevHttpResponse& resp, const forkfs::String& context) {
     auto parsed = rev_parse_json_strict(bytes_to_str(resp.body));
     if (!parsed.ok || !parsed.value.is_object()) {
         throw RevisionServiceError(502, "PROTOCOL_ERROR",
@@ -625,22 +625,22 @@ PublishReceipt RemoteRevisionProvider::parse_receipt_json(const RevJson& v) {
     return r;
 }
 
-std::optional<RefHead> RemoteRevisionProvider::resolve_ref(const std::string& ref_name) {
+std::optional<RefHead> RemoteRevisionProvider::resolve_ref(const forkfs::String& ref_name) {
     auto resp = do_request_with_retry("GET", repo_prefix() + "/refs/" + rev_url_encode(ref_name), {}, {}, true);
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
     if (!resp.transport_error.empty() || resp.status != 200) throw_api_error(resp, "GET ref " + ref_name);
     return parse_ref_json(parse_json_response(resp, "GET ref"));
 }
 
-std::optional<RefHead> RemoteRevisionProvider::resolve_ref_at(const std::string& ref_name,
-                                                              const std::string& at_rfc3339) {
+std::optional<RefHead> RemoteRevisionProvider::resolve_ref_at(const forkfs::String& ref_name,
+                                                              const forkfs::String& at_rfc3339) {
     if (ref_name.empty()) {
         throw std::runtime_error("resolve_ref_at requires non-empty ref name");
     }
     if (!parse_rfc3339_utc_full(at_rfc3339)) {
-        throw std::runtime_error("invalid RFC3339 UTC timestamp for --at: " + at_rfc3339);
+        throw std::runtime_error(("invalid RFC3339 UTC timestamp for --at: " + at_rfc3339).c_str());
     }
-    std::string path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
+    forkfs::String path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
                        "?at=" + rev_url_encode(at_rfc3339);
     auto resp = do_request_with_retry("GET", path, {}, {}, true);
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
@@ -650,32 +650,32 @@ std::optional<RefHead> RemoteRevisionProvider::resolve_ref_at(const std::string&
     return parse_ref_json(parse_json_response(resp, "GET ref?at"));
 }
 
-RemoteReflogPage RemoteRevisionProvider::get_reflog_page(const std::string& ref_name,
+RemoteReflogPage RemoteRevisionProvider::get_reflog_page(const forkfs::String& ref_name,
                                                          size_t limit,
-                                                         const std::string& cursor,
-                                                         const std::string& since_rfc3339,
-                                                         const std::string& until_rfc3339) {
+                                                         const forkfs::String& cursor,
+                                                         const forkfs::String& since_rfc3339,
+                                                         const forkfs::String& until_rfc3339) {
     if (ref_name.empty()) throw std::runtime_error("reflog requires non-empty ref name");
     if (limit == 0 || limit > 256) throw std::runtime_error("reflog limit must be 1..256");
     std::optional<ParsedRfc3339> since_parsed;
     if (!since_rfc3339.empty()) {
         since_parsed = parse_rfc3339_utc_full(since_rfc3339);
         if (!since_parsed) {
-            throw std::runtime_error("invalid RFC3339 UTC timestamp for --since: " + since_rfc3339);
+            throw std::runtime_error(("invalid RFC3339 UTC timestamp for --since: " + since_rfc3339).c_str());
         }
     }
     std::optional<ParsedRfc3339> until_parsed;
     if (!until_rfc3339.empty()) {
         until_parsed = parse_rfc3339_utc_full(until_rfc3339);
         if (!until_parsed) {
-            throw std::runtime_error("invalid RFC3339 UTC timestamp for --until: " + until_rfc3339);
+            throw std::runtime_error(("invalid RFC3339 UTC timestamp for --until: " + until_rfc3339).c_str());
         }
     }
     if (since_parsed && until_parsed && !(*since_parsed <= *until_parsed)) {
         throw std::runtime_error("--since must be <= --until");
     }
-    std::string path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
-                       ":log?limit=" + std::to_string(limit);
+    forkfs::String path = repo_prefix() + "/refs/" + rev_url_encode(ref_name) +
+                       ":log?limit=" + forkfs::to_string(limit);
     if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
     if (!since_rfc3339.empty()) path += "&since=" + rev_url_encode(since_rfc3339);
     if (!until_rfc3339.empty()) path += "&until=" + rev_url_encode(until_rfc3339);
@@ -744,13 +744,13 @@ RemoteReflogPage RemoteRevisionProvider::get_reflog_page(const std::string& ref_
     return page;
 }
 
-std::vector<RefHead> RemoteRevisionProvider::list_refs(const std::string& prefix) {
+std::vector<RefHead> RemoteRevisionProvider::list_refs(const forkfs::String& prefix) {
     std::vector<RefHead> out;
-    std::string cursor;
-    std::set<std::string> seen_cursors;
+    forkfs::String cursor;
+    std::set<forkfs::String> seen_cursors;
     constexpr size_t kMaxPages = 10000;
     for (size_t page = 0; page < kMaxPages; ++page) {
-        std::string path = repo_prefix() + "/refs?limit=200";
+        forkfs::String path = repo_prefix() + "/refs?limit=200";
         if (!prefix.empty()) path += "&prefix=" + rev_url_encode(prefix);
         if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
 
@@ -770,7 +770,7 @@ std::vector<RefHead> RemoteRevisionProvider::list_refs(const std::string& prefix
         if (nit == o.end() || nit->second.is_null() || !nit->second.is_string() || nit->second.as_string().empty()) {
             return out;
         }
-        std::string next = nit->second.as_string();
+        forkfs::String next = nit->second.as_string();
         if (arr.empty() || !seen_cursors.insert(next).second) {
             throw RevisionServiceError(502, "PROTOCOL_ERROR", "GET refs pagination stalled or cycled", false);
         }
@@ -780,7 +780,7 @@ std::vector<RefHead> RemoteRevisionProvider::list_refs(const std::string& prefix
 }
 
 std::optional<RevisionMeta> RemoteRevisionProvider::get_revision_meta(const ObjectId& revision_id) {
-    std::string rhex = rev_hex_encode(revision_id);
+    forkfs::String rhex = rev_hex_encode(revision_id);
     auto resp = do_request_with_retry("GET", repo_prefix() + "/revisions/" + rhex, {}, {}, true);
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
     if (!resp.transport_error.empty() || resp.status != 200) throw_api_error(resp, "GET revision " + rhex);
@@ -797,8 +797,8 @@ Bytes RemoteRevisionProvider::get_object(const ObjectId& id) {
                                "remote object reads require a revision or pin scope", false);
 }
 
-Bytes RemoteRevisionProvider::get_object_scoped(const std::string& scope_kind,
-                                                const std::string& scope_id,
+Bytes RemoteRevisionProvider::get_object_scoped(const forkfs::String& scope_kind,
+                                                const forkfs::String& scope_id,
                                                 const ObjectId& id) {
     return cache_.get_or_fetch(id, [&](const ObjectId& oid) -> Bytes {
         auto recs = batch_get_objects(scope_kind, scope_id, {{oid, 0}}, nullptr);
@@ -813,8 +813,8 @@ Bytes RemoteRevisionProvider::get_object_scoped(const std::string& scope_kind,
 std::vector<ObjectId> RemoteRevisionProvider::get_ancestry_tip_first(const ObjectId& tip_revision) {
     std::vector<ObjectId> chain;
     std::set<ObjectId> seen;
-    std::set<std::string> seen_cursors;
-    std::string cursor;
+    std::set<forkfs::String> seen_cursors;
+    forkfs::String cursor;
     constexpr size_t kMaxPages = 10000;
 
     for (size_t page = 0; page < kMaxPages; ++page) {
@@ -838,12 +838,12 @@ std::vector<ObjectId> RemoteRevisionProvider::get_ancestry_tip_first(const Objec
 
 RemoteAncestryPage RemoteRevisionProvider::get_ancestry_page(const ObjectId& tip_revision,
                                                              size_t limit,
-                                                             const std::string& cursor) {
+                                                             const forkfs::String& cursor) {
     if (limit == 0 || limit > 256) {
         throw std::runtime_error("ancestry limit must be 1..256");
     }
-    std::string rhex = rev_hex_encode(tip_revision);
-    std::string path = repo_prefix() + "/revisions/" + rhex + "/ancestry?limit=" + std::to_string(limit);
+    forkfs::String rhex = rev_hex_encode(tip_revision);
+    forkfs::String path = repo_prefix() + "/revisions/" + rhex + "/ancestry?limit=" + forkfs::to_string(limit);
     if (!cursor.empty()) path += "&cursor=" + rev_url_encode(cursor);
 
     auto resp = do_request_with_retry("GET", path, {}, {}, true);
@@ -893,7 +893,7 @@ RemoteAncestryPage RemoteRevisionProvider::get_ancestry_page(const ObjectId& tip
     return page;
 }
 
-std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_id(const std::string& receipt_id) {
+std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_id(const forkfs::String& receipt_id) {
     if (receipt_id.empty()) throw std::runtime_error("receipt_id must be non-empty");
     auto resp = do_request_with_retry("GET", repo_prefix() + "/receipts/" + rev_url_encode(receipt_id), {}, {}, true);
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
@@ -903,12 +903,12 @@ std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_id(const st
     return parse_receipt_json(parse_json_response(resp, "GET receipt"));
 }
 
-std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_request(const std::string& ref_name,
-                                                                             const std::string& request_id) {
+std::optional<PublishReceipt> RemoteRevisionProvider::get_receipt_by_request(const forkfs::String& ref_name,
+                                                                             const forkfs::String& request_id) {
     if (ref_name.empty() || request_id.empty()) {
         throw std::runtime_error("receipt lookup requires non-empty ref and request_id");
     }
-    std::string path = repo_prefix() + "/receipts?ref=" + rev_url_encode(ref_name) +
+    forkfs::String path = repo_prefix() + "/receipts?ref=" + rev_url_encode(ref_name) +
                        "&request_id=" + rev_url_encode(request_id);
     auto resp = do_request_with_retry("GET", path, {}, {}, true);
     if (resp.transport_error.empty() && resp.status == 404) return std::nullopt;
@@ -923,7 +923,7 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
                                                                       uint64_t expected_object_count,
                                                                       uint64_t expected_payload_bytes,
                                                                       const std::function<void()>& on_progress) {
-    std::string rhex = rev_hex_encode(revision_id);
+    forkfs::String rhex = rev_hex_encode(revision_id);
     std::vector<RevInventoryEntry> entries;
     entries.reserve(static_cast<size_t>(std::min<uint64_t>(expected_object_count, 65536)));
 
@@ -936,7 +936,7 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
     };
     struct StackItem {
         ObjectId hash{};
-        std::string expected_prefix;
+        forkfs::String expected_prefix;
         size_t parent_acc = static_cast<size_t>(-1);
     };
     std::vector<BranchAcc> branch_accs;
@@ -959,7 +959,7 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
         }
         if (on_progress) on_progress();
 
-        std::string nhex = rev_hex_encode(item.hash);
+        forkfs::String nhex = rev_hex_encode(item.hash);
         auto resp = do_request_with_retry(
             "GET", repo_prefix() + "/revisions/" + rhex + "/inventory/" + nhex,
             {{"Accept", "application/vnd.forkfs.inventory.v1"}}, {}, true);
@@ -1042,8 +1042,8 @@ std::vector<RevInventoryEntry> RemoteRevisionProvider::walk_inventory(const Obje
 }
 
 void RemoteRevisionProvider::batch_get_objects_stream(
-    const std::string& scope_kind,
-    const std::string& scope_id,
+    const forkfs::String& scope_kind,
+    const forkfs::String& scope_id,
     const std::vector<RevInventoryEntry>& entries,
     const std::function<void(std::vector<RevPackRecord>&&)>& on_batch,
     uint64_t* cache_hits_out,
@@ -1156,8 +1156,8 @@ void RemoteRevisionProvider::batch_get_objects_stream(
 }
 
 std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
-    const std::string& scope_kind,
-    const std::string& scope_id,
+    const forkfs::String& scope_kind,
+    const forkfs::String& scope_id,
     const std::vector<RevInventoryEntry>& entries,
     uint64_t* cache_hits_out) {
     std::vector<RevPackRecord> result;
@@ -1171,9 +1171,9 @@ std::vector<RevPackRecord> RemoteRevisionProvider::batch_get_objects(
     return result;
 }
 
-std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pin_with_expiry(
+std::pair<forkfs::String, std::optional<int64_t>> RemoteRevisionProvider::create_pin_with_expiry(
     const std::vector<ObjectId>& revision_ids,
-    const std::string& reason,
+    const forkfs::String& reason,
     int64_t ttl_seconds) {
     RevJson::Array sels;
     for (const auto& rev : revision_ids) {
@@ -1183,7 +1183,7 @@ std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pi
     }
     RevJson::Object body;
     body["selectors"] = RevJson(std::move(sels));
-    body["ttl_seconds"] = std::to_string(resolve_lease_seconds(ttl_seconds));
+    body["ttl_seconds"] = forkfs::to_string(resolve_lease_seconds(ttl_seconds));
     body["reason"] = reason;
 
     auto resp = do_request_with_retry("POST", repo_prefix() + "/pins",
@@ -1195,19 +1195,19 @@ std::pair<std::string, std::optional<int64_t>> RemoteRevisionProvider::create_pi
         throw_api_error(resp, "POST pins");
     }
     RevJson j = parse_json_response(resp, "POST pins");
-    std::string pid = req_str_field(j.as_object(), "pin_id", "POST pins");
+    forkfs::String pid = req_str_field(j.as_object(), "pin_id", "POST pins");
     return {std::move(pid), opt_expiry_field(j.as_object())};
 }
 
-std::string RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revision_ids,
-                                               const std::string& reason) {
+forkfs::String RemoteRevisionProvider::create_pin(const std::vector<ObjectId>& revision_ids,
+                                               const forkfs::String& reason) {
     return create_pin_with_expiry(revision_ids, reason).first;
 }
 
-std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const std::string& pin_id,
+std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const forkfs::String& pin_id,
                                                                      int64_t ttl_seconds) {
     RevJson::Object body;
-    body["ttl_seconds"] = std::to_string(resolve_lease_seconds(ttl_seconds));
+    body["ttl_seconds"] = forkfs::to_string(resolve_lease_seconds(ttl_seconds));
     auto resp = do_request_with_retry("POST", repo_prefix() + "/pins/" + rev_url_encode(pin_id) + "/renew",
                                       {{"Content-Type", "application/json"}},
                                       str_to_bytes(rev_serialize_json(RevJson(std::move(body)))), true);
@@ -1221,14 +1221,14 @@ std::optional<int64_t> RemoteRevisionProvider::renew_pin_with_expiry(const std::
     return std::nullopt;
 }
 
-void RemoteRevisionProvider::renew_pin(const std::string& pin_id) {
+void RemoteRevisionProvider::renew_pin(const forkfs::String& pin_id) {
     (void)renew_pin_with_expiry(pin_id);
 }
 
-std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const std::string& upload_id,
+std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const forkfs::String& upload_id,
                                                                         int64_t lease_seconds) {
     RevJson::Object body;
-    body["lease_seconds"] = std::to_string(resolve_lease_seconds(lease_seconds));
+    body["lease_seconds"] = forkfs::to_string(resolve_lease_seconds(lease_seconds));
     auto resp = do_request_with_retry("POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/renew",
                                       {{"Content-Type", "application/json"}},
                                       str_to_bytes(rev_serialize_json(RevJson(std::move(body)))), true);
@@ -1242,7 +1242,7 @@ std::optional<int64_t> RemoteRevisionProvider::renew_upload_with_expiry(const st
     return std::nullopt;
 }
 
-void RemoteRevisionProvider::release_pin(const std::string& pin_id) {
+void RemoteRevisionProvider::release_pin(const forkfs::String& pin_id) {
     auto resp = do_request_with_retry("DELETE", repo_prefix() + "/pins/" + rev_url_encode(pin_id),
                                       {}, {}, true);
     if (!resp.transport_error.empty() || (resp.status != 200 && resp.status != 204 && resp.status != 404)) {
@@ -1250,7 +1250,7 @@ void RemoteRevisionProvider::release_pin(const std::string& pin_id) {
     }
 }
 
-void RemoteRevisionProvider::abort_upload(const std::string& upload_id) {
+void RemoteRevisionProvider::abort_upload(const forkfs::String& upload_id) {
     if (upload_id.empty()) return;
     auto resp = do_request_with_retry("DELETE", repo_prefix() + "/uploads/" + rev_url_encode(upload_id),
                                       {}, {}, true);
@@ -1281,9 +1281,9 @@ public:
         size_t waiters = 0;
     };
 
-    using Key = std::pair<const Container*, std::string>;
+    using Key = std::pair<const Container*, forkfs::String>;
 
-    bool try_acquire(const Container& c, const std::string& job_id) {
+    bool try_acquire(const Container& c, const forkfs::String& job_id) {
         std::lock_guard lock(mu_);
         Key key{&c, job_id};
         auto it = slots_.find(key);
@@ -1297,7 +1297,7 @@ public:
         return true;
     }
 
-    void release(const Container& c, const std::string& job_id) {
+    void release(const Container& c, const forkfs::String& job_id) {
         {
             std::lock_guard lock(mu_);
             auto it = slots_.find({&c, job_id});
@@ -1311,7 +1311,7 @@ public:
         cv_.notify_all();
     }
 
-    bool cancel_requested(const Container& c, const std::string& job_id) const {
+    bool cancel_requested(const Container& c, const forkfs::String& job_id) const {
         std::lock_guard lock(mu_);
         auto it = slots_.find({&c, job_id});
         return it != slots_.end() && it->second.cancel_requested;
@@ -1319,7 +1319,7 @@ public:
 
     // Reserves exclusive cancellation ownership for (c, job_id), signalling and awaiting any
     // active worker (and serializing behind any concurrent cancel) until release_cancel() runs.
-    void acquire_cancel(const Container& c, const std::string& job_id) {
+    void acquire_cancel(const Container& c, const forkfs::String& job_id) {
         std::unique_lock lock(mu_);
         Key key{&c, job_id};
         auto& slot = slots_[key];
@@ -1340,7 +1340,7 @@ public:
         }
     }
 
-    void release_cancel(const Container& c, const std::string& job_id) {
+    void release_cancel(const Container& c, const forkfs::String& job_id) {
         {
             std::lock_guard lock(mu_);
             auto it = slots_.find({&c, job_id});
@@ -1363,11 +1363,11 @@ private:
 
 struct ActivePublishJobGuard {
     const Container* container = nullptr;
-    std::string job_id;
+    forkfs::String job_id;
 
-    ActivePublishJobGuard(const Container& c, std::string id) : container(&c), job_id(std::move(id)) {
+    ActivePublishJobGuard(const Container& c, forkfs::String id) : container(&c), job_id(std::move(id)) {
         if (!ActivePublishCoordinator::instance().try_acquire(c, job_id)) {
-            throw std::runtime_error("publish job is already active or cancelling: " + job_id);
+            throw std::runtime_error(("publish job is already active or cancelling: " + job_id).c_str());
         }
     }
     ~ActivePublishJobGuard() {
@@ -1379,9 +1379,9 @@ struct ActivePublishJobGuard {
 
 struct CancelPublishJobGuard {
     const Container* container = nullptr;
-    std::string job_id;
+    forkfs::String job_id;
 
-    CancelPublishJobGuard(const Container& c, std::string id) : container(&c), job_id(std::move(id)) {
+    CancelPublishJobGuard(const Container& c, forkfs::String id) : container(&c), job_id(std::move(id)) {
         ActivePublishCoordinator::instance().acquire_cancel(c, job_id);
     }
     ~CancelPublishJobGuard() {
@@ -1391,37 +1391,37 @@ struct CancelPublishJobGuard {
     CancelPublishJobGuard& operator=(const CancelPublishJobGuard&) = delete;
 };
 
-PublishJobRecord load_publish_job(Container& container, const std::string& job_id) {
+PublishJobRecord load_publish_job(Container& container, const forkfs::String& job_id) {
     auto raw = container.get_publish_job(job_id);
-    if (!raw) throw std::runtime_error("publish job not found: " + job_id);
+    if (!raw) throw std::runtime_error(("publish job not found: " + job_id).c_str());
     auto parsed = rev_parse_json_strict(*raw);
-    if (!parsed.ok) throw std::runtime_error("corrupt publish job JSON: " + parsed.error);
+    if (!parsed.ok) throw std::runtime_error(("corrupt publish job JSON: " + parsed.error).c_str());
     return PublishJobRecord::from_json(parsed.value);
 }
 
-std::string normalize_endpoint(std::string ep) {
+forkfs::String normalize_endpoint(forkfs::String ep) {
     while (!ep.empty() && ep.back() == '/') ep.pop_back();
     return ep;
 }
 
-std::string publish_receipt_scope(const PublishJobRecord& job) {
-    std::string norm_ep = normalize_endpoint(job.endpoint);
-    return std::to_string(norm_ep.size()) + ":" + norm_ep + "|" +
-           std::to_string(job.repository_id.size()) + ":" + job.repository_id;
+forkfs::String publish_receipt_scope(const PublishJobRecord& job) {
+    forkfs::String norm_ep = normalize_endpoint(job.endpoint);
+    return forkfs::to_string(norm_ep.size()) + ":" + norm_ep + "|" +
+           forkfs::to_string(job.repository_id.size()) + ":" + job.repository_id;
 }
 
 void save_publish_job(Container& container,
                       PublishJobRecord& job,
-                      const std::string& release_pin_id = "",
-                      const std::string& receipt_id = "",
-                      const std::string& receipt_json = "") {
+                      const forkfs::String& release_pin_id = "",
+                      const forkfs::String& receipt_id = "",
+                      const forkfs::String& receipt_json = "") {
     job.updated_at = utc_now_rfc3339();
     container.commit_publish_job_transition(job.job_id, rev_serialize_json(job.to_json()),
                                             release_pin_id, receipt_id, receipt_json,
-                                            receipt_id.empty() ? std::string{} : publish_receipt_scope(job));
+                                            receipt_id.empty() ? forkfs::String{} : publish_receipt_scope(job));
 }
 
-bool has_local_pin(const Container& container, const std::string& pin_id) {
+bool has_local_pin(const Container& container, const forkfs::String& pin_id) {
     if (pin_id.empty()) return false;
     for (const auto& [id, _] : container.list_publish_pins()) {
         if (id == pin_id) return true;
@@ -1435,7 +1435,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
     if (opts.ref_name.empty()) {
         throw std::runtime_error("publish requires non-empty ref_name");
     }
-    std::string base_ikey = opts.idempotency_key.empty() ? ("pub-" + rev_random_hex(16)) : opts.idempotency_key;
+    forkfs::String base_ikey = opts.idempotency_key.empty() ? ("pub-" + rev_random_hex(16)) : opts.idempotency_key;
     if (base_ikey.size() > 128) {
         throw std::runtime_error("idempotency_key exceeds 128 characters");
     }
@@ -1444,7 +1444,7 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
 
     // Acquire a persistent local publish_pin and persist the publish_job before network I/O
     // so local GC (online or offline) cannot reclaim the revision or ancestors across crashes.
-    std::string pin_id = local.container().acquire_publish_pin(target_rev);
+    forkfs::String pin_id = local.container().acquire_publish_pin(target_rev);
     PublishJobRecord job;
     job.job_id = "pj-" + rev_random_hex(12);
     job.state = "PINNED";
@@ -1468,19 +1468,19 @@ PublishResult RemoteRevisionProvider::publish_revision(LocalRevisionProvider& lo
 }
 
 PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& local,
-                                                         const std::string& job_id) {
+                                                         const forkfs::String& job_id) {
     ActivePublishJobGuard active_guard(local.container(), job_id);
 
     PublishJobRecord job = load_publish_job(local.container(), job_id);
     if ((!job.endpoint.empty() && normalize_endpoint(cfg_.endpoint) != normalize_endpoint(job.endpoint)) ||
         (!job.repository_id.empty() && cfg_.repository_id != job.repository_id)) {
-        throw std::runtime_error(
+        throw std::runtime_error((
             "cannot resume publish job " + job_id + " against different destination (" +
             cfg_.endpoint + ", repo " + cfg_.repository_id + "); job is bound to (" +
-            job.endpoint + ", repo " + job.repository_id + ")");
+            job.endpoint + ", repo " + job.repository_id + ")").c_str());
     }
     if (job.state == "CANCELLED") {
-        throw std::runtime_error("cannot resume cancelled publish job: " + job_id);
+        throw std::runtime_error(("cannot resume cancelled publish job: " + job_id).c_str());
     }
     if (job.state == "REMOTE_PUBLISHED") {
         PublishResult done;
@@ -1505,9 +1505,9 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
     }
 
     const ObjectId target_rev = job.revision_id;
-    const std::string& base_ikey = job.idempotency_key;
+    const forkfs::String& base_ikey = job.idempotency_key;
     // Keep derived sub-request idempotency keys strictly <= 128 chars per API spec §1.3.
-    std::string ikey_prefix = (base_ikey.size() <= 64)
+    forkfs::String ikey_prefix = (base_ikey.size() <= 64)
                                   ? base_ikey
                                   : ("ik-" + rev_hex_encode(rev_sha256(base_ikey)).substr(0, 32));
 
@@ -1515,9 +1515,9 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         res.job_id = job.job_id;
         res.ref = ref;
         res.receipt = receipt;
-        std::string pin_to_release = job.publish_pin_id;
-        std::string rcpt_id = receipt.receipt_id;
-        std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(receipt));
+        forkfs::String pin_to_release = job.publish_pin_id;
+        forkfs::String rcpt_id = receipt.receipt_id;
+        forkfs::String rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(receipt));
         job.state = "REMOTE_PUBLISHED";
         job.receipt_id = rcpt_id;
         job.active_upload_id.clear();
@@ -1535,7 +1535,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
             } catch (...) {
             }
         }
-        std::string pin_to_release = job.publish_pin_id;
+        forkfs::String pin_to_release = job.publish_pin_id;
         job.state = "CANCELLED";
         job.active_upload_id.clear();
         job.publish_pin_id.clear();
@@ -1548,18 +1548,18 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
             if (!job.cas_attempted && job.state != "SERVER_VERIFIED") {
                 finalize_cancelled();
             }
-            throw PublishJobCancelledError("publish job cancelled: " + job.job_id);
+            throw PublishJobCancelledError(("publish job cancelled: " + job.job_id).c_str());
         }
     };
 
-    auto record_failure = [&](const std::string& msg, bool release_pin) {
+    auto record_failure = [&](const forkfs::String& msg, bool release_pin) {
         try {
             if (!job.cas_attempted && job.state != "SERVER_VERIFIED" &&
                 ActivePublishCoordinator::instance().cancel_requested(local.container(), job.job_id)) {
                 finalize_cancelled();
                 return;
             }
-            std::string pin_to_release;
+            forkfs::String pin_to_release;
             if (release_pin && !job.publish_pin_id.empty()) {
                 pin_to_release = job.publish_pin_id;
                 job.publish_pin_id.clear();
@@ -1615,7 +1615,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         result.job_id = job.job_id;
         for (const auto& rev_id : chain) {
             check_cancelled();
-            std::string rhex = rev_hex_encode(rev_id);
+            forkfs::String rhex = rev_hex_encode(rev_id);
 
             // Skip revisions already verified on the Revision Service.
             if (get_revision_meta(rev_id).has_value()) {
@@ -1626,10 +1626,10 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
             ClosureSummary closure = local.collect_closure(rev_id);
 
             // Allow one retry with a fresh upload attempt key if the saved upload tombstone expired/closed.
-            std::string attempt_suffix;
+            forkfs::String attempt_suffix;
             for (int upload_attempt = 0; upload_attempt < 2; ++upload_attempt) {
                 check_cancelled();
-                std::string create_ikey = attempt_suffix.empty()
+                forkfs::String create_ikey = attempt_suffix.empty()
                                               ? (ikey_prefix + "-u-" + rhex.substr(0, 12))
                                               : (ikey_prefix + "-u-" + rhex.substr(0, 8) + "-" + attempt_suffix);
 
@@ -1646,8 +1646,8 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
                     throw_api_error(uresp, "POST uploads for " + rhex);
                 }
                 RevJson uj = parse_json_response(uresp, "POST uploads");
-                std::string upload_id = req_str_field(uj.as_object(), "upload_id", "POST uploads");
-                std::string ustate = "open";
+                forkfs::String upload_id = req_str_field(uj.as_object(), "upload_id", "POST uploads");
+                forkfs::String ustate = "open";
                 if (auto sit = uj.as_object().find("state"); sit != uj.as_object().end() && sit->second.is_string()) {
                     ustate = sit->second.as_string();
                 }
@@ -1748,7 +1748,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
                         }
                         std::vector<RevPackRecord> recs = local.read_objects_batch(batch_ids);
                         Bytes pack_bytes = rev_encode_pack(pack_ctx, recs);
-                        std::string pack_sig = rev_hex_encode(pack_bytes.data() + pack_bytes.size() - 32, 16);
+                        forkfs::String pack_sig = rev_hex_encode(pack_bytes.data() + pack_bytes.size() - 32, 16);
 
                         auto presp = do_request_with_retry(
                             "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + "/packs",
@@ -1765,12 +1765,12 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 
                     // 4. Commit upload (triggers strict server-side closure validation + Merkle inventory generation)
                     maybe_renew_upload();
-                    std::string commit_ikey = attempt_suffix.empty()
+                    forkfs::String commit_ikey = attempt_suffix.empty()
                                                   ? (ikey_prefix + "-c-" + rhex.substr(0, 12))
                                                   : (ikey_prefix + "-c-" + rhex.substr(0, 8) + "-" + attempt_suffix);
                     RevJson::Object cbody;
-                    cbody["expected_object_count"] = std::to_string(closure.object_count);
-                    cbody["expected_payload_bytes"] = std::to_string(closure.payload_bytes);
+                    cbody["expected_object_count"] = forkfs::to_string(closure.object_count);
+                    cbody["expected_payload_bytes"] = forkfs::to_string(closure.payload_bytes);
                     auto cresp = do_request_with_retry(
                         "POST", repo_prefix() + "/uploads/" + rev_url_encode(upload_id) + ":commit",
                         {{"Content-Type", "application/json"},
@@ -1831,13 +1831,13 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
                             }
                             RevJson gj = parse_json_response(gresp, "GET upload status");
                             const auto& go = gj.as_object();
-                            std::string st = req_str_field(go, "state", "GET upload status");
+                            forkfs::String st = req_str_field(go, "state", "GET upload status");
                             if (st == "committed") {
                                 committed = true;
                                 break;
                             }
                             if (st == "failed" || st == "cancelled" || st == "expired") {
-                                std::string detail = "upload verification ended in state: " + st;
+                                forkfs::String detail = "upload verification ended in state: " + st;
                                 if (auto eit = go.find("error"); eit != go.end() && eit->second.is_object()) {
                                     const auto& eo = eit->second.as_object();
                                     if (auto mit = eo.find("message"); mit != eo.end() && mit->second.is_string()) {
@@ -1886,7 +1886,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
         RevJson::Object cas_body;
         cas_body["revision_id"] = rev_hex_encode(target_rev);
         if (job.expected_generation) {
-            cas_body["expected_generation"] = std::to_string(*job.expected_generation);
+            cas_body["expected_generation"] = forkfs::to_string(*job.expected_generation);
         } else {
             cas_body["expected_generation"] = nullptr;
         }
@@ -1931,7 +1931,7 @@ PublishResult RemoteRevisionProvider::resume_publish_job(LocalRevisionProvider& 
 }
 
 PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container,
-                                                            const std::string& job_id,
+                                                            const forkfs::String& job_id,
                                                             RemoteRevisionProvider* remote) {
     // Hold exclusive cancellation ownership for (container, job_id) across active-worker drain,
     // remote receipt reconciliation/abort, and durable CANCELLED transition so a concurrent
@@ -1942,16 +1942,16 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     if (remote &&
         ((!job.endpoint.empty() && normalize_endpoint(remote->cfg_.endpoint) != normalize_endpoint(job.endpoint)) ||
          (!job.repository_id.empty() && remote->cfg_.repository_id != job.repository_id))) {
-        throw std::runtime_error(
+        throw std::runtime_error((
             "cannot cancel publish job " + job_id + " against different destination (" +
             remote->cfg_.endpoint + ", repo " + remote->cfg_.repository_id +
-            "); job is bound to (" + job.endpoint + ", repo " + job.repository_id + ")");
+            "); job is bound to (" + job.endpoint + ", repo " + job.repository_id + ")").c_str());
     }
     if (job.state == "CANCELLED") {
         return job;
     }
     if (job.state == "REMOTE_PUBLISHED") {
-        throw std::runtime_error("cannot cancel already published job: " + job_id);
+        throw std::runtime_error(("cannot cancel already published job: " + job_id).c_str());
     }
 
     // If CAS may already have been sent to the service (e.g. response lost or request timed out
@@ -1961,14 +1961,14 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
     // check confirms this job's request did not cause that advance.
     if (job.cas_attempted || job.state == "SERVER_VERIFIED") {
         if (!remote) {
-            throw std::runtime_error(
+            throw std::runtime_error((
                 "cannot cancel publish job " + job_id +
-                ": CAS outcome is uncertain and remote endpoint is unavailable for receipt reconciliation");
+                ": CAS outcome is uncertain and remote endpoint is unavailable for receipt reconciliation").c_str());
         }
         auto reconcile_committed = [&](const PublishReceipt& rc) {
-            std::string pin_to_release = job.publish_pin_id;
-            std::string rcpt_id = rc.receipt_id;
-            std::string rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(rc));
+            forkfs::String pin_to_release = job.publish_pin_id;
+            forkfs::String rcpt_id = rc.receipt_id;
+            forkfs::String rcpt_json = rcpt_id.empty() ? "" : rev_serialize_json(receipt_to_json(rc));
             job.state = "REMOTE_PUBLISHED";
             job.receipt_id = rcpt_id;
             job.active_upload_id.clear();
@@ -1976,8 +1976,8 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
             job.publish_pin_id.clear();
             job.cas_attempted = false;
             save_publish_job(container, job, pin_to_release, rcpt_id, rcpt_json);
-            throw std::runtime_error("cannot cancel already published job (reconciled receipt " + rcpt_id +
-                                     "): " + job_id);
+            throw std::runtime_error(("cannot cancel already published job (reconciled receipt " + rcpt_id +
+                                     "): " + job_id).c_str());
         };
         auto check_existing_receipt = [&]() {
             auto existing_rc = remote->get_receipt_by_request(job.ref_name, job.idempotency_key);
@@ -1985,8 +1985,8 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
                 if (existing_rc->revision_id == job.revision_id) {
                     reconcile_committed(*existing_rc);
                 }
-                throw std::runtime_error("cannot cancel publish job " + job_id +
-                                         ": idempotency_key already bound to a different revision receipt");
+                throw std::runtime_error(("cannot cancel publish job " + job_id +
+                                         ": idempotency_key already bound to a different revision receipt").c_str());
             }
         };
 
@@ -1999,10 +1999,10 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
             live_ref.has_value() &&
             (!job.expected_generation.has_value() || live_ref->generation > *job.expected_generation);
         if (!cas_fenced) {
-            throw std::runtime_error(
+            throw std::runtime_error((
                 "cannot cancel publish job " + job_id +
                 ": CAS request may still be in flight and ref has not moved past expected_generation; "
-                "resume to reconcile or retry after the ref advances");
+                "resume to reconcile or retry after the ref advances").c_str());
         }
         // Re-check receipt AFTER observing the ref advance in case our own CAS just committed it.
         check_existing_receipt();
@@ -2015,7 +2015,7 @@ PublishJobRecord RemoteRevisionProvider::cancel_publish_job(Container& container
             // Best-effort remote staging abort; local pin cleanup still proceeds.
         }
     }
-    std::string pin_to_release = job.publish_pin_id;
+    forkfs::String pin_to_release = job.publish_pin_id;
     job.state = "CANCELLED";
     job.active_upload_id.clear();
     job.publish_pin_id.clear();
@@ -2039,7 +2039,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
             throw std::runtime_error("cannot combine --by-id with --at");
         }
         auto parsed = rev_hex_decode_32(opts.ref_or_revision);
-        if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + opts.ref_or_revision);
+        if (!parsed) throw std::runtime_error(("invalid 64-hex revision_id: " + opts.ref_or_revision).c_str());
         target_rev = *parsed;
     } else if (!opts.at_timestamp.empty()) {
         auto head = resolve_ref_at(opts.ref_or_revision, opts.at_timestamp);
@@ -2181,8 +2181,8 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
                     bool pin_expired = false;
                     try {
                         maybe_renew_pin_for_walk();
-                        std::string scope_kind = use_pin_scope ? "pin" : "revision";
-                        std::string scope_id = use_pin_scope ? remote_pin.pin_id : rev_hex_encode(rev_id);
+                        forkfs::String scope_kind = use_pin_scope ? "pin" : "revision";
+                        forkfs::String scope_id = use_pin_scope ? remote_pin.pin_id : rev_hex_encode(rev_id);
                         batch_get_objects_stream(
                             scope_kind, scope_id, missing_entries,
                             [&](std::vector<RevPackRecord>&& pack_batch) {
@@ -2268,7 +2268,7 @@ PullResult RemoteRevisionProvider::pull_revision(LocalRevisionProvider& local, c
 
 namespace {
 
-const std::string kFsPrefix("\0forkfs/", 8);
+const forkfs::String kFsPrefix("\0forkfs/", 8);
 
 uint64_t load_le_u64(const unsigned char* p, size_t n) {
     uint64_t v = 0;
@@ -2284,23 +2284,23 @@ bool valid_inode_id(std::string_view id) {
     return true;
 }
 
-std::string decode_inode_ref(const Bytes& b) {
-    std::string id(reinterpret_cast<const char*>(b.data()), b.size());
+forkfs::String decode_inode_ref(const Bytes& b) {
+    forkfs::String id(reinterpret_cast<const char*>(b.data()), b.size());
     if (!valid_inode_id(id)) {
         throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote inode reference", false);
     }
     return id;
 }
 
-std::string remote_chunk_suffix(uint64_t index) {
+forkfs::String remote_chunk_suffix(uint64_t index) {
     if (index >= maximum_file_bytes / file_chunk_bytes) {
         throw std::runtime_error("invalid file chunk index");
     }
-    std::string digits = std::to_string(index);
+    forkfs::String digits = forkfs::to_string(index);
     if (index < legacy_file_bytes / file_chunk_bytes) {
-        return std::string(4 - digits.size(), '0') + digits;
+        return forkfs::String(4 - digits.size(), '0') + digits;
     }
-    return "x" + std::string(8 - digits.size(), '0') + digits;
+    return "x" + forkfs::String(8 - digits.size(), '0') + digits;
 }
 
 void valid_remote_utf8(std::string_view value) {
@@ -2341,21 +2341,21 @@ void valid_remote_utf8(std::string_view value) {
     }
 }
 
-std::vector<std::string> split_remote_path(const std::string& path) {
+std::vector<forkfs::String> split_remote_path(const forkfs::String& path) {
     if (path.empty() || path[0] != '/') {
         throw std::system_error(EINVAL, std::generic_category(), "path must be absolute");
     }
     if (path.size() > 4096) {
         throw std::system_error(ENAMETOOLONG, std::generic_category(), "path exceeds 4096 bytes");
     }
-    std::vector<std::string> parts;
+    std::vector<forkfs::String> parts;
     if (path == "/") return parts;
     bool trailing = (path.back() == '/');
     size_t begin = 1;
     while (begin < path.size()) {
         size_t end = path.find('/', begin);
-        if (end == std::string::npos) end = path.size();
-        std::string name = path.substr(begin, end - begin);
+        if (end == forkfs::String::npos) end = path.size();
+        forkfs::String name = path.substr(begin, end - begin);
         if (!name.empty()) {
             if (name.size() > 255) {
                 throw std::system_error(ENAMETOOLONG, std::generic_category(), "path component exceeds 255 bytes");
@@ -2370,7 +2370,7 @@ std::vector<std::string> split_remote_path(const std::string& path) {
     return parts;
 }
 
-std::vector<std::string> split_remote_symlink_target(const std::string& target) {
+std::vector<forkfs::String> split_remote_symlink_target(const forkfs::String& target) {
     if (target.empty()) {
         throw RevisionServiceError(502, "INTEGRITY_ERROR", "empty remote symlink target", false);
     }
@@ -2378,12 +2378,12 @@ std::vector<std::string> split_remote_symlink_target(const std::string& target) 
         throw std::system_error(ENAMETOOLONG, std::generic_category(), "symlink target exceeds 4096 bytes");
     }
     valid_remote_utf8(target);
-    std::vector<std::string> parts;
+    std::vector<forkfs::String> parts;
     size_t start = 0;
     while (start < target.size()) {
         size_t end = target.find('/', start);
-        if (end == std::string::npos) end = target.size();
-        std::string name = target.substr(start, end - start);
+        if (end == forkfs::String::npos) end = target.size();
+        forkfs::String name = target.substr(start, end - start);
         if (!name.empty()) {
             if (name.size() > 255) {
                 throw std::system_error(ENAMETOOLONG, std::generic_category(), "symlink component exceeds 255 bytes");
@@ -2397,7 +2397,7 @@ std::vector<std::string> split_remote_symlink_target(const std::string& target) 
     return parts;
 }
 
-RemoteStatInfo decode_remote_inode(const Bytes& b, const std::string& id) {
+RemoteStatInfo decode_remote_inode(const Bytes& b, const forkfs::String& id) {
     bool large = (b.size() == 64 && std::memcmp(b.data(), "FFINOD03", 8) == 0);
     bool socket_format = (b.size() == 72 && std::memcmp(b.data(), "FFINOD05", 8) == 0);
     bool flagged = (b.size() == 72 && std::memcmp(b.data(), "FFINOD04", 8) == 0) || socket_format;
@@ -2453,7 +2453,7 @@ RemoteStatInfo decode_remote_inode(const Bytes& b, const std::string& id) {
 }
 
 struct ParsedTreeNode {
-    std::string key;
+    forkfs::String key;
     ObjectId value_id{};
     ObjectId left_id{};
     ObjectId right_id{};
@@ -2481,7 +2481,7 @@ ParsedTreeNode decode_tree_node(const Bytes& raw) {
     return node;
 }
 
-std::optional<std::string> compute_prefix_upper_bound(std::string value) {
+std::optional<forkfs::String> compute_prefix_upper_bound(forkfs::String value) {
     for (size_t i = value.size(); i > 0; --i) {
         unsigned char c = static_cast<unsigned char>(value[i - 1]);
         if (c != 255) {
@@ -2502,7 +2502,7 @@ RevJson receipt_to_json_obj(const PublishReceipt& receipt) {
     rc["revision_id"] = rev_hex_encode(receipt.revision_id);
     rc["manifest_id"] = rev_hex_encode(receipt.manifest_id);
     rc["inventory_root"] = rev_hex_encode(receipt.inventory_root);
-    rc["generation"] = std::to_string(receipt.generation);
+    rc["generation"] = forkfs::to_string(receipt.generation);
     rc["durability"] = receipt.durability;
     rc["committed_at"] = receipt.committed_at;
     return RevJson(std::move(rc));
@@ -2597,8 +2597,8 @@ Bytes RemoteTreeReader::fetch_object(const ObjectId& id) {
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
         maybe_renew_pin();
-        std::string scope_kind = use_pin_scope_ ? "pin" : "revision";
-        std::string scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
+        forkfs::String scope_kind = use_pin_scope_ ? "pin" : "revision";
+        forkfs::String scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
         try {
             Bytes data = remote_.get_object_scoped(scope_kind, scope_id, id);
             ++stats_.remote_fetches;
@@ -2643,8 +2643,8 @@ std::map<ObjectId, Bytes> RemoteTreeReader::fetch_objects_batch(const std::vecto
     int stalled_retries = 0;
     while (!remaining.empty()) {
         maybe_renew_pin();
-        std::string scope_kind = use_pin_scope_ ? "pin" : "revision";
-        std::string scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
+        forkfs::String scope_kind = use_pin_scope_ ? "pin" : "revision";
+        forkfs::String scope_id = use_pin_scope_ ? pin_id_ : rev_hex_encode(revision_id_);
         const size_t before_count = out.size();
         uint64_t stream_cache_hits = 0;
         try {
@@ -2686,11 +2686,11 @@ std::map<ObjectId, Bytes> RemoteTreeReader::fetch_objects_batch(const std::vecto
     return out;
 }
 
-std::optional<ObjectId> RemoteTreeReader::lookup_value_id(const std::string& key) {
+std::optional<ObjectId> RemoteTreeReader::lookup_value_id(const forkfs::String& key) {
     constexpr size_t kMaxTreeDepth = 256;
     ObjectId cur = root_node_id_;
-    std::optional<std::string> lower_bound;
-    std::optional<std::string> upper_bound;
+    std::optional<forkfs::String> lower_bound;
+    std::optional<forkfs::String> upper_bound;
 
     for (size_t depth = 0; cur != ObjectId{}; ++depth) {
         if (depth >= kMaxTreeDepth) {
@@ -2712,16 +2712,16 @@ std::optional<ObjectId> RemoteTreeReader::lookup_value_id(const std::string& key
     return std::nullopt;
 }
 
-std::optional<Bytes> RemoteTreeReader::lookup_bytes(const std::string& key) {
+std::optional<Bytes> RemoteTreeReader::lookup_bytes(const forkfs::String& key) {
     auto vid = lookup_value_id(key);
     if (!vid) return std::nullopt;
     return fetch_object(*vid);
 }
 
-std::vector<std::pair<std::string, ObjectId>> RemoteTreeReader::list_prefix(const std::string& prefix,
+std::vector<std::pair<forkfs::String, ObjectId>> RemoteTreeReader::list_prefix(const forkfs::String& prefix,
                                                                             size_t max_entries) {
     constexpr size_t kMaxTreeDepth = 256;
-    std::vector<std::pair<std::string, ObjectId>> results;
+    std::vector<std::pair<forkfs::String, ObjectId>> results;
     if (root_node_id_ == ObjectId{}) return results;
     auto prefix_upper = compute_prefix_upper_bound(prefix);
 
@@ -2729,9 +2729,9 @@ std::vector<std::pair<std::string, ObjectId>> RemoteTreeReader::list_prefix(cons
         bool emit = false;
         ObjectId node_id{};
         size_t depth = 0;
-        std::optional<std::string> lower;
-        std::optional<std::string> upper;
-        std::string emit_key;
+        std::optional<forkfs::String> lower;
+        std::optional<forkfs::String> upper;
+        forkfs::String emit_key;
         ObjectId emit_val{};
     };
     std::vector<Frame> stack;
@@ -2773,7 +2773,7 @@ std::vector<std::pair<std::string, ObjectId>> RemoteTreeReader::list_prefix(cons
     return results;
 }
 
-RemoteStatInfo RemoteTreeReader::read_inode(const std::string& inode_id) {
+RemoteStatInfo RemoteTreeReader::read_inode(const forkfs::String& inode_id) {
     auto raw = lookup_bytes(kFsPrefix + "inode/" + inode_id);
     if (!raw) {
         throw RevisionServiceError(502, "INTEGRITY_ERROR", "missing remote inode object: " + inode_id, false);
@@ -2781,21 +2781,21 @@ RemoteStatInfo RemoteTreeReader::read_inode(const std::string& inode_id) {
     return decode_remote_inode(*raw, inode_id);
 }
 
-std::string RemoteTreeReader::resolve_path(const std::string& path, bool follow_final) {
+forkfs::String RemoteTreeReader::resolve_path(const forkfs::String& path, bool follow_final) {
     auto root_raw = lookup_bytes(kFsPrefix + "root");
     if (!root_raw) {
         throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote revision has uninitialized filesystem root", false);
     }
-    std::vector<std::string> stack{decode_inode_ref(*root_raw)};
+    std::vector<forkfs::String> stack{decode_inode_ref(*root_raw)};
     auto names = split_remote_path(path);
-    std::deque<std::string> pending(names.begin(), names.end());
+    std::deque<forkfs::String> pending(names.begin(), names.end());
 
     unsigned follows = 0;
     size_t expanded = 0;
     while (!pending.empty()) {
-        std::string name = std::move(pending.front());
+        forkfs::String name = std::move(pending.front());
         pending.pop_front();
-        const std::string& cur_dir = stack.back();
+        const forkfs::String& cur_dir = stack.back();
         if (!read_inode(cur_dir).directory) {
             throw std::system_error(ENOTDIR, std::generic_category(), "path component is not a directory");
         }
@@ -2806,9 +2806,9 @@ std::string RemoteTreeReader::resolve_path(const std::string& path, bool follow_
         }
         auto child_raw = lookup_bytes(kFsPrefix + "entry/" + cur_dir + "/" + name);
         if (!child_raw) {
-            throw std::system_error(ENOENT, std::generic_category(), "path not found: " + path);
+            throw std::system_error(ENOENT, std::generic_category(), ("path not found: " + path).c_str());
         }
-        std::string child_id = decode_inode_ref(*child_raw);
+        forkfs::String child_id = decode_inode_ref(*child_raw);
         RemoteStatInfo n = read_inode(child_id);
         if (n.symlink && (follow_final || !pending.empty())) {
             if (++follows > 40) {
@@ -2818,7 +2818,7 @@ std::string RemoteTreeReader::resolve_path(const std::string& path, bool follow_
             if (!target_raw || target_raw->size() != n.size) {
                 throw RevisionServiceError(502, "INTEGRITY_ERROR", "remote symlink target missing or size mismatch", false);
             }
-            std::string target(reinterpret_cast<const char*>(target_raw->data()), target_raw->size());
+            forkfs::String target(reinterpret_cast<const char*>(target_raw->data()), target_raw->size());
             auto parts = split_remote_symlink_target(target);
             expanded += target.size();
             if (expanded > 65536) {
@@ -2835,15 +2835,15 @@ std::string RemoteTreeReader::resolve_path(const std::string& path, bool follow_
     return stack.back();
 }
 
-std::vector<std::string> RemoteTreeReader::list_dir(const std::string& path) {
-    std::string dir_id = resolve_path(path, true);
+std::vector<forkfs::String> RemoteTreeReader::list_dir(const forkfs::String& path) {
+    forkfs::String dir_id = resolve_path(path, true);
     RemoteStatInfo info = read_inode(dir_id);
     if (!info.directory) {
-        throw std::system_error(ENOTDIR, std::generic_category(), "not a directory: " + path);
+        throw std::system_error(ENOTDIR, std::generic_category(), ("not a directory: " + path).c_str());
     }
-    std::string entry_pfx = kFsPrefix + "entry/" + dir_id + "/";
+    forkfs::String entry_pfx = kFsPrefix + "entry/" + dir_id + "/";
     auto entries = list_prefix(entry_pfx);
-    std::vector<std::string> names;
+    std::vector<forkfs::String> names;
     names.reserve(entries.size());
     for (const auto& [k, _] : entries) {
         names.push_back(k.substr(entry_pfx.size()));
@@ -2851,8 +2851,8 @@ std::vector<std::string> RemoteTreeReader::list_dir(const std::string& path) {
     return names;
 }
 
-RemoteStatInfo RemoteTreeReader::stat(const std::string& path, bool follow_final) {
-    std::string id = resolve_path(path, follow_final);
+RemoteStatInfo RemoteTreeReader::stat(const forkfs::String& path, bool follow_final) {
+    forkfs::String id = resolve_path(path, follow_final);
     RemoteStatInfo info = read_inode(id);
     if (info.symlink && !follow_final) {
         auto target_raw = lookup_bytes(kFsPrefix + "content/" + id);
@@ -2864,26 +2864,26 @@ RemoteStatInfo RemoteTreeReader::stat(const std::string& path, bool follow_final
     return info;
 }
 
-Bytes RemoteTreeReader::read_file(const std::string& path,
+Bytes RemoteTreeReader::read_file(const forkfs::String& path,
                                   uint64_t offset,
                                   std::optional<uint64_t> length,
                                   size_t max_bytes) {
-    std::string id = resolve_path(path, true);
+    forkfs::String id = resolve_path(path, true);
     RemoteStatInfo info = read_inode(id);
     if (info.directory) {
-        throw std::system_error(EISDIR, std::generic_category(), "cannot read directory as file: " + path);
+        throw std::system_error(EISDIR, std::generic_category(), ("cannot read directory as file: " + path).c_str());
     }
     if (info.symlink || info.fifo || info.socket) {
-        throw std::system_error(EINVAL, std::generic_category(), "not a regular file: " + path);
+        throw std::system_error(EINVAL, std::generic_category(), ("not a regular file: " + path).c_str());
     }
     if (offset >= info.size) return {};
     uint64_t available = info.size - offset;
     uint64_t to_read = length ? std::min(*length, available) : available;
     if (to_read == 0) return {};
     if (to_read > max_bytes) {
-        throw std::runtime_error("remote read size (" + std::to_string(to_read) +
-                                 " bytes) exceeds limit (" + std::to_string(max_bytes) +
-                                 " bytes); pass --offset and --length");
+        throw std::runtime_error(("remote read size (" + forkfs::to_string(to_read) +
+                                 " bytes) exceeds limit (" + forkfs::to_string(max_bytes) +
+                                 " bytes); pass --offset and --length").c_str());
     }
 
     if (!info.chunked) {
@@ -2897,7 +2897,7 @@ Bytes RemoteTreeReader::read_file(const std::string& path,
 
     const uint64_t first_chunk = offset / file_chunk_bytes;
     const uint64_t last_chunk = (offset + to_read - 1) / file_chunk_bytes;
-    const std::string chunk_pfx = kFsPrefix + "chunk/" + info.inode_id + "/";
+    const forkfs::String chunk_pfx = kFsPrefix + "chunk/" + info.inode_id + "/";
 
     std::map<uint64_t, ObjectId> chunk_oids;
     std::vector<ObjectId> oids_to_fetch;
@@ -2938,7 +2938,7 @@ Bytes RemoteTreeReader::read_file(const std::string& path,
     return result;
 }
 
-bool is_remote_revision_command(const std::string& command) {
+bool is_remote_revision_command(const forkfs::String& command) {
     return command == "fs-publish" || command == "fs-publish-list" ||
            command == "fs-publish-status" || command == "fs-publish-resume" ||
            command == "fs-publish-cancel" || command == "fs-publish-receipts" ||
@@ -2951,52 +2951,52 @@ bool is_remote_revision_command(const std::string& command) {
            command == "fs-remote-ls" || command == "fs-remote-stat" || command == "fs-remote-cat";
 }
 
-std::string run_remote_revision_command(Container& container,
-                                        const std::vector<std::string>& args,
+forkfs::String run_remote_revision_command(Container& container,
+                                        const std::vector<forkfs::String>& args,
                                         bool allow_token_env_flag) {
     if (args.empty() || !is_remote_revision_command(args[0])) {
         throw std::runtime_error("unknown remote revision command");
     }
-    const std::string& op = args[0];
+    const forkfs::String& op = args[0];
 
-    std::vector<std::string> positional;
-    std::string remote_name;
+    std::vector<forkfs::String> positional;
+    forkfs::String remote_name;
     bool has_remote_flag = false;
-    std::string endpoint;
+    forkfs::String endpoint;
     bool has_endpoint_flag = false;
-    std::string repo_id;
+    forkfs::String repo_id;
     bool has_repo_id_flag = false;
-    std::string token;
+    forkfs::String token;
     bool has_token = false;
     bool has_token_env = false;
-    std::string ca_cert_path;
-    std::string client_cert_path;
-    std::string client_key_path;
+    forkfs::String ca_cert_path;
+    forkfs::String client_cert_path;
+    forkfs::String client_key_path;
     std::optional<uint64_t> expected_gen;
     bool has_expected_gen = false;
-    std::string idempotency_key;
-    std::string fork_world;
+    forkfs::String idempotency_key;
+    forkfs::String fork_world;
     bool lazy_mode = false;
-    std::string prefix;
+    forkfs::String prefix;
     bool by_id = false;
     bool lstat_mode = false;
     std::optional<uint64_t> offset;
     std::optional<uint64_t> length;
     std::optional<uint64_t> limit;
-    std::string cursor;
-    std::string at_timestamp;
+    forkfs::String cursor;
+    forkfs::String at_timestamp;
     bool has_at_flag = false;
-    std::string since_ts;
+    forkfs::String since_ts;
     bool has_since_flag = false;
-    std::string until_ts;
+    forkfs::String until_ts;
     bool has_until_flag = false;
-    std::string receipt_id;
-    std::string receipt_ref;
-    std::string receipt_request_id;
+    forkfs::String receipt_id;
+    forkfs::String receipt_ref;
+    forkfs::String receipt_request_id;
 
-    auto next_val = [&](size_t& i, const std::string& flag) -> const std::string& {
+    auto next_val = [&](size_t& i, const forkfs::String& flag) -> const forkfs::String& {
         if (i + 1 >= args.size()) {
-            throw std::runtime_error("missing value for flag " + flag);
+            throw std::runtime_error(("missing value for flag " + flag).c_str());
         }
         return args[++i];
     };
@@ -3007,58 +3007,58 @@ std::string run_remote_revision_command(Container& container,
          op == "fs-publish-list" || op == "fs-publish-status" || op == "fs-publish-receipts");
 
     for (size_t i = 1; i < args.size(); ++i) {
-        const std::string& a = args[i];
+        const forkfs::String& a = args[i];
         if (a == "--remote") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--remote is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--remote is not valid for " + op).c_str());
             if (has_remote_flag) throw std::runtime_error("duplicate --remote flag");
             remote_name = next_val(i, a);
             has_remote_flag = true;
         } else if (a == "--endpoint") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--endpoint is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--endpoint is not valid for " + op).c_str());
             if (has_endpoint_flag) throw std::runtime_error("duplicate --endpoint flag");
             endpoint = next_val(i, a);
             has_endpoint_flag = true;
         } else if (a == "--repo-id") {
             if (op == "fs-remote-list" || op == "fs-remote-remove") {
-                throw std::runtime_error("--repo-id is not valid for " + op);
+                throw std::runtime_error(("--repo-id is not valid for " + op).c_str());
             }
             if (has_repo_id_flag) throw std::runtime_error("duplicate --repo-id flag");
             repo_id = next_val(i, a);
             has_repo_id_flag = true;
         } else if (a == "--token") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--token is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--token is not valid for " + op).c_str());
             if (has_token || has_token_env) throw std::runtime_error("duplicate token flag");
             token = next_val(i, a);
             has_token = true;
         } else if (a == "--token-env") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--token-env is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--token-env is not valid for " + op).c_str());
             if (!allow_token_env_flag) {
                 throw std::runtime_error("--token-env is not supported over RPC; use --token");
             }
             if (has_token || has_token_env) throw std::runtime_error("duplicate token flag");
-            const std::string& var = next_val(i, a);
+            const forkfs::String& var = next_val(i, a);
             const char* env_val = std::getenv(var.c_str());
             if (!env_val || *env_val == '\0') {
-                throw std::runtime_error("token environment variable is unset or empty: " + var);
+                throw std::runtime_error(("token environment variable is unset or empty: " + var).c_str());
             }
             token = env_val;
             has_token_env = true;
         } else if (a == "--ca-cert") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--ca-cert is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--ca-cert is not valid for " + op).c_str());
             if (!allow_token_env_flag) {
                 throw std::runtime_error("--ca-cert is not supported over RPC");
             }
             if (!ca_cert_path.empty()) throw std::runtime_error("duplicate --ca-cert flag");
             ca_cert_path = next_val(i, a);
         } else if (a == "--client-cert") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--client-cert is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--client-cert is not valid for " + op).c_str());
             if (!allow_token_env_flag) {
                 throw std::runtime_error("--client-cert is not supported over RPC");
             }
             if (!client_cert_path.empty()) throw std::runtime_error("duplicate --client-cert flag");
             client_cert_path = next_val(i, a);
         } else if (a == "--client-key") {
-            if (is_local_remote_mgmt) throw std::runtime_error("--client-key is not valid for " + op);
+            if (is_local_remote_mgmt) throw std::runtime_error(("--client-key is not valid for " + op).c_str());
             if (!allow_token_env_flag) {
                 throw std::runtime_error("--client-key is not supported over RPC");
             }
@@ -3067,13 +3067,13 @@ std::string run_remote_revision_command(Container& container,
         } else if (a == "--expected-generation") {
             if (op != "fs-publish") throw std::runtime_error("--expected-generation is only valid for fs-publish");
             if (has_expected_gen) throw std::runtime_error("duplicate --expected-generation flag");
-            const std::string& v = next_val(i, a);
+            const forkfs::String& v = next_val(i, a);
             has_expected_gen = true;
             if (v == "null") {
                 expected_gen = std::nullopt;
             } else {
                 auto parsed = rev_parse_u64_string(v);
-                if (!parsed) throw std::runtime_error("invalid --expected-generation: " + v);
+                if (!parsed) throw std::runtime_error(("invalid --expected-generation: " + v).c_str());
                 expected_gen = *parsed;
             }
         } else if (a == "--idempotency-key") {
@@ -3098,7 +3098,7 @@ std::string run_remote_revision_command(Container& container,
         } else if (a == "--by-id") {
             if (op != "fs-remote-history" && op != "fs-remote-ls" &&
                 op != "fs-remote-stat" && op != "fs-remote-cat") {
-                throw std::runtime_error("--by-id is not valid for " + op);
+                throw std::runtime_error(("--by-id is not valid for " + op).c_str());
             }
             by_id = true;
         } else if (a == "--lstat") {
@@ -3107,25 +3107,25 @@ std::string run_remote_revision_command(Container& container,
         } else if (a == "--offset") {
             if (op != "fs-remote-cat") throw std::runtime_error("--offset is only valid for fs-remote-cat");
             if (offset) throw std::runtime_error("duplicate --offset flag");
-            const std::string& v = next_val(i, a);
+            const forkfs::String& v = next_val(i, a);
             auto parsed = rev_parse_u64_string(v);
-            if (!parsed) throw std::runtime_error("invalid --offset: " + v);
+            if (!parsed) throw std::runtime_error(("invalid --offset: " + v).c_str());
             offset = *parsed;
         } else if (a == "--length") {
             if (op != "fs-remote-cat") throw std::runtime_error("--length is only valid for fs-remote-cat");
             if (length) throw std::runtime_error("duplicate --length flag");
-            const std::string& v = next_val(i, a);
+            const forkfs::String& v = next_val(i, a);
             auto parsed = rev_parse_u64_string(v);
-            if (!parsed) throw std::runtime_error("invalid --length: " + v);
+            if (!parsed) throw std::runtime_error(("invalid --length: " + v).c_str());
             length = *parsed;
         } else if (a == "--limit") {
             if (op != "fs-remote-history" && op != "fs-remote-reflog") {
                 throw std::runtime_error("--limit is only valid for fs-remote-history and fs-remote-reflog");
             }
             if (limit) throw std::runtime_error("duplicate --limit flag");
-            const std::string& v = next_val(i, a);
+            const forkfs::String& v = next_val(i, a);
             auto parsed = rev_parse_u64_string(v);
-            if (!parsed || *parsed == 0 || *parsed > 256) throw std::runtime_error("invalid --limit (1..256): " + v);
+            if (!parsed || *parsed == 0 || *parsed > 256) throw std::runtime_error(("invalid --limit (1..256): " + v).c_str());
             limit = *parsed;
         } else if (a == "--cursor") {
             if (op != "fs-remote-history" && op != "fs-remote-reflog") {
@@ -3136,13 +3136,13 @@ std::string run_remote_revision_command(Container& container,
         } else if (a == "--at") {
             if (op != "fs-pull" && op != "fs-remote-history" && op != "fs-remote-ls" &&
                 op != "fs-remote-stat" && op != "fs-remote-cat") {
-                throw std::runtime_error("--at is not valid for " + op);
+                throw std::runtime_error(("--at is not valid for " + op).c_str());
             }
             if (has_at_flag) throw std::runtime_error("duplicate --at flag");
             at_timestamp = next_val(i, a);
             has_at_flag = true;
             if (!parse_rfc3339_utc(at_timestamp)) {
-                throw std::runtime_error("invalid RFC3339 UTC timestamp for --at: " + at_timestamp);
+                throw std::runtime_error(("invalid RFC3339 UTC timestamp for --at: " + at_timestamp).c_str());
             }
         } else if (a == "--since") {
             if (op != "fs-remote-reflog") throw std::runtime_error("--since is only valid for fs-remote-reflog");
@@ -3150,7 +3150,7 @@ std::string run_remote_revision_command(Container& container,
             since_ts = next_val(i, a);
             has_since_flag = true;
             if (!parse_rfc3339_utc(since_ts)) {
-                throw std::runtime_error("invalid RFC3339 UTC timestamp for --since: " + since_ts);
+                throw std::runtime_error(("invalid RFC3339 UTC timestamp for --since: " + since_ts).c_str());
             }
         } else if (a == "--until") {
             if (op != "fs-remote-reflog") throw std::runtime_error("--until is only valid for fs-remote-reflog");
@@ -3158,7 +3158,7 @@ std::string run_remote_revision_command(Container& container,
             until_ts = next_val(i, a);
             has_until_flag = true;
             if (!parse_rfc3339_utc(until_ts)) {
-                throw std::runtime_error("invalid RFC3339 UTC timestamp for --until: " + until_ts);
+                throw std::runtime_error(("invalid RFC3339 UTC timestamp for --until: " + until_ts).c_str());
             }
         } else if (a == "--receipt-id") {
             if (op != "fs-remote-receipt") throw std::runtime_error("--receipt-id is only valid for fs-remote-receipt");
@@ -3173,7 +3173,7 @@ std::string run_remote_revision_command(Container& container,
             if (!receipt_request_id.empty()) throw std::runtime_error("duplicate --request-id flag");
             receipt_request_id = next_val(i, a);
         } else if (a.starts_with("--")) {
-            throw std::runtime_error("unknown flag: " + a);
+            throw std::runtime_error(("unknown flag: " + a).c_str());
         } else {
             positional.push_back(a);
         }
@@ -3245,12 +3245,12 @@ std::string run_remote_revision_command(Container& container,
         arr.reserve(jobs.size());
         for (const auto& [_, raw] : jobs) {
             auto p = rev_parse_json_strict(raw);
-            if (!p.ok) throw std::runtime_error("corrupt publish job JSON: " + p.error);
+            if (!p.ok) throw std::runtime_error(("corrupt publish job JSON: " + p.error).c_str());
             arr.push_back(std::move(p.value));
         }
         RevJson::Object out;
         out["jobs"] = RevJson(std::move(arr));
-        out["active_publish_pins"] = std::to_string(container.list_publish_pins().size());
+        out["active_publish_pins"] = forkfs::to_string(container.list_publish_pins().size());
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
     if (op == "fs-publish-status") {
@@ -3278,7 +3278,7 @@ std::string run_remote_revision_command(Container& container,
         arr.reserve(receipts.size());
         for (const auto& [_, raw] : receipts) {
             auto p = rev_parse_json_strict(raw);
-            if (!p.ok) throw std::runtime_error("corrupt publish receipt JSON: " + p.error);
+            if (!p.ok) throw std::runtime_error(("corrupt publish receipt JSON: " + p.error).c_str());
             arr.push_back(std::move(p.value));
         }
         RevJson::Object out;
@@ -3291,7 +3291,7 @@ std::string run_remote_revision_command(Container& container,
     std::optional<PublishJobRecord> saved_job;
     if (op == "fs-publish-resume" || op == "fs-publish-cancel") {
         if (positional.size() != 1) {
-            throw std::runtime_error(op + " requires JOB_ID");
+            throw std::runtime_error((op + " requires JOB_ID").c_str());
         }
         saved_job = load_publish_job(container, positional[0]);
         if (!has_remote_flag && !has_endpoint_flag) {
@@ -3310,12 +3310,12 @@ std::string run_remote_revision_command(Container& container,
 
     // Resolve remote profile -> explicit flags -> environment fallbacks -> container repository_id.
     if (has_remote_flag && has_endpoint_flag) {
-        throw std::runtime_error(op + " accepts either --remote NAME or --endpoint URL, not both");
+        throw std::runtime_error((op + " accepts either --remote NAME or --endpoint URL, not both").c_str());
     }
     if (has_remote_flag) {
         auto prof = container.get_remote(remote_name);
         if (!prof) {
-            throw std::runtime_error("remote not found: " + remote_name);
+            throw std::runtime_error(("remote not found: " + remote_name).c_str());
         }
         if (saved_job) {
             const bool ep_mismatch = !saved_job->endpoint.empty() &&
@@ -3323,30 +3323,30 @@ std::string run_remote_revision_command(Container& container,
             const bool repo_mismatch =
                 !has_repo_id_flag && !saved_job->repository_id.empty() && prof->repository_id != saved_job->repository_id;
             if (ep_mismatch || repo_mismatch) {
-                throw std::runtime_error(
+                throw std::runtime_error((
                     op + ": remote '" + remote_name +
                     "' no longer matches publish job's persisted destination (" + saved_job->endpoint +
                     ", repo " + saved_job->repository_id +
-                    "); omit --remote to use the persisted destination, or start a new fs-publish");
+                    "); omit --remote to use the persisted destination, or start a new fs-publish").c_str());
             }
         }
         endpoint = prof->endpoint;
         if (!has_repo_id_flag) repo_id = prof->repository_id;
     }
     if (saved_job) {
-        std::string norm_ep = normalize_endpoint(endpoint);
-        std::string norm_saved_ep = normalize_endpoint(saved_job->endpoint);
+        forkfs::String norm_ep = normalize_endpoint(endpoint);
+        forkfs::String norm_saved_ep = normalize_endpoint(saved_job->endpoint);
         if (has_endpoint_flag && !norm_saved_ep.empty() && norm_ep != norm_saved_ep) {
-            throw std::runtime_error(
+            throw std::runtime_error((
                 op + ": --endpoint '" + endpoint +
                 "' does not match publish job's persisted destination (" + saved_job->endpoint +
-                "); omit --endpoint to use the persisted destination, or start a new fs-publish");
+                "); omit --endpoint to use the persisted destination, or start a new fs-publish").c_str());
         }
         if (has_repo_id_flag && !saved_job->repository_id.empty() && repo_id != saved_job->repository_id) {
-            throw std::runtime_error(
+            throw std::runtime_error((
                 op + ": --repo-id '" + repo_id +
                 "' does not match publish job's persisted repository_id (" + saved_job->repository_id +
-                "); omit --repo-id to use the persisted destination, or start a new fs-publish");
+                "); omit --repo-id to use the persisted destination, or start a new fs-publish").c_str());
         }
     }
     if (allow_token_env_flag) {
@@ -3404,7 +3404,7 @@ std::string run_remote_revision_command(Container& container,
     }
 
     if (endpoint.empty()) {
-        throw std::runtime_error(op + " requires --remote NAME or --endpoint URL");
+        throw std::runtime_error((op + " requires --remote NAME or --endpoint URL").c_str());
     }
     if (repo_id.empty()) {
         repo_id = container.repository_id();
@@ -3425,11 +3425,11 @@ std::string run_remote_revision_command(Container& container,
         return remote.resume_publish_job(local, positional[0]).to_json();
     }
 
-    auto resolve_selector = [&](const std::string& sel) -> ObjectId {
+    auto resolve_selector = [&](const forkfs::String& sel) -> ObjectId {
         if (by_id) {
             if (has_at_flag) throw std::runtime_error("cannot combine --by-id with --at");
             auto parsed = rev_hex_decode_32(sel);
-            if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + sel);
+            if (!parsed) throw std::runtime_error(("invalid 64-hex revision_id: " + sel).c_str());
             return *parsed;
         }
         if (has_at_flag) {
@@ -3466,7 +3466,7 @@ std::string run_remote_revision_command(Container& container,
             r["name"] = ref.name;
             r["revision_id"] = rev_hex_encode(ref.revision_id);
             r["manifest_id"] = rev_hex_encode(ref.manifest_id);
-            r["generation"] = std::to_string(ref.generation);
+            r["generation"] = forkfs::to_string(ref.generation);
             r["updated_at"] = ref.updated_at;
             r["publisher"] = ref.publisher;
             r["durability"] = ref.durability;
@@ -3488,7 +3488,7 @@ std::string run_remote_revision_command(Container& container,
         arr.reserve(page.items.size());
         for (const auto& item : page.items) {
             RevJson::Object e;
-            e["generation"] = std::to_string(item.generation);
+            e["generation"] = forkfs::to_string(item.generation);
             e["action"] = item.action;
             e["revision_id"] = (item.revision_id != ObjectId{}) ? RevJson(rev_hex_encode(item.revision_id)) : RevJson(nullptr);
             e["manifest_id"] = (item.manifest_id != ObjectId{}) ? RevJson(rev_hex_encode(item.manifest_id)) : RevJson(nullptr);
@@ -3524,9 +3524,9 @@ std::string run_remote_revision_command(Container& container,
             } else {
                 e["parent_revision_id"] = RevJson(nullptr);
             }
-            e["source_sequence"] = std::to_string(item.source_sequence);
-            e["object_count"] = std::to_string(item.object_count);
-            e["payload_bytes"] = std::to_string(item.payload_bytes);
+            e["source_sequence"] = forkfs::to_string(item.source_sequence);
+            e["object_count"] = forkfs::to_string(item.object_count);
+            e["payload_bytes"] = forkfs::to_string(item.payload_bytes);
             if (!item.verified_at.empty()) e["verified_at"] = item.verified_at;
             arr.emplace_back(std::move(e));
         }
@@ -3572,7 +3572,7 @@ std::string run_remote_revision_command(Container& container,
         ObjectId rev_id = resolve_selector(positional[0]);
         RemoteTreeReader reader(remote, rev_id);
         auto names = reader.list_dir(positional[1]);
-        std::string out;
+        forkfs::String out;
         const size_t max_out = allow_token_env_flag ? (16 * 1024 * 1024) : (768 * 1024);
         for (const auto& name : names) {
             if (out.size() + name.size() + 1 > max_out) {
@@ -3600,20 +3600,20 @@ std::string run_remote_revision_command(Container& container,
         out["chunked"] = n.chunked;
         out["fifo"] = n.fifo;
         out["socket"] = n.socket;
-        out["mode"] = std::to_string(n.mode);
-        out["links"] = std::to_string(n.links);
-        out["size"] = std::to_string(n.size);
-        out["flags"] = std::to_string(n.flags);
-        out["modified_ns"] = std::to_string(n.modified_ns);
-        out["changed_ns"] = std::to_string(n.changed_ns);
-        out["accessed_ns"] = std::to_string(n.accessed_ns);
-        out["birth_ns"] = std::to_string(n.birth_ns);
+        out["mode"] = forkfs::to_string(n.mode);
+        out["links"] = forkfs::to_string(n.links);
+        out["size"] = forkfs::to_string(n.size);
+        out["flags"] = forkfs::to_string(n.flags);
+        out["modified_ns"] = forkfs::to_string(n.modified_ns);
+        out["changed_ns"] = forkfs::to_string(n.changed_ns);
+        out["accessed_ns"] = forkfs::to_string(n.accessed_ns);
+        out["birth_ns"] = forkfs::to_string(n.birth_ns);
         if (n.symlink && lstat_mode) {
             out["symlink_target"] = n.symlink_target;
         }
         RevJson::Object cache_obj;
-        cache_obj["remote_fetches"] = std::to_string(st.remote_fetches);
-        cache_obj["cache_hits"] = std::to_string(st.cache_hits);
+        cache_obj["remote_fetches"] = forkfs::to_string(st.remote_fetches);
+        cache_obj["cache_hits"] = forkfs::to_string(st.cache_hits);
         out["cache_stats"] = RevJson(std::move(cache_obj));
         return rev_serialize_json(RevJson(std::move(out))) + "\n";
     }
@@ -3627,7 +3627,7 @@ std::string run_remote_revision_command(Container& container,
         // Keep RPC responses strictly below the 1 MiB RPC frame cap; CLI allows up to 16 MiB per read.
         const size_t max_bytes = allow_token_env_flag ? (16 * 1024 * 1024) : (512 * 1024);
         Bytes data = reader.read_file(positional[1], offset.value_or(0), length, max_bytes);
-        return std::string(reinterpret_cast<const char*>(data.data()), data.size());
+        return forkfs::String(reinterpret_cast<const char*>(data.data()), data.size());
     }
 
     if (op == "fs-publish") {
@@ -3646,9 +3646,9 @@ std::string run_remote_revision_command(Container& container,
 
     // fs-pull or fs-hydrate
     if (positional.size() != 2) {
-        throw std::runtime_error(op + " requires " +
+        throw std::runtime_error((op + " requires " +
                                  (op == "fs-pull" ? "REF" : "REVISION_ID") +
-                                 " and LOCAL_REVISION_NAME");
+                                 " and LOCAL_REVISION_NAME").c_str());
     }
     PullOptions opts;
     opts.ref_or_revision = positional[0];

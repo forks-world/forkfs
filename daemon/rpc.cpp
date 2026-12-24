@@ -23,14 +23,14 @@ namespace {
 constexpr size_t limit=1024*1024,header=12;
 using Clock=std::chrono::steady_clock;
 void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
-uint32_t u32(const std::string& b,size_t at){
+uint32_t u32(const forkfs::String& b,size_t at){
     need(at<=b.size() && b.size()-at>=4,"truncated RPC integer");uint32_t n=0;
     for(unsigned i=0;i<4;++i)n|=uint32_t(static_cast<unsigned char>(b[at+i]))<<(8*i);return n;
 }
-void put32(std::string& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
-std::string response(uint32_t code,std::string_view value){
+void put32(forkfs::String& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
+forkfs::String response(uint32_t code,std::string_view value){
     need(value.size()<=limit-4,"RPC payload exceeds 1 MiB");
-    std::string result;
+    forkfs::String result;
     result.reserve(header+4+value.size());
     result+="FFRSP001";
     put32(result,static_cast<uint32_t>(value.size()+4));
@@ -38,38 +38,38 @@ std::string response(uint32_t code,std::string_view value){
     result+=value;
     return result;
 }
-std::vector<std::string> decode(const std::string& b){
+std::vector<forkfs::String> decode(const forkfs::String& b){
     size_t at=header;auto count=u32(b,at);at+=4;need(count>0 && count<=16,"RPC requires 1..16 fields");
-    std::vector<std::string> result;
+    std::vector<forkfs::String> result;
     result.reserve(count);
     for(uint32_t i=0;i<count;++i){auto n=u32(b,at);at+=4;need(n<=b.size()-at,"truncated RPC field");result.push_back(b.substr(at,n));at+=n;}
     need(at==b.size(),"trailing RPC bytes");return result;
 }
-uint64_t number(const std::string& text,int base=10){
+uint64_t number(const forkfs::String& text,int base=10){
     uint64_t value=0;auto parsed=std::from_chars(text.data(),text.data()+text.size(),value,base);
     need(parsed.ec==std::errc{} && parsed.ptr==text.data()+text.size(),"invalid file offset/count");return value;
 }
-uint32_t parse_file_flags(const std::string& text){
+uint32_t parse_file_flags(const forkfs::String& text){
     auto flags=number(text);
     if(flags>UINT32_MAX || (flags&~uint64_t(supported_file_flags)))throw RpcError(ENOTSUP,"unsupported file flags");
     return static_cast<uint32_t>(flags);
 }
-int64_t signed_number(const std::string& text){
+int64_t signed_number(const forkfs::String& text){
     int64_t value=0;auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
     need(parsed.ec==std::errc{} && parsed.ptr==text.data()+text.size(),"invalid signed offset");return value;
 }
-std::string names(const std::vector<std::string>& values){std::string out;for(const auto& s:values)out+=s+'\n';return out;}
-std::string quoted(const std::string& value){
-    std::string out="\"";static constexpr char hex[]="0123456789abcdef";
+forkfs::String names(const std::vector<forkfs::String>& values){forkfs::String out;for(const auto& s:values)out+=s+'\n';return out;}
+forkfs::String quoted(const forkfs::String& value){
+    forkfs::String out="\"";static constexpr char hex[]="0123456789abcdef";
     for(unsigned char c:value){if(c=='\"' || c=='\\')out+='\\';if(c<0x20){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=static_cast<char>(c);}return out+"\"";
 }
-std::string hex_encode(std::string_view value){
+forkfs::String hex_encode(std::string_view value){
     static constexpr char hex[]="0123456789abcdef";
-    std::string out;out.reserve(value.size()*2);
+    forkfs::String out;out.reserve(value.size()*2);
     for(unsigned char c:value){out+=hex[c>>4];out+=hex[c&15];}
     return out;
 }
-void append_inode_json(std::string& out,const InodeInfo& n){
+void append_inode_json(forkfs::String& out,const InodeInfo& n){
     auto integer=[&](std::string_view field,uint64_t value){
         char digits[std::numeric_limits<uint64_t>::digits10+1];
         const auto end=std::to_chars(digits,digits+sizeof(digits),value).ptr;
@@ -97,13 +97,13 @@ void append_inode_json(std::string& out,const InodeInfo& n){
     integer(",\"birth_ns\":",n.birth_ns);
     out+='}';
 }
-std::string inode_json(const InodeInfo& n){
-    std::string out;
+forkfs::String inode_json(const InodeInfo& n){
+    forkfs::String out;
     out.reserve(320);
     append_inode_json(out,n);
     return out;
 }
-std::string random_token(){
+forkfs::String random_token(){
     unsigned char bytes[16];
 #ifdef __APPLE__
     arc4random_buf(bytes,sizeof(bytes));
@@ -119,29 +119,29 @@ std::string random_token(){
 #endif
     return hex_encode(std::string_view(reinterpret_cast<const char*>(bytes),sizeof(bytes)));
 }
-struct OwnedHandle {std::string view;bool revision;};
-struct OwnedDirectory {std::string view;bool revision;Namespace::DirectoryCursor cursor;};
+struct OwnedHandle {forkfs::String view;bool revision;};
+struct OwnedDirectory {forkfs::String view;bool revision;Namespace::DirectoryCursor cursor;};
 struct Session {
     std::chrono::milliseconds lease;Clock::time_point deadline;bool closing=false;
-    std::map<std::string,OwnedHandle> handles;
+    std::map<forkfs::String,OwnedHandle> handles;
     std::optional<OwnedHandle> mount;
-    std::map<std::string,OwnedDirectory> directories;
+    std::map<forkfs::String,OwnedDirectory> directories;
 };
 class Sessions {
 public:
     explicit Sessions(Container& store):store_(store){}
-    std::string create(uint64_t lease){
+    forkfs::String create(uint64_t lease){
         need(lease>=100 && lease<=300000,"session lease must be 100..300000 ms");
         need(values_.size()<128,"session limit reached");auto token=random_token();
         while(values_.contains(token))token=random_token();
         auto duration=std::chrono::milliseconds(lease);
         values_.emplace(token,Session{duration,Clock::now()+duration,false,{},{},{}});return token;
     }
-    Session& acquire(const std::string& token){
+    Session& acquire(const forkfs::String& token){
         auto it=values_.find(token);need(it!=values_.end() && !it->second.closing && Clock::now()<it->second.deadline,"invalid or expired session");
         it->second.deadline=Clock::now()+it->second.lease;return it->second;
     }
-    void close(const std::string& token){
+    void close(const forkfs::String& token){
         auto it=values_.find(token);need(it!=values_.end(),"invalid or expired session");auto& session=it->second;session.closing=true;
         while(!session.handles.empty()){
             auto h=session.handles.begin();Namespace fs(store_,h->second.view,h->second.revision);
@@ -150,11 +150,11 @@ public:
         values_.erase(it);
     }
     void expire(){
-        std::vector<std::string> dead;
+        std::vector<forkfs::String> dead;
         for(const auto& [token,s]:values_)if(s.closing || Clock::now()>=s.deadline)dead.push_back(token);
         for(const auto& token:dead)cleanup(token);
     }
-    void mount_acquire(const std::string& token,const std::string& view,bool revision) {
+    void mount_acquire(const forkfs::String& token,const forkfs::String& view,bool revision) {
         auto& selected=acquire(token);
         if(selected.mount)need(selected.mount->view==view && selected.mount->revision==revision,"invalid mount view");
         if(!revision)for(const auto& [other,s]:values_)if(other!=token) {
@@ -163,19 +163,19 @@ public:
         }
         selected.mount=OwnedHandle{view,revision};
     }
-    void mount_require(const std::string& token,const std::string& view,bool revision) {
+    void mount_require(const forkfs::String& token,const forkfs::String& view,bool revision) {
         auto& s=acquire(token);need(s.mount && s.mount->view==view && s.mount->revision==revision,"invalid mount view/session");
     }
-    void authorize(const std::string& token,const std::string& view,bool revision,bool writes) const {
+    void authorize(const forkfs::String& token,const forkfs::String& view,bool revision,bool writes) const {
         if(!writes || revision)return;
         for(const auto& [other,s]:values_)if(other!=token && s.mount && !s.mount->revision && s.mount->view==view)
             throw RpcError(EBUSY,"World is exclusively leased to a mounted filesystem");
     }
-    void require_unmounted(const std::string& view) const {
+    void require_unmounted(const forkfs::String& view) const {
         for(const auto& [token,s]:values_)if(s.mount && !s.mount->revision && s.mount->view==view)
             throw RpcError(EBUSY,"World restore requires an unmounted filesystem");
     }
-    void require_idle_world(const std::string& view) const {
+    void require_idle_world(const forkfs::String& view) const {
         for (const auto& [token, session] : values_) {
             if (session.mount && !session.mount->revision && session.mount->view == view) {
                 throw RpcError(EBUSY, "World has an active mount");
@@ -187,7 +187,7 @@ public:
             }
         }
     }
-    void require_idle_revision(const std::string& view) const {
+    void require_idle_revision(const forkfs::String& view) const {
         for (const auto& [token, session] : values_) {
             if (session.mount && session.mount->revision && session.mount->view == view) {
                 throw RpcError(EBUSY, "revision has an active mount");
@@ -201,23 +201,23 @@ public:
     }
     size_t directory_count() const {size_t n=0;for(const auto& [token,s]:values_)n+=s.directories.size();return n;}
     void shutdown(){
-        std::vector<std::string> pending;pending.reserve(values_.size());
+        std::vector<forkfs::String> pending;pending.reserve(values_.size());
         for(const auto& [token,s]:values_)pending.push_back(token);
         for(const auto& token:pending)cleanup(token);
     }
 private:
-    void cleanup(const std::string& token){
+    void cleanup(const forkfs::String& token){
         try{close(token);}
         catch(const std::exception&){if(!store_.requires_reopen())throw;}
     }
-    Container& store_;std::map<std::string,Session> values_;
+    Container& store_;std::map<forkfs::String,Session> values_;
 };
 struct Activity {
     Session* session;
     ~Activity(){if(session && !session->closing)session->deadline=Clock::now()+session->lease;}
 };
-std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string> args){
-    auto op=args[0];std::string view="main";bool revision=false;
+forkfs::String dispatch(Container& store,Sessions& sessions,std::vector<forkfs::String> args){
+    auto op=args[0];forkfs::String view="main";bool revision=false;
     size_t count=2;
     if(op=="fs-mkfifo" || op=="fs-mksocket")count=args.size()>=3 && args[2]!="--world" && args[2]!="--revision" && args[2]!="--session"?3:2;
     if(op=="status" || op=="storage-profile" || op=="gc-status" || op=="gc-step" || op=="gc-cancel" || op=="fs-init" || op=="fs-check" || op=="fs-worlds" || op=="fs-revisions" || op=="fs-compact" || op=="fs-volume-name")count=1;
@@ -251,7 +251,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="inode-seek-region")count=5;
     if(op=="fs-seek-region" || op=="fs-hseek-region")count=4;
     uint32_t creation_mode=0644;
-    std::string session_token;bool selected_view=false;
+    forkfs::String session_token;bool selected_view=false;
     while(args.size()>=count+2) {
         const auto& selector=args[args.size()-2];const auto& value=args.back();
         if(selector=="--world" || selector=="--revision") {
@@ -270,11 +270,11 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         const bool binary=((op=="fs-xattr-set" || op=="fs-hxattr-set" || op=="fs-hxattr-set-attrs" || op=="inode-xattr-set" || op=="inode-xattr-set-attrs") && i==4) ||
                           ((op=="fs-write" || op=="fs-save" || op=="fs-append" || op=="fs-happend" || op=="fs-hwrite-next") && i==2) ||
                           ((op=="fs-write-at" || op=="fs-hwrite" || op=="fs-hwriteback" || op=="inode-hwriteback-stat") && i==3);
-        if(!binary && args[i].find('\0')!=std::string::npos)throw RpcError(EINVAL,"NUL in RPC argument");
+        if(!binary && args[i].find('\0')!=forkfs::String::npos)throw RpcError(EINVAL,"NUL in RPC argument");
     }
     if(op=="session-open") {
         auto lease=number(args[1]);auto token=sessions.create(lease);
-        return "{\"session\":\""+token+"\",\"lease_ms\":"+std::to_string(lease)+"}\n";
+        return "{\"session\":\""+token+"\",\"lease_ms\":"+forkfs::to_string(lease)+"}\n";
     }
     if(op=="session-keepalive"){sessions.acquire(args[1]);if(store.requires_reopen())throw RpcError(EIO,"storage requires reopen after write failure");return store.status();}
     if(op=="session-close"){sessions.acquire(args[1]);sessions.close(args[1]);return store.status();}
@@ -314,7 +314,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         if (op == "gc-step") return store.gc_step().to_json();
         if (op == "gc-cancel") return store.gc_cancel().to_json();
         GcOptions opts;
-        auto parse_compact = [&](const std::string& text) {
+        auto parse_compact = [&](const forkfs::String& text) {
             need(text == "0" || text == "1", "GC compact flag must be 0 or 1");
             return text == "1";
         };
@@ -350,7 +350,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     bool dir_op=op.starts_with("fs-dir-");
     need(!(handle_op || dir_op || op.starts_with("inode-")) || !session_token.empty(),"handle operations require --session TOKEN");
     Activity activity{session_token.empty()?nullptr:&sessions.acquire(session_token)};
-    auto require_owned_handle=[&](const std::string& handle) {
+    auto require_owned_handle=[&](const forkfs::String& handle) {
         if(!activity.session->handles.contains(handle))throw RpcError(EBADF,"handle belongs to another session or is closed");
     };
     if(handle_op && op!="fs-open")require_owned_handle(args[1]);
@@ -360,7 +360,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     }
     if(op=="status")return store.status();
     if(op=="storage-profile")return store.storage_profile();
-    static const std::set<std::string> reads{"fs-volume-name","fs-seek-region","fs-hseek-region","inode-seek-region","inode-readlink-attrs","fs-xattr-get","fs-xattr-list","fs-hxattr-get","fs-hxattr-list","inode-xattr-get","inode-xattr-list","fs-history","fs-diff","fs-cat","fs-read-at","fs-ls","fs-stat","fs-lstat","fs-readlink","fs-check","fs-worlds","fs-revisions","fs-snapshot","fs-fork",
+    static const std::set<forkfs::String> reads{"fs-volume-name","fs-seek-region","fs-hseek-region","inode-seek-region","inode-readlink-attrs","fs-xattr-get","fs-xattr-list","fs-hxattr-get","fs-hxattr-list","inode-xattr-get","inode-xattr-list","fs-history","fs-diff","fs-cat","fs-read-at","fs-ls","fs-stat","fs-lstat","fs-readlink","fs-check","fs-worlds","fs-revisions","fs-snapshot","fs-fork",
         "fs-hstat","fs-hread","fs-hread-next","fs-hseek","fs-close","fs-dup","fs-hlock","fs-hrange-lock","fs-dir-open","fs-dir-page","fs-dir-entries","fs-dir-rewind","fs-dir-close"};
     sessions.authorize(session_token,view,revision,!reads.contains(op));
     if(op.starts_with("inode-") && op!="inode-root")sessions.mount_require(session_token,view,revision);
@@ -379,7 +379,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     }
     // RPC dispatch is serial. Resolve inode identities and mutate under the same
     // dispatch turn; another RPC cannot retarget the path between these steps.
-    auto child=[&](const std::string& parent,const std::string& name) {
+    auto child=[&](const forkfs::String& parent,const forkfs::String& name) {
         need(!name.empty() && name!="." && name!=".." && name.find('/')==name.npos,"invalid mount name");
         auto path=fs.path_for_inode(parent);need(fs.lstat(path).directory,"parent is not a directory");
         return path=="/"?path+name:path+"/"+name;
@@ -388,7 +388,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         need(store.storage_engine()=="leveldb","mount requires LevelDB");
         auto root_info=fs.lstat("/");auto cursor=fs.open_directory("/");(void)fs.read_directory(cursor,1);sessions.mount_acquire(session_token,view,revision);
         return "{\"inode\":"+inode_json(root_info)+",\"repository\":"+quoted(store.repository_id())+
-            ",\"uid\":"+std::to_string(geteuid())+",\"gid\":"+std::to_string(getegid())+"}\n";
+            ",\"uid\":"+forkfs::to_string(geteuid())+",\"gid\":"+forkfs::to_string(getegid())+"}\n";
     }
     const bool set_inode_xattr=op=="inode-xattr-set" || op=="inode-xattr-set-attrs";
     if(set_inode_xattr || op=="inode-xattr-remove" || op=="inode-xattr-remove-attrs") {
@@ -418,7 +418,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
             need(fs.handle_stat(handle).id==args[1],"invalid inode/handle pairing");result=fs.handle_seek_region(handle,offset,args[3]=="data");
         } else if(op=="fs-hseek-region")result=fs.handle_seek_region(args[1],offset,args[3]=="data");
         else result=fs.seek_region(op=="inode-seek-region"?fs.path_for_inode(args[1]):args[1],offset,args[3]=="data");
-        return "{\"offset\":"+std::to_string(result)+"}";
+        return "{\"offset\":"+forkfs::to_string(result)+"}";
     }
     if(op=="fs-volume-name")return "{\"name\":"+quoted(fs.volume_name())+"}\n";
     if(op=="fs-set-volume-name"){fs.set_volume_name(args[1]);return "{\"name\":"+quoted(fs.volume_name())+"}\n";}
@@ -502,7 +502,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         auto moved=fs.lstat(target);
         auto src_info=fs.lstat(src_parent);
         auto dst_info=dst_parent==src_parent?src_info:fs.lstat(dst_parent);
-        std::string over_json="null";
+        forkfs::String over_json="null";
         if(over_pre && args[6]!=args[5]){
             InodeInfo over_post{};
             if(args[7]!="-"){over_post=fs.handle_stat(args[7]);}
@@ -580,7 +580,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         size_t attempt_count=static_cast<size_t>(requested);
         for(unsigned attempt=0;attempt<11;++attempt) {
             auto candidate=stored;auto page=fs.read_directory(candidate,attempt_count,attrs);
-            std::string result=attrs?"{\"entries\":[":"{\"names\":[";bool first=true;
+            forkfs::String result=attrs?"{\"entries\":[":"{\"names\":[";bool first=true;
             if(attrs)for(const auto& entry:page.entries){
                 if(!first)result+=',';
                 first=false;
@@ -603,12 +603,12 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-xattr-get" || op=="fs-hxattr-get" || op=="inode-xattr-get"){
         auto value=op=="inode-xattr-get"?fs.get_xattr_inode(args[1],args[2])
             :op=="fs-hxattr-get"?fs.handle_get_xattr(args[1],args[2]):fs.get_xattr(args[1],args[2]);
-        return std::string(value.begin(),value.end());
+        return forkfs::String(value.begin(),value.end());
     }
     if(op=="fs-xattr-list" || op=="fs-hxattr-list" || op=="inode-xattr-list"){
         const auto names=op=="inode-xattr-list"?fs.list_xattrs_inode(args[1])
             :op=="fs-hxattr-list"?fs.handle_list_xattrs(args[1]):fs.list_xattrs(args[1]);
-        std::string result="{\"names\":[";
+        forkfs::String result="{\"names\":[";
         for(size_t i=0;i<names.size();++i){if(i)result+=',';result+=quoted(names[i]);}return result+"]}\n";
     }
     if(op=="fs-xattr-set" || op=="fs-hxattr-set"){
@@ -631,15 +631,15 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
         }
         throw std::runtime_error("diff page exceeds RPC payload limit");
     }
-    if(op=="fs-cat"){auto b=fs.read(args[1]);return std::string(b.begin(),b.end());}
-    if(op=="fs-read-at"){auto b=fs.read_at(args[1],number(args[2]),number(args[3]));return std::string(b.begin(),b.end());}
+    if(op=="fs-cat"){auto b=fs.read(args[1]);return forkfs::String(b.begin(),b.end());}
+    if(op=="fs-read-at"){auto b=fs.read_at(args[1],number(args[2]),number(args[3]));return forkfs::String(b.begin(),b.end());}
     if(op=="fs-open" || open_existing_inode) {
         auto comma=args[2].find(',');auto mode=args[2].substr(0,comma);
         need(mode=="r" || mode=="w" || mode=="rw","invalid handle access mode");
         auto access=mode=="r"?Namespace::Access::Read:mode=="w"?Namespace::Access::Write:Namespace::Access::ReadWrite;
-        Namespace::OpenOptions options;options.mode=creation_mode;std::set<std::string> flags;
-        while(comma!=std::string::npos) {
-            auto start=comma+1;comma=args[2].find(',',start);auto flag=args[2].substr(start,comma==std::string::npos?comma:comma-start);
+        Namespace::OpenOptions options;options.mode=creation_mode;std::set<forkfs::String> flags;
+        while(comma!=forkfs::String::npos) {
+            auto start=comma+1;comma=args[2].find(',',start);auto flag=args[2].substr(start,comma==forkfs::String::npos?comma:comma-start);
             need(flags.insert(flag).second,"duplicate open flag");
             if(flag=="positioned-append")options.positioned_append=true;
             else if(flag=="create")options.create=true;
@@ -665,31 +665,31 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-hlock") {
         need(args[2]=="shared" || args[2]=="exclusive" || args[2]=="unlock","invalid lock mode");
         auto mode=args[2]=="shared"?Namespace::Lock::Shared:args[2]=="exclusive"?Namespace::Lock::Exclusive:Namespace::Lock::Unlock;
-        return std::string("{\"granted\":")+(fs.try_lock(args[1],mode)?"true":"false")+"}\n";
+        return forkfs::String("{\"granted\":")+(fs.try_lock(args[1],mode)?"true":"false")+"}\n";
     }
     if(op=="fs-hrange-lock") {
         need(args[2]=="shared" || args[2]=="exclusive" || args[2]=="unlock","invalid lock mode");
-        auto colon=args[3].find(':');need(colon!=std::string::npos && colon==args[3].rfind(':'),"lock range must be START:LENGTH");
+        auto colon=args[3].find(':');need(colon!=forkfs::String::npos && colon==args[3].rfind(':'),"lock range must be START:LENGTH");
         auto start=number(args[3].substr(0,colon)),length=number(args[3].substr(colon+1));
         auto mode=args[2]=="shared"?Namespace::Lock::Shared:args[2]=="exclusive"?Namespace::Lock::Exclusive:Namespace::Lock::Unlock;
-        return std::string("{\"granted\":")+(fs.try_lock_range(args[1],mode,start,length)?"true":"false")+"}\n";
+        return forkfs::String("{\"granted\":")+(fs.try_lock_range(args[1],mode,start,length)?"true":"false")+"}\n";
     }
     if(op=="fs-hseek") {
         need(args[3]=="set" || args[3]=="cur" || args[3]=="end","invalid seek origin");
         auto origin=args[3]=="set"?Namespace::Seek::Set:args[3]=="cur"?Namespace::Seek::Current:Namespace::Seek::End;
-        return "{\"offset\":"+std::to_string(fs.seek(args[1],signed_number(args[2]),origin))+"}\n";
+        return "{\"offset\":"+forkfs::to_string(fs.seek(args[1],signed_number(args[2]),origin))+"}\n";
     }
-    if(op=="fs-hread-next"){auto b=fs.handle_read_next(args[1],number(args[2]));return std::string(b.begin(),b.end());}
+    if(op=="fs-hread-next"){auto b=fs.handle_read_next(args[1],number(args[2]));return forkfs::String(b.begin(),b.end());}
     if(op=="fs-hwrite-next") {
         auto written=fs.handle_write_next(args[1],std::vector<unsigned char>(args[2].begin(),args[2].end()));
-        return "{\"written\":"+std::to_string(written)+"}\n";
+        return "{\"written\":"+forkfs::to_string(written)+"}\n";
     }
-    if(op=="fs-hread"){auto b=fs.handle_read(args[1],number(args[2]),number(args[3]));return std::string(b.begin(),b.end());}
+    if(op=="fs-hread"){auto b=fs.handle_read(args[1],number(args[2]),number(args[3]));return forkfs::String(b.begin(),b.end());}
     if(op=="fs-punch-hole"){fs.punch_hole(args[1],number(args[2]),number(args[3]));return store.status();}
     if(op=="fs-hpunch-hole"){fs.handle_punch_hole(args[1],number(args[2]),number(args[3]));return store.status();}
     if(op=="fs-happend") {
         auto offset=fs.handle_append(args[1],std::vector<unsigned char>(args[2].begin(),args[2].end()));
-        return "{\"offset\":"+std::to_string(offset)+",\"written\":"+std::to_string(args[2].size())+"}\n";
+        return "{\"offset\":"+forkfs::to_string(offset)+",\"written\":"+forkfs::to_string(args[2].size())+"}\n";
     }
     if(op=="fs-readlink")return fs.readlink(args[1]);
     if(op=="fs-clone-file"){fs.clone_file(args[1],args[2]);return store.status();}
@@ -702,7 +702,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
     if(op=="fs-snapshot")return "{\"revision_id\":\""+fs.snapshot(args[1])+"\"}\n";
     if(op=="fs-append") {
         auto offset=fs.append(args[1],std::vector<unsigned char>(args[2].begin(),args[2].end()));
-        return "{\"offset\":"+std::to_string(offset)+",\"written\":"+std::to_string(args[2].size())+"}\n";
+        return "{\"offset\":"+forkfs::to_string(offset)+",\"written\":"+forkfs::to_string(args[2].size())+"}\n";
     }
     if(op=="fs-setflags" || op=="fs-lsetflags" || op=="fs-hsetflags") {
         auto flags=parse_file_flags(args[2]);
@@ -747,7 +747,7 @@ std::string dispatch(Container& store,Sessions& sessions,std::vector<std::string
 }
 struct AsyncRemoteJob {
     std::atomic<bool> finished{false};
-    std::string reply;
+    forkfs::String reply;
     std::thread worker;
 };
 struct WakePipe {
@@ -761,7 +761,7 @@ struct WakePipe {
     void drain() const {char buf[64];while(read(fds[0],buf,sizeof(buf))>0){}}
 };
 struct Peer {
-    int fd;std::string in,out;size_t sent=0;bool done=false,close_after_reply=false;
+    int fd;forkfs::String in,out;size_t sent=0;bool done=false,close_after_reply=false;
     std::shared_ptr<AsyncRemoteJob> async_job;
     Clock::time_point deadline=Clock::now()+std::chrono::seconds(30);
     explicit Peer(int n):fd(n){}
@@ -855,7 +855,7 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                 frame_parsed=true;
                                 if(is_remote_revision_command(fields[0])){
                                     for(const auto& a:fields){
-                                        if(a.find('\0')!=std::string::npos)throw RpcError(EINVAL,"NUL in RPC argument");
+                                        if(a.find('\0')!=forkfs::String::npos)throw RpcError(EINVAL,"NUL in RPC argument");
                                     }
                                     if(active_jobs.size()>=kMaxConcurrentRemoteJobs){
                                         throw RpcError(EBUSY,"too many concurrent remote revision operations");
@@ -864,7 +864,7 @@ void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& st
                                     active_jobs.push_back(job);
                                     const WakePipe* wake_ptr=&wake;
                                     auto safe_err=[](uint32_t code,const char* what){
-                                        std::string msg=what?what:"error";
+                                        forkfs::String msg=what?what:"error";
                                         if(msg.size()>4096)msg.resize(4096);
                                         return response(code,msg);
                                     };

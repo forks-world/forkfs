@@ -9,14 +9,14 @@
 using forkfs::Container;using forkfs::Namespace;using forkfs::NamespaceView;using Bytes=std::vector<unsigned char>;
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("clone_file check failed at "+std::to_string(line));}
 template<class F> static int error(F f){try{f();}catch(const std::system_error& e){return e.code().value();}catch(const std::exception&){return 1;}return 0;}
-static std::string state(const std::string& status){std::string out;for(const auto* key:{"last_committed_seq","object_roots","indexed_objects"}){auto p=status.find("\""+std::string(key)+"\":");check(p!=status.npos);p+=strlen(key)+3;auto e=status.find_first_not_of("0123456789",p);out+=status.substr(p,e-p)+"/";}return out;}
-static std::string prefix(const std::string& kind,const std::string& id){return std::string("\0forkfs/",8)+kind+"/"+id+"/";}
-static std::map<std::string,NamespaceView::ObjectId> refs(const NamespaceView& view,const std::string& p){
- std::map<std::string,NamespaceView::ObjectId> out;for(const auto& key:view.keys(p)){auto id=view.reference(key);check(id.has_value());out.emplace(key.substr(p.size()),*id);}return out;
+static forkfs::String state(const forkfs::String& status){forkfs::String out;for(const auto* key:{"last_committed_seq","object_roots","indexed_objects"}){auto p=status.find("\""+forkfs::String(key)+"\":");check(p!=status.npos);p+=strlen(key)+3;auto e=status.find_first_not_of("0123456789",p);out+=status.substr(p,e-p)+"/";}return out;}
+static forkfs::String prefix(const forkfs::String& kind,const forkfs::String& id){return forkfs::String("\0forkfs/",8)+kind+"/"+id+"/";}
+static std::map<forkfs::String,NamespaceView::ObjectId> refs(const NamespaceView& view,const forkfs::String& p){
+ std::map<forkfs::String,NamespaceView::ObjectId> out;for(const auto& key:view.keys(p)){auto id=view.reference(key);check(id.has_value());out.emplace(key.substr(p.size()),*id);}return out;
 }
 int main(){char pattern[]="/tmp/ff-clone-file-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
- try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
-  std::string source_id,clone_id,sparse_id,sparse_clone_id,empty_id,empty_clone_id,inline_id,inline_clone_id;
+ try{for(bool legacy:{false,true}){auto path=forkfs::String(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
+  forkfs::String source_id,clone_id,sparse_id,sparse_clone_id,empty_id,empty_clone_id,inline_id,inline_clone_id;
   {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/d");
    fs.write("/d/empty",{});fs.clone_file("/d/empty","/empty-copy");empty_id=fs.lstat("/d/empty").id;empty_clone_id=fs.lstat("/empty-copy").id;
    fs.write("/inline",Bytes{'b',0,'i','n'});fs.clone_file("/inline","/inline-copy");inline_id=fs.lstat("/inline").id;inline_clone_id=fs.lstat("/inline-copy").id;
@@ -61,7 +61,7 @@ int main(){char pattern[]="/tmp/ff-clone-file-XXXXXX";auto tmp=mkdtemp(pattern);
     check(fs.handle_read(handle,0,6)==Bytes({'h','a','n','d','l','e'})&&fs.handle_read(duplicate,0,6)==Bytes({'h','a','n','d','l','e'}));
     check(fs.read("/handle-copy")==Bytes({'h','a','n','d','l','e'}));fs.close(duplicate);fs.close(handle);store.collect_garbage();
     check(fs.read("/handle-copy")==Bytes({'h','a','n','d','l','e'}));}
-   auto opened=legacy?std::string{}:fs.open("/clone",Namespace::Access::Read);
+   auto opened=legacy?forkfs::String{}:fs.open("/clone",Namespace::Access::Read);
    fs.remove("/clone",false);if(!legacy){check(fs.handle_read(opened,0,1)==Bytes{'C'});fs.close(opened);store.collect_garbage();}
    check(work.read_at("/clone",0,1)==Bytes(data.begin(),data.begin()+1));fs.verify();work.verify();store.verify();
    if(!legacy)store.collect_garbage();
@@ -72,8 +72,8 @@ int main(){char pattern[]="/tmp/ff-clone-file-XXXXXX";auto tmp=mkdtemp(pattern);
    auto source_chunks=refs(base,prefix("chunk",source_id)),clone_chunks=refs(base,prefix("chunk",clone_id));check(source_chunks==clone_chunks&&source_chunks.size()==5);
    auto sparse=refs(base,prefix("chunk",sparse_id)),sparse_clone=refs(base,prefix("chunk",sparse_clone_id));check(sparse==sparse_clone&&sparse.size()==2);
    auto source_xattrs=refs(base,prefix("xattr",source_id)),clone_xattrs=refs(base,prefix("xattr",clone_id));check(source_xattrs==clone_xattrs&&source_xattrs.size()==1);
-   auto a=base.reference(std::string("\0forkfs/content/",16)+inline_id),b=base.reference(std::string("\0forkfs/content/",16)+inline_clone_id);check(a&&b&&*a==*b);
-   auto e=base.reference(std::string("\0forkfs/content/",16)+empty_id),ec=base.reference(std::string("\0forkfs/content/",16)+empty_clone_id);check(e&&ec&&*e==*ec);
+   auto a=base.reference(forkfs::String("\0forkfs/content/",16)+inline_id),b=base.reference(forkfs::String("\0forkfs/content/",16)+inline_clone_id);check(a&&b&&*a==*b);
+   auto e=base.reference(forkfs::String("\0forkfs/content/",16)+empty_id),ec=base.reference(forkfs::String("\0forkfs/content/",16)+empty_clone_id);check(e&&ec&&*e==*ec);
   }
   {Container store(path);Namespace fs(store),base(store,"base",true),work(store,"work");
    check(base.read_at("/clone",0,1)==Bytes{1}&&work.read_at("/clone",0,1)==Bytes{1});

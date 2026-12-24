@@ -11,7 +11,7 @@ using Bytes=std::vector<unsigned char>;
 void check(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 int main() {
     char pattern[]="/tmp/ff-lsm-XXXXXX";char* directory=mkdtemp(pattern);if(!directory)return 1;
-    std::string path=std::string(directory)+"/store";
+    forkfs::String path=forkfs::String(directory)+"/store";
     try {
         forkfs::Container::create(path);
         {
@@ -26,11 +26,11 @@ int main() {
                 if(i==10)branch.snapshot("ten");
                 if(i==35)branch.snapshot("thirty-five");
             }
-            for(int i=0;i<160;++i)branch.write("/files/f"+std::to_string(i),Bytes{static_cast<unsigned char>(i)});
+            for(int i=0;i<160;++i)branch.write("/files/f"+forkfs::to_string(i),Bytes{static_cast<unsigned char>(i)});
             check(branch.list("/files").size()==160,"directory scan lost keys across runs");
             branch.compact();check(branch.run_count()<=3,"image partitioning produced too many runs");
-            auto before=std::filesystem::file_size(path);
-            branch.write("/file",Bytes{81});auto appended=std::filesystem::file_size(path)-before;
+            auto before=std::filesystem::file_size(path.c_str());
+            branch.write("/file",Bytes{81});auto appended=std::filesystem::file_size(path.c_str())-before;
             check(appended<8192,"single-key update rewrote full namespace metadata");
             branch.snapshot("before-delete");branch.remove("/file",false);
             branch.compact();
@@ -52,7 +52,7 @@ int main() {
         }
         // Build a preceding FFMAN001 fixture through the trusted journal API.
         // It must stay readable and become a shared base during incremental writes.
-        std::string legacy_path=std::string(directory)+"/legacy";
+        forkfs::String legacy_path=forkfs::String(directory)+"/legacy";
         forkfs::Container::create(legacy_path);
         {forkfs::Container container(legacy_path);forkfs::Namespace(container).initialize();}
         int fd=open(legacy_path.c_str(),O_RDWR|O_CLOEXEC);
@@ -60,7 +60,7 @@ int main() {
         try {
             check(flock(fd,LOCK_EX|LOCK_NB)==0,"cannot lock legacy fixture");
             std::array<unsigned char,16> repo{};check(pread(fd,repo.data(),16,16)==16,"cannot read fixture identity");
-            forkfs::Journal journal(fd,repo);auto keys=journal.keys(std::string("\0forkfs/",8));
+            forkfs::Journal journal(fd,repo);auto keys=journal.keys(forkfs::String("\0forkfs/",8));
             Bytes manifest(12);memcpy(manifest.data(),"FFMAN001",8);
             auto store32=[](unsigned char* p,uint32_t n){for(unsigned i=0;i<4;++i)p[i]=static_cast<unsigned char>(n>>(8*i));};
             store32(manifest.data()+8,keys.size());
@@ -69,7 +69,7 @@ int main() {
                 memcpy(manifest.data()+at+4,key.data(),key.size());auto id=journal.root_object(key);
                 memcpy(manifest.data()+at+4+key.size(),id.data(),32);
             }
-            journal.transact(journal.sequence(),{{std::string("\0forkfs-history/",16)+"world/legacy",manifest}});
+            journal.transact(journal.sequence(),{{forkfs::String("\0forkfs-history/",16)+"world/legacy",manifest}});
             close(fd);fd=-1;
         } catch(...) {if(fd>=0)close(fd);throw;}
         {

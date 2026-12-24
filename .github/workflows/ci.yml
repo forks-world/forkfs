@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize storage dependency
-        run: git submodule update --init third_party/leveldb
+        run: git submodule update --init third_party/leveldb third_party/smallstring third_party/fmt
       - name: Install Linux dependencies
         run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev
       - name: Configure Release
@@ -52,7 +52,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Initialize storage dependency
-        run: git submodule update --init third_party/leveldb
+        run: git submodule update --init third_party/leveldb third_party/smallstring third_party/fmt
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y g++-14 libssl-dev libfuse3-dev fuse3 pkg-config

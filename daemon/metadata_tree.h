@@ -1,4 +1,5 @@
 #pragma once
+#include "forkfs_string.h"
 #include "journal.h"
 namespace leveldb {class Cache;}
 namespace forkfs {
@@ -38,15 +39,15 @@ class MetadataTree {
 public:
     using Id=std::array<unsigned char,32>;
     using Bytes=std::vector<unsigned char>;
-    using Map=std::map<std::string,Id>;
-    using Changes=std::map<std::string,std::optional<Id>>;
-    using Range=std::pair<std::string,std::string>;
+    using Map=std::map<forkfs::String,Id>;
+    using Changes=std::map<forkfs::String,std::optional<Id>>;
+    using Range=std::pair<forkfs::String,forkfs::String>;
     MetadataTree(const Journal& store,Id root={},MetadataNodeCache* shared_nodes=nullptr)
         :store_(store),root_(root),shared_nodes_(shared_nodes) {}
-    std::optional<Id> lookup(const std::string& key) const;
-    std::vector<std::string> keys(const std::string& prefix) const;
-    std::vector<std::string> page(const std::string& prefix,const std::string& after,size_t limit) const;
-    std::vector<std::pair<std::string,Id>> page_references(const std::string& prefix,const std::string& after,size_t limit) const;
+    std::optional<Id> lookup(const forkfs::String& key) const;
+    std::vector<forkfs::String> keys(const forkfs::String& prefix) const;
+    std::vector<forkfs::String> page(const forkfs::String& prefix,const forkfs::String& after,size_t limit) const;
+    std::vector<std::pair<forkfs::String,Id>> page_references(const forkfs::String& prefix,const forkfs::String& after,size_t limit) const;
     Map entries() const;
     struct Plan {Bytes manifest;std::vector<Bytes> objects;};
     // One editor per publication session. Plans may be retried or composed
@@ -61,10 +62,10 @@ public:
     // Sum each referenced payload's length rounded to 512-byte units. Missing
     // sparse positions have no leaf and contribute zero; shared positions count
     // per reference, not as exclusive ownership of repository disk blocks.
-    uint64_t allocated_bytes(const std::string& prefix,AllocationCache& cache) const;
+    uint64_t allocated_bytes(const forkfs::String& prefix,AllocationCache& cache) const;
 private:
     friend class MetadataNodeCache;
-    struct Node {std::string key;Id value{},left{},right{};};
+    struct Node {forkfs::String key;Id value{},left{},right{};};
     using NodePtr=std::shared_ptr<const Node>;
     const Journal& store_;
     Id root_;
@@ -76,14 +77,14 @@ private:
     const Node& node(const Id& id) const;
     Node load_node(const Id& id) const;
     template<class Collect>
-    void visit_page(const std::string& prefix,const std::string& after,size_t limit,Collect collect) const;
+    void visit_page(const forkfs::String& prefix,const forkfs::String& after,size_t limit,Collect collect) const;
     static bool higher(const Node& a,const Node& b);
     Id make(const Node& node);
     unsigned height(Id root,unsigned depth,TreeHeightCache* shared) const;
     // Editing is iterative: intermediate batch trees may exceed the final limit.
-    Id set(Id root,const std::string& key,const std::optional<Id>& value);
+    Id set(Id root,const forkfs::String& key,const std::optional<Id>& value);
     Id merge(Id left,Id right);
-    std::pair<Id,Id> split(Id root,const std::string& boundary);
+    std::pair<Id,Id> split(Id root,const forkfs::String& boundary);
 };
 
 // Repository-owned cache of decoded, verified nodes keyed by content ID.

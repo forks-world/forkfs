@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <string>
+#include "forkfs_string.h"
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -31,22 +31,22 @@ ObjectId rev_canonical_object_id(const unsigned char* data, size_t len);
 ObjectId rev_canonical_object_id(std::string_view data);
 ObjectId rev_canonical_object_id(const Bytes& data);
 
-std::string rev_hex_encode(const unsigned char* data, size_t len);
-std::string rev_hex_encode(const ObjectId& id);
-std::string rev_hex_encode(const RepoIdBytes& id);
+forkfs::String rev_hex_encode(const unsigned char* data, size_t len);
+forkfs::String rev_hex_encode(const ObjectId& id);
+forkfs::String rev_hex_encode(const RepoIdBytes& id);
 std::optional<ObjectId> rev_hex_decode_32(std::string_view hex);
 std::optional<RepoIdBytes> rev_hex_decode_16(std::string_view hex);
-std::string rev_random_hex(size_t num_bytes);
-std::string rev_url_encode(std::string_view value);
-std::optional<std::string> rev_url_decode(std::string_view value);
+forkfs::String rev_random_hex(size_t num_bytes);
+forkfs::String rev_url_encode(std::string_view value);
+std::optional<forkfs::String> rev_url_decode(std::string_view value);
 std::optional<uint64_t> rev_parse_u64_string(std::string_view text);
 
 // --- Strict JSON DOM (zero third-party dependencies) ---
 struct RevJson {
     using Null = std::nullptr_t;
     using Array = std::vector<RevJson>;
-    using Object = std::map<std::string, RevJson>;
-    using Storage = std::variant<Null, bool, int64_t, double, std::string, Array, Object>;
+    using Object = std::map<forkfs::String, RevJson>;
+    using Storage = std::variant<Null, bool, int64_t, double, forkfs::String, Array, Object>;
 
     Storage data = nullptr;
 
@@ -56,21 +56,21 @@ struct RevJson {
     RevJson(int64_t v) : data(v) {}
     RevJson(int v) : data(static_cast<int64_t>(v)) {}
     RevJson(double v) : data(v) {}
-    RevJson(std::string v) : data(std::move(v)) {}
-    RevJson(const char* v) : data(std::string(v)) {}
+    RevJson(forkfs::String v) : data(std::move(v)) {}
+    RevJson(const char* v) : data(forkfs::String(v)) {}
     RevJson(Array v) : data(std::move(v)) {}
     RevJson(Object v) : data(std::move(v)) {}
 
     bool is_null() const { return std::holds_alternative<Null>(data); }
     bool is_bool() const { return std::holds_alternative<bool>(data); }
     bool is_int() const { return std::holds_alternative<int64_t>(data); }
-    bool is_string() const { return std::holds_alternative<std::string>(data); }
+    bool is_string() const { return std::holds_alternative<forkfs::String>(data); }
     bool is_array() const { return std::holds_alternative<Array>(data); }
     bool is_object() const { return std::holds_alternative<Object>(data); }
 
     bool as_bool() const { return std::get<bool>(data); }
     int64_t as_int() const { return std::get<int64_t>(data); }
-    const std::string& as_string() const { return std::get<std::string>(data); }
+    const forkfs::String& as_string() const { return std::get<forkfs::String>(data); }
     const Array& as_array() const { return std::get<Array>(data); }
     const Object& as_object() const { return std::get<Object>(data); }
 };
@@ -78,11 +78,11 @@ struct RevJson {
 struct RevJsonParseResult {
     bool ok = false;
     RevJson value;
-    std::string error;
+    forkfs::String error;
 };
 
 RevJsonParseResult rev_parse_json_strict(std::string_view text);
-std::string rev_serialize_json(const RevJson& v);
+forkfs::String rev_serialize_json(const RevJson& v);
 
 // --- Revision Descriptor (FFREV001) ---
 struct RevDescriptor {
@@ -101,7 +101,7 @@ struct RevPackRecord {
 
 struct RevPackDecodeResult {
     bool ok = false;
-    std::string error;
+    forkfs::String error;
     std::vector<RevPackRecord> records;
     uint64_t total_payload_bytes = 0;
 };
@@ -125,7 +125,7 @@ struct RevInventoryEntry {
 struct RevDecodedInventoryNode {
     bool is_branch = false;
     uint8_t prefix_nibbles = 0;
-    std::string prefix;
+    forkfs::String prefix;
     uint64_t subtree_object_count = 0;
     uint64_t subtree_payload_bytes = 0;
     std::vector<RevInventoryEntry> entries;
@@ -135,7 +135,7 @@ struct RevDecodedInventoryNode {
 
 struct RevInventoryVerifyResult {
     bool ok = false;
-    std::string error;
+    forkfs::String error;
     RevDecodedInventoryNode node;
 };
 

@@ -1,5 +1,5 @@
 #pragma once
-#include <string>
+#include "forkfs_string.h"
 #include <vector>
 #include <csignal>
 #include <stdexcept>
@@ -55,30 +55,30 @@ inline int rpc_posix_error(std::string_view message) {
     return EIO;
 }
 class RpcError:public std::runtime_error {
-public:int code;RpcError(int value,const std::string& message):std::runtime_error(message),code(value){}
+public:int code;RpcError(int value,const forkfs::String& message):std::runtime_error(message.c_str()),code(value){}
 };
 // Same-UID control protocol; the optional FSKit frontend uses the inode operations.
 // This transport is not an agent sandbox.
 void serve_rpc(int listener,Container& container,const volatile sig_atomic_t& stopping);
 // FSKit uses mutually authenticated loopback TCP to cross App Sandbox.
 // The private mount descriptor carries a fresh per-bridge 256-bit key.
-struct LoopbackEndpoint { uint16_t port=0; std::string key; };
-std::string request_rpc(const std::string& socket,const std::vector<std::string>& fields,const LoopbackEndpoint* loopback=nullptr);
+struct LoopbackEndpoint { uint16_t port=0; forkfs::String key; };
+forkfs::String request_rpc(const forkfs::String& socket,const std::vector<forkfs::String>& fields,const LoopbackEndpoint* loopback=nullptr);
 
 // Reusable keep-alive RPC connection (single authenticated connection across sequential requests).
 // Callers must serialize concurrent calls externally.
 class RpcConnection {
 public:
-    explicit RpcConnection(std::string socket, std::optional<LoopbackEndpoint> loopback = std::nullopt);
+    explicit RpcConnection(forkfs::String socket, std::optional<LoopbackEndpoint> loopback = std::nullopt);
     ~RpcConnection();
     RpcConnection(const RpcConnection&) = delete;
     RpcConnection& operator=(const RpcConnection&) = delete;
-    std::string request(const std::vector<std::string>& fields);
+    forkfs::String request(const std::vector<forkfs::String>& fields);
     void close() noexcept;
 private:
     void connect_locked(std::chrono::steady_clock::time_point deadline);
     bool peer_closed() const;
-    std::string socket_;
+    forkfs::String socket_;
     std::optional<LoopbackEndpoint> loopback_;
     int fd_ = -1;
 };

@@ -11,7 +11,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <string>
+#include "forkfs_string.h"
 #include <string_view>
 #include <vector>
 
@@ -19,18 +19,18 @@ namespace forkfs::revsvc {
 
 struct ApiError : public std::runtime_error {
     int http_status = 500;
-    std::string code;
+    forkfs::String code;
     bool retryable = false;
     std::optional<RevJson> details;
     int retry_after_seconds = 0;
 
     ApiError(int status,
-             std::string err_code,
-             std::string msg,
+             forkfs::String err_code,
+             forkfs::String msg,
              bool is_retryable = false,
              std::optional<RevJson> err_details = std::nullopt,
              int retry_after = 0)
-        : std::runtime_error(msg),
+        : std::runtime_error(msg.c_str()),
           http_status(status),
           code(std::move(err_code)),
           retryable(is_retryable),
@@ -60,9 +60,9 @@ struct StoreConfig {
 
 struct StoredResponse {
     int http_status = 200;
-    std::string content_type = "application/json";
+    forkfs::String content_type = "application/json";
     Bytes body;
-    std::map<std::string, std::string> extra_headers;
+    std::map<forkfs::String, forkfs::String> extra_headers;
 };
 
 struct ValidatedClosure {
@@ -73,13 +73,13 @@ struct ValidatedClosure {
     uint64_t object_count = 0;
     uint64_t payload_bytes = 0;
     std::vector<RevInventoryEntry> sorted_entries;
-    std::vector<std::string> codecs_used;
+    std::vector<forkfs::String> codecs_used;
 };
 
 bool is_valid_ref_name(std::string_view name);
 bool is_valid_idempotency_key(std::string_view key);
 std::optional<int64_t> parse_rfc3339_utc_seconds(std::string_view s);
-std::string format_rfc3339_utc(int64_t epoch_seconds);
+forkfs::String format_rfc3339_utc(int64_t epoch_seconds);
 int64_t now_utc_seconds();
 
 class RevSvcStore {
@@ -105,92 +105,92 @@ public:
         std::optional<uint64_t> expected_payload_bytes = std::nullopt) const;
 
     // --- Repository API operations ---
-    RevJson get_capabilities(const std::string& repo_id,
-                             const std::string& principal_id,
-                             const std::vector<std::string>& roles);
+    RevJson get_capabilities(const forkfs::String& repo_id,
+                             const forkfs::String& principal_id,
+                             const std::vector<forkfs::String>& roles);
 
-    RevJson list_refs(const std::string& repo_id,
-                      const std::string& prefix,
-                      const std::string& cursor,
+    RevJson list_refs(const forkfs::String& repo_id,
+                      const forkfs::String& prefix,
+                      const forkfs::String& cursor,
                       size_t limit);
 
-    RevJson get_ref(const std::string& repo_id,
-                    const std::string& ref_name,
-                    const std::string& at_timestamp);
+    RevJson get_ref(const forkfs::String& repo_id,
+                    const forkfs::String& ref_name,
+                    const forkfs::String& at_timestamp);
 
-    RevJson get_reflog(const std::string& repo_id,
-                       const std::string& ref_name,
-                       const std::string& since_ts,
-                       const std::string& until_ts,
-                       const std::string& cursor,
+    RevJson get_reflog(const forkfs::String& repo_id,
+                       const forkfs::String& ref_name,
+                       const forkfs::String& since_ts,
+                       const forkfs::String& until_ts,
+                       const forkfs::String& cursor,
                        size_t limit);
 
-    StoredResponse cas_ref(const std::string& repo_id,
-                           const std::string& principal_id,
-                           const std::string& ref_name,
-                           const std::string& idempotency_key,
+    StoredResponse cas_ref(const forkfs::String& repo_id,
+                           const forkfs::String& principal_id,
+                           const forkfs::String& ref_name,
+                           const forkfs::String& idempotency_key,
                            const RevJson& body);
 
-    RevJson get_receipt_by_id(const std::string& repo_id, const std::string& receipt_id);
-    RevJson get_receipt_by_request(const std::string& repo_id,
-                                   const std::string& principal_id,
-                                   const std::string& ref_name,
-                                   const std::string& request_id);
+    RevJson get_receipt_by_id(const forkfs::String& repo_id, const forkfs::String& receipt_id);
+    RevJson get_receipt_by_request(const forkfs::String& repo_id,
+                                   const forkfs::String& principal_id,
+                                   const forkfs::String& ref_name,
+                                   const forkfs::String& request_id);
 
-    StoredResponse create_upload(const std::string& repo_id,
-                                 const std::string& principal_id,
-                                 const std::string& idempotency_key,
+    StoredResponse create_upload(const forkfs::String& repo_id,
+                                 const forkfs::String& principal_id,
+                                 const forkfs::String& idempotency_key,
                                  const RevJson& body);
 
-    RevJson get_upload(const std::string& repo_id, const std::string& upload_id);
+    RevJson get_upload(const forkfs::String& repo_id, const forkfs::String& upload_id);
 
-    RevJson renew_upload(const std::string& repo_id,
-                         const std::string& upload_id,
+    RevJson renew_upload(const forkfs::String& repo_id,
+                         const forkfs::String& upload_id,
                          const RevJson& body);
 
-    RevJson delete_upload(const std::string& repo_id, const std::string& upload_id);
+    RevJson delete_upload(const forkfs::String& repo_id, const forkfs::String& upload_id);
 
-    RevJson query_missing_objects(const std::string& repo_id,
-                                  const std::string& upload_id,
+    RevJson query_missing_objects(const forkfs::String& repo_id,
+                                  const forkfs::String& upload_id,
                                   const RevJson& body);
 
-    StoredResponse upload_pack(const std::string& repo_id,
-                               const std::string& principal_id,
-                               const std::string& upload_id,
-                               const std::string& idempotency_key,
+    StoredResponse upload_pack(const forkfs::String& repo_id,
+                               const forkfs::String& principal_id,
+                               const forkfs::String& upload_id,
+                               const forkfs::String& idempotency_key,
                                const Bytes& pack_bytes);
 
-    StoredResponse commit_upload(const std::string& repo_id,
-                                 const std::string& principal_id,
-                                 const std::string& upload_id,
-                                 const std::string& idempotency_key,
+    StoredResponse commit_upload(const forkfs::String& repo_id,
+                                 const forkfs::String& principal_id,
+                                 const forkfs::String& upload_id,
+                                 const forkfs::String& idempotency_key,
                                  const RevJson& body);
 
-    RevJson get_revision_meta(const std::string& repo_id, const std::string& rev_hex);
+    RevJson get_revision_meta(const forkfs::String& repo_id, const forkfs::String& rev_hex);
 
-    RevJson get_revision_ancestry(const std::string& repo_id,
-                                  const std::string& rev_hex,
-                                  const std::string& cursor,
+    RevJson get_revision_ancestry(const forkfs::String& repo_id,
+                                  const forkfs::String& rev_hex,
+                                  const forkfs::String& cursor,
                                   size_t limit);
 
-    Bytes get_inventory_node(const std::string& repo_id,
-                             const std::string& rev_hex,
-                             const std::string& node_hex);
+    Bytes get_inventory_node(const forkfs::String& repo_id,
+                             const forkfs::String& rev_hex,
+                             const forkfs::String& node_hex);
 
-    Bytes batch_get_objects(const std::string& repo_id, const RevJson& body);
+    Bytes batch_get_objects(const forkfs::String& repo_id, const RevJson& body);
 
-    StoredResponse create_pin(const std::string& repo_id,
-                              const std::string& principal_id,
-                              const std::string& idempotency_key,
+    StoredResponse create_pin(const forkfs::String& repo_id,
+                              const forkfs::String& principal_id,
+                              const forkfs::String& idempotency_key,
                               const RevJson& body);
 
-    RevJson get_pin(const std::string& repo_id, const std::string& pin_id);
+    RevJson get_pin(const forkfs::String& repo_id, const forkfs::String& pin_id);
 
-    RevJson renew_pin(const std::string& repo_id,
-                      const std::string& pin_id,
+    RevJson renew_pin(const forkfs::String& repo_id,
+                      const forkfs::String& pin_id,
                       const RevJson& body);
 
-    RevJson delete_pin(const std::string& repo_id, const std::string& pin_id);
+    RevJson delete_pin(const forkfs::String& repo_id, const forkfs::String& pin_id);
 
 private:
     using SortedIdList = std::vector<ObjectId>;
@@ -202,8 +202,8 @@ private:
     };
 
     struct RefListView {
-        std::string prefix;
-        std::vector<std::string> names;
+        forkfs::String prefix;
+        std::vector<forkfs::String> names;
         int64_t expires_at = 0;
         uint64_t seq = 0;
     };
@@ -218,7 +218,7 @@ private:
         std::map<ObjectId, IdListCacheEntry> scope_cache;
         size_t scope_cache_entries = 0;
         // Ephemeral fixed-name snapshot views for paginated GET /refs (cleared on restart/expiry).
-        std::map<std::string, RefListView> ref_views;
+        std::map<forkfs::String, RefListView> ref_views;
         uint64_t next_ref_view_seq = 1;
         // Set when an apply_cas_tx() fails mid-flight so subsequent ops replay pending WAL before proceeding.
         bool has_pending_tx = false;
@@ -226,69 +226,69 @@ private:
 
     StoreConfig cfg_;
     int data_dir_lock_fd_ = -1;
-    std::string locked_data_dir_key_;
+    forkfs::String locked_data_dir_key_;
     std::mutex repos_mu_;
-    std::map<std::string, std::shared_ptr<RepoState>> repos_;
+    std::map<forkfs::String, std::shared_ptr<RepoState>> repos_;
 
     void release_data_dir_lock() noexcept;
 
-    std::shared_ptr<RepoState> repo_state(const std::string& repo_id);
+    std::shared_ptr<RepoState> repo_state(const forkfs::String& repo_id);
     void require_writable() const;
-    RepoIdBytes parse_repo_id(const std::string& repo_id) const;
+    RepoIdBytes parse_repo_id(const forkfs::String& repo_id) const;
 
-    std::filesystem::path repo_dir(const std::string& repo_id) const;
-    std::filesystem::path object_path(const std::string& repo_id, const ObjectId& oid) const;
-    std::filesystem::path revision_path(const std::string& repo_id, const ObjectId& rev_id) const;
-    std::filesystem::path inventory_path(const std::string& repo_id, const ObjectId& node_hash) const;
-    std::filesystem::path ref_path(const std::string& repo_id, const std::string& ref_name) const;
-    std::filesystem::path reflog_path(const std::string& repo_id, const std::string& ref_name) const;
-    std::filesystem::path upload_meta_path(const std::string& repo_id, const std::string& upload_id) const;
-    std::filesystem::path upload_stage_dir(const std::string& repo_id, const std::string& upload_id) const;
-    std::filesystem::path pin_path(const std::string& repo_id, const std::string& pin_id) const;
-    std::filesystem::path receipt_id_path(const std::string& repo_id, const std::string& receipt_id) const;
-    std::filesystem::path receipt_req_path(const std::string& repo_id,
-                                           const std::string& principal_id,
-                                           const std::string& ref_name,
-                                           const std::string& request_id) const;
-    std::filesystem::path idempotency_path(const std::string& repo_id,
-                                           const std::string& principal_id,
-                                           const std::string& scope_key,
-                                           const std::string& idempotency_key) const;
-    std::filesystem::path tx_dir(const std::string& repo_id) const;
+    std::filesystem::path repo_dir(const forkfs::String& repo_id) const;
+    std::filesystem::path object_path(const forkfs::String& repo_id, const ObjectId& oid) const;
+    std::filesystem::path revision_path(const forkfs::String& repo_id, const ObjectId& rev_id) const;
+    std::filesystem::path inventory_path(const forkfs::String& repo_id, const ObjectId& node_hash) const;
+    std::filesystem::path ref_path(const forkfs::String& repo_id, const forkfs::String& ref_name) const;
+    std::filesystem::path reflog_path(const forkfs::String& repo_id, const forkfs::String& ref_name) const;
+    std::filesystem::path upload_meta_path(const forkfs::String& repo_id, const forkfs::String& upload_id) const;
+    std::filesystem::path upload_stage_dir(const forkfs::String& repo_id, const forkfs::String& upload_id) const;
+    std::filesystem::path pin_path(const forkfs::String& repo_id, const forkfs::String& pin_id) const;
+    std::filesystem::path receipt_id_path(const forkfs::String& repo_id, const forkfs::String& receipt_id) const;
+    std::filesystem::path receipt_req_path(const forkfs::String& repo_id,
+                                           const forkfs::String& principal_id,
+                                           const forkfs::String& ref_name,
+                                           const forkfs::String& request_id) const;
+    std::filesystem::path idempotency_path(const forkfs::String& repo_id,
+                                           const forkfs::String& principal_id,
+                                           const forkfs::String& scope_key,
+                                           const forkfs::String& idempotency_key) const;
+    std::filesystem::path tx_dir(const forkfs::String& repo_id) const;
 
-    void apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const;
-    void apply_pin_create_tx(const std::string& repo_id, const RevJson::Object& tx) const;
-    void apply_upload_create_tx(const std::string& repo_id, const RevJson::Object& tx) const;
-    void reclaim_upload_staging(const std::string& repo_id, const std::string& upload_id) const;
-    void sweep_terminal_upload_staging_locked(const std::string& repo_id) const;
-    void recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const;
+    void apply_cas_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const;
+    void apply_pin_create_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const;
+    void apply_upload_create_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const;
+    void reclaim_upload_staging(const forkfs::String& repo_id, const forkfs::String& upload_id) const;
+    void sweep_terminal_upload_staging_locked(const forkfs::String& repo_id) const;
+    void recover_repo_pending_transactions_locked(RepoState& st, const forkfs::String& repo_id) const;
     void recover_pending_transactions();
 
-    std::optional<Bytes> read_committed_object(const std::string& repo_id, const ObjectId& oid) const;
-    void write_committed_object(const std::string& repo_id, const ObjectId& oid, const Bytes& payload) const;
+    std::optional<Bytes> read_committed_object(const forkfs::String& repo_id, const ObjectId& oid) const;
+    void write_committed_object(const forkfs::String& repo_id, const ObjectId& oid, const Bytes& payload) const;
     std::optional<RevJson> read_json_file(const std::filesystem::path& p) const;
     void write_json_file(const std::filesystem::path& p, const RevJson& v) const;
 
-    std::optional<StoredResponse> check_idempotency(const std::string& repo_id,
-                                                    const std::string& principal_id,
-                                                    const std::string& scope_key,
-                                                    const std::string& idempotency_key,
-                                                    const std::string& request_hash) const;
-    void save_idempotency(const std::string& repo_id,
-                          const std::string& principal_id,
-                          const std::string& scope_key,
-                          const std::string& idempotency_key,
-                          const std::string& request_hash,
+    std::optional<StoredResponse> check_idempotency(const forkfs::String& repo_id,
+                                                    const forkfs::String& principal_id,
+                                                    const forkfs::String& scope_key,
+                                                    const forkfs::String& idempotency_key,
+                                                    const forkfs::String& request_hash) const;
+    void save_idempotency(const forkfs::String& repo_id,
+                          const forkfs::String& principal_id,
+                          const forkfs::String& scope_key,
+                          const forkfs::String& idempotency_key,
+                          const forkfs::String& request_hash,
                           const StoredResponse& resp) const;
 
-    bool is_revision_verified(const std::string& repo_id, const ObjectId& rev_id) const;
+    bool is_revision_verified(const forkfs::String& repo_id, const ObjectId& rev_id) const;
     std::shared_ptr<const SortedIdList> load_inventory_nodes(RepoState& st,
-                                                             const std::string& repo_id,
+                                                             const forkfs::String& repo_id,
                                                              const ObjectId& rev_id);
     std::shared_ptr<const SortedIdList> load_object_scope(RepoState& st,
-                                                          const std::string& repo_id,
+                                                          const forkfs::String& repo_id,
                                                           const ObjectId& rev_id);
-    bool is_ancestor(const std::string& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
+    bool is_ancestor(const forkfs::String& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
 };
 
 } // namespace forkfs::revsvc

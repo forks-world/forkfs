@@ -18,7 +18,7 @@
 namespace {
 using Bytes = std::vector<unsigned char>;
 
-Bytes bytes_of(const std::string& s) {
+Bytes bytes_of(const forkfs::String& s) {
     return Bytes(s.begin(), s.end());
 }
 
@@ -49,7 +49,7 @@ void test_directory_cursor_pin() {
     fs.initialize();
     fs.mkdir("/dir");
     for (int i = 0; i < 20; ++i) {
-        fs.write("/dir/f" + std::to_string(i), bytes_of("orig-" + std::to_string(i)));
+        fs.write("/dir/f" + forkfs::to_string(i), bytes_of("orig-" + forkfs::to_string(i)));
     }
     auto cursor = fs.open_directory("/dir");
     auto first = fs.read_directory(cursor, 5, true);
@@ -58,10 +58,10 @@ void test_directory_cursor_pin() {
     // Mutate and delete entries so cursor's pinned manifest is no longer world/main.
     for (int round = 0; round < 3; ++round) {
         for (int i = 0; i < 20; ++i) {
-            fs.write("/dir/f" + std::to_string(i), filled(static_cast<unsigned char>(round + i + 1), 4096));
+            fs.write("/dir/f" + forkfs::to_string(i), filled(static_cast<unsigned char>(round + i + 1), 4096));
         }
     }
-    for (int i = 5; i < 20; ++i) fs.remove("/dir/f" + std::to_string(i), false);
+    for (int i = 5; i < 20; ++i) fs.remove("/dir/f" + forkfs::to_string(i), false);
 
     forkfs::GcOptions opts;
     opts.mark_budget = 8;
@@ -75,13 +75,13 @@ void test_directory_cursor_pin() {
     // Cursor must still read every remaining original entry with original size!
     size_t total_names = first.names.size();
     for (const auto& e : first.entries) {
-        CHECK(e.inode.size == std::string("orig-").size() + e.name.size() - 1);
+        CHECK(e.inode.size == forkfs::String("orig-").size() + e.name.size() - 1);
     }
     while (true) {
         auto page = fs.read_directory(cursor, 6, true);
         total_names += page.names.size();
         for (const auto& e : page.entries) {
-            CHECK(e.inode.size == std::string("orig-").size() + e.name.size() - 1);
+            CHECK(e.inode.size == forkfs::String("orig-").size() + e.name.size() - 1);
         }
         if (page.eof) break;
     }
@@ -187,7 +187,7 @@ void test_cursor_opened_mid_gc() {
     fs.initialize();
     fs.mkdir("/d");
     fs.write("/d/a", bytes_of("v0"));
-    for (int i = 0; i < 6; ++i) fs.write("/d/a", bytes_of("dead-" + std::to_string(i)));
+    for (int i = 0; i < 6; ++i) fs.write("/d/a", bytes_of("dead-" + forkfs::to_string(i)));
 
     forkfs::GcOptions opts;
     opts.mark_budget = 2;
@@ -213,7 +213,7 @@ void test_cursor_opened_mid_gc() {
     for (const auto& e : page.entries) {
         if (e.name == "mid") {
             saw_mid = true;
-            CHECK(e.inode.size == std::string("mid-snapshot-file").size());
+            CHECK(e.inode.size == forkfs::String("mid-snapshot-file").size());
         }
     }
     CHECK(saw_mid);
@@ -242,7 +242,7 @@ void test_concurrent_background_gc_stress() {
             forkfs::Namespace work_fs(c, "work", false);
             for (int i = 0; i < 80; ++i) {
                 main_fs.write("/churn", filled(static_cast<unsigned char>(i & 0xff), 8192));
-                work_fs.write("/w" + std::to_string(i % 8), bytes_of("work-" + std::to_string(i)));
+                work_fs.write("/w" + forkfs::to_string(i % 8), bytes_of("work-" + forkfs::to_string(i)));
                 if (i % 10 == 0) {
                     auto h = main_fs.open("/churn", forkfs::Namespace::Access::Read);
                     auto cur = work_fs.open_directory("/");
@@ -311,7 +311,7 @@ void test_memory_budget_and_cancel() {
     forkfs::Container c(repo);
     forkfs::Namespace fs(c);
     fs.initialize();
-    for (int i = 0; i < 20; ++i) fs.write("/f" + std::to_string(i), bytes_of("data-" + std::to_string(i)));
+    for (int i = 0; i < 20; ++i) fs.write("/f" + forkfs::to_string(i), bytes_of("data-" + forkfs::to_string(i)));
     for (int i = 0; i < 10; ++i) fs.write("/f0", filled(static_cast<unsigned char>(i + 1), 2048));
 
     // Tiny memory budget must fail cleanly with ENOMEM and leave repository healthy.
@@ -360,8 +360,8 @@ void test_incremental_root_enumeration_skips_registry() {
     // Create multiple non-registry roots (revisions + worlds) and heavy write churn
     // so historical registry roots vastly outnumber live non-registry roots.
     for (int i = 0; i < 6; ++i) {
-        fs.write("/snap", bytes_of("rev-" + std::to_string(i)));
-        fs.snapshot("r" + std::to_string(i));
+        fs.write("/snap", bytes_of("rev-" + forkfs::to_string(i)));
+        fs.snapshot("r" + forkfs::to_string(i));
     }
     fs.fork("r0", "w1");
     fs.fork("r1", "w2");
@@ -396,8 +396,8 @@ void test_incremental_root_enumeration_skips_registry() {
     CHECK(st.collected_roots >= 50);
 
     for (int i = 0; i < 6; ++i) {
-        forkfs::Namespace rev(c, "r" + std::to_string(i), true);
-        CHECK(rev.read("/snap") == bytes_of("rev-" + std::to_string(i)));
+        forkfs::Namespace rev(c, "r" + forkfs::to_string(i), true);
+        CHECK(rev.read("/snap") == bytes_of("rev-" + forkfs::to_string(i)));
     }
     forkfs::Namespace w1(c, "w1", false);
     CHECK(w1.read("/snap") == bytes_of("rev-0"));

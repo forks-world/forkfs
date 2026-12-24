@@ -46,7 +46,7 @@ See [mode and timestamps](daemon/README.md#mode-and-timestamps).
 ## Build and test
 
 ```sh
-git submodule update --init third_party/leveldb
+git submodule update --init third_party/leveldb third_party/smallstring third_party/fmt
 cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release
 cmake --build build/Release --parallel 4
 ctest --test-dir build/Release --output-on-failure --no-tests=error
@@ -54,8 +54,10 @@ scripts/check-deps.sh build/Release
 ```
 
 macOS and Linux are supported. Linux builds require OpenSSL development headers.
-LevelDB is built from the pinned submodule. The old SQLite CLI/core and their
-header-only dependencies are not needed by the supported build.
+GCC builds use the system's shared `libstdc++` runtime on Linux.
+LevelDB is built from its pinned submodule. ForkFS uses the pinned `smallstring`
+and `fmt` headers for its owning strings. The retired SQLite CLI/core and their
+other header-only dependencies are no longer part of the supported build.
 
 ## Use the revision namespace
 

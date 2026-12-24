@@ -68,7 +68,7 @@ void sync_fd(int fd) {
 #endif
 }
 
-bool parse_segment_filename(const std::string& name, uint64_t& id_out) {
+bool parse_segment_filename(const forkfs::String& name, uint64_t& id_out) {
     if (name.size() != 25 || !name.starts_with("DATA-") || !name.ends_with(".seg")) return false;
     uint64_t val = 0;
     for (size_t i = 5; i < 21; ++i) {
@@ -84,15 +84,15 @@ bool parse_segment_filename(const std::string& name, uint64_t& id_out) {
     return true;
 }
 
-bool is_staging_segment_filename(const std::string& name) {
+bool is_staging_segment_filename(const forkfs::String& name) {
     if (!name.ends_with(".tmp")) return false;
     uint64_t ignored = 0;
     return parse_segment_filename(name.substr(0, name.size() - 4), ignored);
 }
 
-std::string hex16(uint64_t value) {
+forkfs::String hex16(uint64_t value) {
     static constexpr char hex[] = "0123456789abcdef";
-    std::string out(16, '0');
+    forkfs::String out(16, '0');
     for (int i = 15; i >= 0; --i) {
         out[static_cast<size_t>(i)] = hex[value & 0xf];
         value >>= 4;
@@ -115,7 +115,7 @@ int injected_io_errno(const char* op) {
     const char* armed = std::getenv("FORKFS_TEST_IO_ERROR_FILE");
     if (req && (!armed || access(armed, F_OK) == 0)) {
         for (int code : {ENOSPC, EDQUOT, EIO}) {
-            if (std::string(op) + ":" + std::to_string(code) == req) return code;
+            if (forkfs::String(op) + ":" + forkfs::to_string(code) == req) return code;
         }
     }
 #else
@@ -129,10 +129,10 @@ SegmentStore::OpenFd::~OpenFd() {
     if (fd >= 0) close(fd);
 }
 
-void SegmentStore::create(const std::string& repo_path) {
-    auto seg_dir = std::filesystem::path(repo_path) / "segments";
+void SegmentStore::create(const forkfs::String& repo_path) {
+    auto seg_dir = std::filesystem::path(std::string_view(repo_path)) / "segments";
     if (mkdir(seg_dir.c_str(), 0700) < 0) io_fail("create segments directory");
-    for (const auto& dir : {seg_dir, std::filesystem::path(repo_path)}) {
+    for (const auto& dir : {seg_dir, std::filesystem::path(std::string_view(repo_path))}) {
         int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) io_fail("open segments directory");
         int rc = fsync(fd);
@@ -145,10 +145,10 @@ void SegmentStore::create(const std::string& repo_path) {
     }
 }
 
-std::string SegmentStore::encode_location(const Location& loc) {
+forkfs::String SegmentStore::encode_location(const Location& loc) {
     need(loc.segment_id > 0 && loc.offset >= header_size && loc.length <= max_payload_bytes,
          "invalid segment location to encode");
-    std::string raw(descriptor_size, '\0');
+    forkfs::String raw(descriptor_size, '\0');
     auto* p = reinterpret_cast<unsigned char*>(raw.data());
     std::memcpy(p, "FFLOC001", 8);
     store_le(p + 8, loc.segment_id, 8);
@@ -157,11 +157,11 @@ std::string SegmentStore::encode_location(const Location& loc) {
     return raw;
 }
 
-bool SegmentStore::is_location_descriptor(const std::string& raw) {
+bool SegmentStore::is_location_descriptor(const forkfs::String& raw) {
     return raw.size() == descriptor_size && !std::memcmp(raw.data(), "FFLOC001", 8);
 }
 
-SegmentStore::Location SegmentStore::decode_location(const std::string& raw) {
+SegmentStore::Location SegmentStore::decode_location(const forkfs::String& raw) {
     need(is_location_descriptor(raw), "invalid object location descriptor");
     const auto* p = reinterpret_cast<const unsigned char*>(raw.data());
     Location loc;
@@ -173,8 +173,8 @@ SegmentStore::Location SegmentStore::decode_location(const std::string& raw) {
     return loc;
 }
 
-SegmentStore::SegmentStore(const std::string& repo_path, uint64_t segment_limit)
-    : dir_((std::filesystem::path(repo_path) / "segments").string()),
+SegmentStore::SegmentStore(const forkfs::String& repo_path, uint64_t segment_limit)
+    : dir_((std::filesystem::path(std::string_view(repo_path)) / "segments").string()),
       segment_limit_(segment_limit) {
 #ifdef FORKFS_TEST_FAULTS
     if (const char* env_limit = std::getenv("FORKFS_TEST_SEGMENT_LIMIT")) {
@@ -203,7 +203,7 @@ SegmentStore::~SegmentStore() {
     abandon();
 }
 
-std::string SegmentStore::segment_path(uint64_t segment_id) const {
+forkfs::String SegmentStore::segment_path(uint64_t segment_id) const {
     return dir_ + "/DATA-" + hex16(segment_id) + ".seg";
 }
 
@@ -230,7 +230,7 @@ void SegmentStore::cleanup_staging_segments() const {
                 if (errno != 0) io_fail("read segments directory for recovery");
                 break;
             }
-            std::string name(ent->d_name);
+            forkfs::String name(ent->d_name);
             if (!is_staging_segment_filename(name)) continue;
             auto full = dir_ + "/" + name;
             struct stat st{};
@@ -488,7 +488,7 @@ std::vector<SegmentStore::SegmentInfo> SegmentStore::list_segments() const {
                 if (errno != 0) io_fail("read segments directory");
                 break;
             }
-            std::string name(ent->d_name);
+            forkfs::String name(ent->d_name);
             if (name == "." || name == "..") continue;
             if (is_staging_segment_filename(name)) continue;
             uint64_t seg_id = 0;

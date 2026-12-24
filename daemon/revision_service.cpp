@@ -9,7 +9,7 @@
 namespace forkfs {
 namespace {
 
-const std::string kHistoryPrefix("\0forkfs-history/", 16);
+const forkfs::String kHistoryPrefix("\0forkfs-history/", 16);
 
 bool is_zero_id(const ObjectId& id) {
     for (unsigned char b : id) {
@@ -23,13 +23,13 @@ uint32_t load_le32(const unsigned char* p) {
            (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-void validate_local_revision_name(const std::string& name) {
+void validate_local_revision_name(const forkfs::String& name) {
     if (name.empty() || name.size() > 64 || name == "." || name == ".." ||
         !std::all_of(name.begin(), name.end(), [](unsigned char c) {
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
         })) {
-        throw std::runtime_error("invalid local revision name: " + name);
+        throw std::runtime_error(("invalid local revision name: " + name).c_str());
     }
 }
 
@@ -40,7 +40,7 @@ void validate_local_revision_name(const std::string& name) {
 PublishPinGuard::PublishPinGuard(Container& container, const ObjectId& revision_id)
     : container_(&container), pin_id_(container.acquire_publish_pin(revision_id)) {}
 
-PublishPinGuard PublishPinGuard::adopt(Container& container, std::string existing_pin_id) {
+PublishPinGuard PublishPinGuard::adopt(Container& container, forkfs::String existing_pin_id) {
     PublishPinGuard g;
     g.container_ = &container;
     g.pin_id_ = std::move(existing_pin_id);
@@ -77,7 +77,7 @@ PublishPinGuard& PublishPinGuard::operator=(PublishPinGuard&& other) noexcept {
 
 void PublishPinGuard::release() {
     if (container_ && !pin_id_.empty()) {
-        std::string id = std::move(pin_id_);
+        forkfs::String id = std::move(pin_id_);
         pin_id_.clear();
         container_->release_publish_pin(id);
     }
@@ -121,14 +121,14 @@ void HydrationPinGuard::release() {
 
 // ==================== LocalRevisionProvider ====================
 
-std::optional<RefHead> LocalRevisionProvider::resolve_ref(const std::string& ref_name) {
+std::optional<RefHead> LocalRevisionProvider::resolve_ref(const forkfs::String& ref_name) {
     std::lock_guard lock(container_.mutex_);
-    const std::string key = kHistoryPrefix + "revision/" + ref_name;
+    const forkfs::String key = kHistoryPrefix + "revision/" + ref_name;
     if (!container_.journal_->contains(key)) return std::nullopt;
     ObjectId rev_id = container_.journal_->root_object(key);
     Bytes desc_bytes = container_.journal_->get_object(rev_id);
     auto desc = rev_decode_descriptor(desc_bytes);
-    if (!desc) throw std::runtime_error("corrupt local revision descriptor: " + ref_name);
+    if (!desc) throw std::runtime_error(("corrupt local revision descriptor: " + ref_name).c_str());
     RefHead head;
     head.name = ref_name;
     head.revision_id = rev_id;
@@ -138,12 +138,12 @@ std::optional<RefHead> LocalRevisionProvider::resolve_ref(const std::string& ref
     return head;
 }
 
-std::vector<RefHead> LocalRevisionProvider::list_refs(const std::string& prefix) {
+std::vector<RefHead> LocalRevisionProvider::list_refs(const forkfs::String& prefix) {
     std::lock_guard lock(container_.mutex_);
-    const std::string base = kHistoryPrefix + "revision/";
+    const forkfs::String base = kHistoryPrefix + "revision/";
     std::vector<RefHead> out;
     for (const auto& key : container_.journal_->keys(base + prefix)) {
-        std::string name = key.substr(base.size());
+        forkfs::String name = key.substr(base.size());
         ObjectId rev_id = container_.journal_->root_object(key);
         Bytes desc_bytes = container_.journal_->get_object(rev_id);
         auto desc = rev_decode_descriptor(desc_bytes);
@@ -177,9 +177,9 @@ Bytes LocalRevisionProvider::get_object(const ObjectId& id) {
     return container_.journal_->get_object(id);
 }
 
-ObjectId LocalRevisionProvider::resolve_revision_selector(const std::string& name_or_hex) const {
+ObjectId LocalRevisionProvider::resolve_revision_selector(const forkfs::String& name_or_hex) const {
     std::lock_guard lock(container_.mutex_);
-    const std::string named_key = kHistoryPrefix + "revision/" + name_or_hex;
+    const forkfs::String named_key = kHistoryPrefix + "revision/" + name_or_hex;
     if (container_.journal_->contains(named_key)) {
         return container_.journal_->root_object(named_key);
     }
@@ -188,9 +188,9 @@ ObjectId LocalRevisionProvider::resolve_revision_selector(const std::string& nam
         if (rev_decode_descriptor(desc)) {
             return *decoded;
         }
-        throw std::runtime_error("object is not a valid FFREV001 revision: " + name_or_hex);
+        throw std::runtime_error(("object is not a valid FFREV001 revision: " + name_or_hex).c_str());
     }
-    throw std::runtime_error("local revision not found: " + name_or_hex);
+    throw std::runtime_error(("local revision not found: " + name_or_hex).c_str());
 }
 
 std::vector<ObjectId> LocalRevisionProvider::ancestor_chain_parent_first(const ObjectId& target_revision) const {
@@ -209,7 +209,7 @@ std::vector<ObjectId> LocalRevisionProvider::ancestor_chain_parent_first(const O
         Bytes raw = container_.journal_->get_object(cur);
         auto desc = rev_decode_descriptor(raw);
         if (!desc) {
-            throw std::runtime_error("invalid FFREV001 revision descriptor in ancestry: " + rev_hex_encode(cur));
+            throw std::runtime_error(("invalid FFREV001 revision descriptor in ancestry: " + rev_hex_encode(cur)).c_str());
         }
         // Note: source_sequence is repository-local provenance and need not be monotonic
         // across imported revisions pulled from another container and forked locally.
@@ -230,7 +230,7 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
     Bytes rev_bytes = j.get_object(revision_id);
     auto desc = rev_decode_descriptor(rev_bytes);
     if (!desc) {
-        throw std::runtime_error("invalid FFREV001 revision descriptor: " + rev_hex_encode(revision_id));
+        throw std::runtime_error(("invalid FFREV001 revision descriptor: " + rev_hex_encode(revision_id)).c_str());
     }
     if (is_zero_id(desc->manifest_id)) {
         throw std::runtime_error("zero manifest_id in FFREV001 descriptor");
@@ -263,14 +263,14 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
 
             Bytes node_bytes = j.get_object(nid);
             if (node_bytes.size() < 108 || std::memcmp(node_bytes.data(), "FFTRNO01", 8) != 0) {
-                throw std::runtime_error("invalid FFTRNO01 metadata node: " + rev_hex_encode(nid));
+                throw std::runtime_error(("invalid FFTRNO01 metadata node: " + rev_hex_encode(nid)).c_str());
             }
             uint32_t klen = load_le32(node_bytes.data() + 8);
             if (node_bytes.size() != 108ULL + klen) {
-                throw std::runtime_error("invalid FFTRNO01 node length: " + rev_hex_encode(nid));
+                throw std::runtime_error(("invalid FFTRNO01 node length: " + rev_hex_encode(nid)).c_str());
             }
             if (node_bytes.size() > kRevMaxObjectBytes) {
-                throw std::runtime_error("metadata node exceeds 256 KiB: " + rev_hex_encode(nid));
+                throw std::runtime_error(("metadata node exceeds 256 KiB: " + rev_hex_encode(nid)).c_str());
             }
             out.objects[nid] = static_cast<uint32_t>(node_bytes.size());
 
@@ -281,11 +281,11 @@ ClosureSummary LocalRevisionProvider::collect_closure(const ObjectId& revision_i
 
             if (!is_zero_id(val_id) && !out.objects.contains(val_id)) {
                 if (!j.has_local_object(val_id)) {
-                    throw std::runtime_error("referenced leaf object is not locally hydrated: " + rev_hex_encode(val_id));
+                    throw std::runtime_error(("referenced leaf object is not locally hydrated: " + rev_hex_encode(val_id)).c_str());
                 }
                 uint64_t vsz = j.object_size(val_id);
                 if (vsz > kRevMaxObjectBytes) {
-                    throw std::runtime_error("referenced leaf object exceeds 256 KiB: " + rev_hex_encode(val_id));
+                    throw std::runtime_error(("referenced leaf object exceeds 256 KiB: " + rev_hex_encode(val_id)).c_str());
                 }
                 out.objects[val_id] = static_cast<uint32_t>(vsz);
             }
@@ -347,7 +347,7 @@ std::vector<RevPackRecord> LocalRevisionProvider::read_objects_batch(const std::
     for (const auto& id : ids) {
         Bytes payload = container_.journal_->get_object(id);
         if (Journal::object_id(payload) != id) {
-            throw std::runtime_error("local object hash mismatch for " + rev_hex_encode(id));
+            throw std::runtime_error(("local object hash mismatch for " + rev_hex_encode(id)).c_str());
         }
         out.push_back({id, std::move(payload)});
     }
@@ -366,7 +366,7 @@ size_t LocalRevisionProvider::import_objects_pinned(const std::vector<RevPackRec
             throw std::runtime_error("imported object exceeds 256 KiB");
         }
         if (Journal::object_id(rec.payload) != rec.object_id) {
-            throw std::runtime_error("imported object hash mismatch: " + rev_hex_encode(rec.object_id));
+            throw std::runtime_error(("imported object hash mismatch: " + rev_hex_encode(rec.object_id)).c_str());
         }
     }
 
@@ -393,7 +393,7 @@ size_t LocalRevisionProvider::import_objects_pinned(const std::vector<RevPackRec
     for (const auto& rec : records) {
         if (hydration_pin_id != 0) pinned_ids.push_back(rec.object_id);
         if (batch_seen.contains(rec.object_id)) continue;
-        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(rec.object_id);
+        forkfs::String key = kHistoryPrefix + "object/" + rev_hex_encode(rec.object_id);
         if (j.contains(key)) continue;
         if (!batch.empty() && (batch.size() >= max_muts || batch_bytes + rec.payload.size() > max_bytes)) {
             flush();
@@ -419,7 +419,7 @@ std::vector<ObjectId> LocalRevisionProvider::pin_existing_and_find_missing(
     std::vector<ObjectId> missing;
     present.reserve(candidates.size());
     for (const auto& oid : candidates) {
-        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
+        forkfs::String key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
         if (j.contains(key)) {
             present.push_back(oid);
         } else {
@@ -443,7 +443,7 @@ LocalRevisionProvider::read_and_pin_existing_objects(const std::vector<ObjectId>
     found.reserve(ids.size());
     present_ids.reserve(ids.size());
     for (const auto& oid : ids) {
-        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
+        forkfs::String key = kHistoryPrefix + "object/" + rev_hex_encode(oid);
         if (j.contains(key)) {
             found.push_back({oid, j.get_object(oid)});
             present_ids.push_back(oid);
@@ -469,7 +469,7 @@ std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
             throw std::runtime_error("imported object exceeds 256 KiB");
         }
         if (Journal::object_id(rec.payload) != rec.object_id) {
-            throw std::runtime_error("imported object hash mismatch: " + rev_hex_encode(rec.object_id));
+            throw std::runtime_error(("imported object hash mismatch: " + rev_hex_encode(rec.object_id)).c_str());
         }
     }
 
@@ -491,7 +491,7 @@ std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
 
     for (const auto& rec : records) {
         if (batch_seen.contains(rec.object_id)) continue;
-        std::string key = kHistoryPrefix + "object/" + rev_hex_encode(rec.object_id);
+        forkfs::String key = kHistoryPrefix + "object/" + rev_hex_encode(rec.object_id);
         if (j.contains(key)) continue;
         if (!batch.empty() && (batch.size() >= max_muts || batch_bytes + rec.payload.size() > max_bytes)) {
             flush();
@@ -514,33 +514,33 @@ std::vector<ObjectId> LocalRevisionProvider::import_and_pin_revision(
     }
 
     // Acquire persistent publish_pin under the exact same Container::mutex_ lock.
-    std::string pin_id = container_.acquire_publish_pin_locked(revision_id);
+    forkfs::String pin_id = container_.acquire_publish_pin_locked(revision_id);
     pin_out = PublishPinGuard::adopt(container_, std::move(pin_id));
     return {};
 }
 
-bool LocalRevisionProvider::bind_local_revision(const std::string& local_name, const ObjectId& revision_id) {
+bool LocalRevisionProvider::bind_local_revision(const forkfs::String& local_name, const ObjectId& revision_id) {
     validate_local_revision_name(local_name);
     std::lock_guard lock(container_.mutex_);
     auto& j = *container_.journal_;
     Bytes desc_bytes = j.get_object(revision_id);
     if (!rev_decode_descriptor(desc_bytes)) {
-        throw std::runtime_error("cannot bind non-FFREV001 object as local revision: " + rev_hex_encode(revision_id));
+        throw std::runtime_error(("cannot bind non-FFREV001 object as local revision: " + rev_hex_encode(revision_id)).c_str());
     }
-    const std::string key = kHistoryPrefix + "revision/" + local_name;
+    const forkfs::String key = kHistoryPrefix + "revision/" + local_name;
     if (j.contains(key)) {
         if (j.root_object(key) == revision_id) return false; // Idempotent re-bind to identical revision
-        throw std::runtime_error("local revision name already exists: " + local_name);
+        throw std::runtime_error(("local revision name already exists: " + local_name).c_str());
     }
     j.transact(j.sequence(), {{key, std::nullopt, revision_id}});
     return true;
 }
 
-void LocalRevisionProvider::unbind_local_revision(const std::string& local_name,
+void LocalRevisionProvider::unbind_local_revision(const forkfs::String& local_name,
                                                   const ObjectId& expected_revision_id) {
     std::lock_guard lock(container_.mutex_);
     auto& j = *container_.journal_;
-    const std::string key = kHistoryPrefix + "revision/" + local_name;
+    const forkfs::String key = kHistoryPrefix + "revision/" + local_name;
     if (j.contains(key) && j.root_object(key) == expected_revision_id) {
         j.transact(j.sequence(), {{key, std::nullopt, std::nullopt}});
     }
@@ -580,7 +580,7 @@ void ReadCache::insert_locked(const ObjectId& id, Bytes payload) {
 
 void ReadCache::put_verified(const ObjectId& id, Bytes payload) {
     if (Journal::object_id(payload) != id) {
-        throw std::runtime_error("ReadCache refused object with hash mismatch: " + rev_hex_encode(id));
+        throw std::runtime_error(("ReadCache refused object with hash mismatch: " + rev_hex_encode(id)).c_str());
     }
     std::lock_guard lock(mutex_);
     insert_locked(id, std::move(payload));
@@ -614,7 +614,7 @@ Bytes ReadCache::get_or_fetch(const ObjectId& id, const std::function<Bytes(cons
     try {
         Bytes fetched = fetcher(id);
         if (Journal::object_id(fetched) != id) {
-            throw std::runtime_error("fetched object hash mismatch: " + rev_hex_encode(id));
+            throw std::runtime_error(("fetched object hash mismatch: " + rev_hex_encode(id)).c_str());
         }
         {
             std::lock_guard lock(mutex_);

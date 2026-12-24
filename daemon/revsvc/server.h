@@ -7,14 +7,14 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
-#include <string>
+#include "forkfs_string.h"
 #include <thread>
 #include <vector>
 
 namespace forkfs::revsvc {
 
 struct ServerConfig {
-    std::string bind_host = "127.0.0.1";
+    forkfs::String bind_host = "127.0.0.1";
     uint16_t bind_port = 0;
     size_t worker_threads = 8;
     int io_timeout_ms = 30000;
@@ -34,7 +34,7 @@ public:
     void stop();
 
     uint16_t bound_port() const { return bound_port_; }
-    std::string listen_url() const;
+    forkfs::String listen_url() const;
 
 private:
     ServerConfig cfg_;

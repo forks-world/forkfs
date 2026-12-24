@@ -12,15 +12,15 @@ using Bytes=std::vector<unsigned char>;
 void check(bool ok){if(!ok)throw std::runtime_error("file handle check failed");}
 template<class F> void rejects(F f){bool bad=false;try{f();}catch(const std::exception&){bad=true;}check(bad);}
 template<class F> void rejects_errno(F f,int code){try{f();}catch(const std::system_error& e){check(e.code()==std::error_code(code,std::generic_category()));return;}check(false);}
-std::string logical_state(const std::string& status){
-    std::string result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){
-        auto key="\""+std::string(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
+forkfs::String logical_state(const forkfs::String& status){
+    forkfs::String result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){
+        auto key="\""+forkfs::String(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
         auto end=status.find_first_not_of("0123456789",begin);check(end!=begin);result+=status.substr(begin,end-begin)+"/";
     }return result;
 }
 int main(){
     char pattern[]="/tmp/ff-handles-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-    auto path=std::string(tmp)+"/store";std::string stale;
+    auto path=forkfs::String(tmp)+"/store";forkfs::String stale;
     try{
         forkfs::Container::create(path);
         {
@@ -30,7 +30,7 @@ int main(){
             auto a=fs.open("/f",forkfs::Namespace::Access::ReadWrite),b=fs.open("/alias");
             auto ro=revision.open("/f"),wh=work.open("/f",forkfs::Namespace::Access::ReadWrite);
             rejects([&]{store.collect_garbage();});
-            auto id=fs.handle_stat(a).id;auto orphan=std::string("\0forkfs-history/",16)+"orphan/main/"+id+"/";fs.rename("/f","/renamed");fs.handle_write(a,1,Bytes{'X'});
+            auto id=fs.handle_stat(a).id;auto orphan=forkfs::String("\0forkfs-history/",16)+"orphan/main/"+id+"/";fs.rename("/f","/renamed");fs.handle_write(a,1,Bytes{'X'});
             check(fs.read("/alias")==Bytes({'o','X','d'}));
             fs.remove("/renamed",false);check(fs.handle_stat(a).links==1);
             fs.remove("/alias",false);check(fs.handle_stat(a).links==0 && fs.list("/").empty());
@@ -106,7 +106,7 @@ int main(){
             check(fs.try_lock(deny_read,forkfs::Namespace::Lock::Unlock));
             fs.close(deny_read_dup);fs.close(deny_read);fs.close(wo);
             auto closed=fs.open("/dst");fs.close(closed);
-            for(const auto& token:{std::string("invalid-handle"),closed}) {
+            for(const auto& token:{forkfs::String("invalid-handle"),closed}) {
                 rejects_errno([&]{fs.handle_read(token,0,1);},EBADF);
                 rejects_errno([&]{fs.handle_stat(token);},EBADF);
                 rejects_errno([&]{fs.dup(token);},EBADF);
@@ -153,7 +153,7 @@ int main(){
             fs.write("/append-test",Bytes{'B'});forkfs::Namespace::OpenOptions app;app.append=true;
             rejects([&]{fs.open("/append-test",forkfs::Namespace::Access::Read,app);});
             rejects([&]{revision.open("/f",forkfs::Namespace::Access::Read,app);});
-            std::vector<std::string> appenders;
+            std::vector<forkfs::String> appenders;
             for(int i=0;i<8;++i)appenders.push_back(fs.open("/append-test",forkfs::Namespace::Access::ReadWrite,app));
             fs.snapshot("append-base");fs.fork("append-base","append-fork");
             forkfs::Namespace append_base(store,"append-base",true),append_fork(store,"append-fork");
@@ -220,7 +220,7 @@ int main(){
             check(fs.seek(ap,0,forkfs::Namespace::Seek::Current)==2);fs.close(ad);fs.close(ap);fs.remove("/cursor-app",false);
             // Concurrent readers on dup share one cursor without duplicate bytes.
             Bytes numbered(128);for(unsigned i=0;i<128;++i)numbered[i]=i;fs.write("/shared-read",numbered);
-            auto reader=fs.open("/shared-read");std::vector<std::string> readers;std::set<unsigned> seen;std::mutex seen_mutex;
+            auto reader=fs.open("/shared-read");std::vector<forkfs::String> readers;std::set<unsigned> seen;std::mutex seen_mutex;
             for(int i=0;i<4;++i)readers.push_back(fs.dup(reader));writers.clear();
             for(const auto& h:readers)writers.emplace_back([&,h]{try{for(;;){auto b=fs.handle_read_next(h,1);if(b.empty())break;
                 std::lock_guard lock(seen_mutex);if(!seen.insert(b[0]).second)failed=true;
@@ -231,7 +231,7 @@ int main(){
             forkfs::Namespace::OpenOptions follow_create;follow_create.create=true;
             auto nofollow=follow_create;nofollow.nofollow=true;stable=store.status();
             rejects([&]{fs.open("/dangling-a",forkfs::Namespace::Access::ReadWrite,nofollow);});check(store.status()==stable);
-            std::set<std::string> created_ids;std::mutex created_mutex;writers.clear();
+            std::set<forkfs::String> created_ids;std::mutex created_mutex;writers.clear();
             for(int i=0;i<8;++i)writers.emplace_back([&,i]{try{
                 auto h=fs.open(i%2?"/dangling-a":"/dangling-b",forkfs::Namespace::Access::ReadWrite,follow_create);
                 auto inode=fs.handle_stat(h).id;{std::lock_guard lock(created_mutex);created_ids.insert(inode);}fs.close(h);
@@ -266,11 +266,11 @@ int main(){
             check(fs.try_lock(main_lock,forkfs::Namespace::Lock::Exclusive));check(fs.try_lock(main_lock,forkfs::Namespace::Lock::Unlock));
             check(stable==store.status());fs.close(main_lock);
             auto contender_a=fs.open("/dst"),contender_b=fs.open("/dst");std::barrier gate(3);std::atomic<int> lock_winners=0;
-            auto compete=[&](const std::string& h){gate.arrive_and_wait();if(fs.try_lock(h,forkfs::Namespace::Lock::Exclusive))++lock_winners;};
+            auto compete=[&](const forkfs::String& h){gate.arrive_and_wait();if(fs.try_lock(h,forkfs::Namespace::Lock::Exclusive))++lock_winners;};
             std::thread lock_a(compete,contender_a),lock_b(compete,contender_b);gate.arrive_and_wait();lock_a.join();lock_b.join();
             check(lock_winners==1);fs.close(contender_a);fs.close(contender_b);
             auto range_a=fs.open("/dst"),range_b=fs.open("/dst"),range_dup=fs.dup(range_a);
-            auto range=[&](const std::string& h,forkfs::Namespace::Lock mode,uint64_t start,uint64_t length){return fs.try_lock_range(h,mode,start,length);};
+            auto range=[&](const forkfs::String& h,forkfs::Namespace::Lock mode,uint64_t start,uint64_t length){return fs.try_lock_range(h,mode,start,length);};
             auto shared=forkfs::Namespace::Lock::Shared,ex=forkfs::Namespace::Lock::Exclusive,unlock=forkfs::Namespace::Lock::Unlock;
             stable=store.status();check(range(range_a,ex,0,10));check(range(range_b,ex,10,10));
             check(!range(range_b,shared,9,2));check(!fs.try_lock(range_b,ex));
@@ -304,11 +304,11 @@ int main(){
             {
                 auto cursor=fs.open_directory("/");auto copy=cursor;
                 rejects([&]{store.collect_garbage();});
-                check(fs.read_directory(copy,10).names==std::vector<std::string>{"dst"});
+                check(fs.read_directory(copy,10).names==std::vector<forkfs::String>{"dst"});
             }
             check(store.collect_garbage()>0);fs.verify();store.verify();
             check(store.collect_garbage()==0);
-            check(revision.read("/f")==Bytes({'o','l','d'}));check(fs.list("/")==std::vector<std::string>{"dst"});
+            check(revision.read("/f")==Bytes({'o','l','d'}));check(fs.list("/")==std::vector<forkfs::String>{"dst"});
         }
         std::filesystem::remove_all(tmp);std::cout<<"inode handles, open-unlink, rename replacement, branch isolation and orphan recovery passed\n";return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';std::filesystem::remove_all(tmp);return 1;}

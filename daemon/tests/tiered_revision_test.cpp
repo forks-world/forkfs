@@ -72,7 +72,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
     Container::create(src_dir.string());
     Container::create(dst_dir.string());
 
-    std::string repo_id;
+    forkfs::String repo_id;
     ObjectId rev1_id{};
     ObjectId rev2_id{};
     ObjectId rev1_man{}, rev2_man{};
@@ -158,23 +158,23 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
         while (!stop.load()) {
             int cfd = ::accept(srv, nullptr, nullptr);
             if (cfd < 0) continue;
-            std::string req;
+            forkfs::String req;
             char buf[4096];
-            size_t hdr_end = std::string::npos;
-            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+            size_t hdr_end = forkfs::String::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == forkfs::String::npos) {
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            if (hdr_end == std::string::npos) { ::close(cfd); continue; }
+            if (hdr_end == forkfs::String::npos) { ::close(cfd); continue; }
             size_t cl = 0;
             {
-                std::string hdrs = req.substr(0, hdr_end);
+                forkfs::String hdrs = req.substr(0, hdr_end);
                 size_t p = hdrs.find("Content-Length:");
-                if (p == std::string::npos) p = hdrs.find("content-length:");
-                if (p != std::string::npos) {
+                if (p == forkfs::String::npos) p = hdrs.find("content-length:");
+                if (p != forkfs::String::npos) {
                     size_t eol = hdrs.find("\r\n", p);
-                    cl = static_cast<size_t>(std::stoull(hdrs.substr(p + 15, eol - p - 15)));
+                    cl = static_cast<size_t>(std::stoull(std::string(hdrs.substr(p + 15, eol - p - 15))));
                 }
             }
             while (req.size() < hdr_end + 4 + cl) {
@@ -182,22 +182,22 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            std::string line = req.substr(0, req.find("\r\n"));
+            forkfs::String line = req.substr(0, req.find("\r\n"));
             size_t sp1 = line.find(' ');
             size_t sp2 = line.find(' ', sp1 + 1);
-            std::string method = line.substr(0, sp1);
-            std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
-            std::string body = req.substr(hdr_end + 4, cl);
+            forkfs::String method = line.substr(0, sp1);
+            forkfs::String target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+            forkfs::String body = req.substr(hdr_end + 4, cl);
 
-            auto send_raw = [&](int status, const std::string& ctype, const Bytes& payload) {
-                std::string hdr = "HTTP/1.1 " + std::to_string(status) + " OK\r\n"
+            auto send_raw = [&](int status, const forkfs::String& ctype, const Bytes& payload) {
+                forkfs::String hdr = "HTTP/1.1 " + forkfs::to_string(status) + " OK\r\n"
                                   "Content-Type: " + ctype + "\r\n"
-                                  "Content-Length: " + std::to_string(payload.size()) + "\r\n"
+                                  "Content-Length: " + forkfs::to_string(payload.size()) + "\r\n"
                                   "Connection: close\r\n\r\n";
                 (void)::send(cfd, hdr.data(), hdr.size(), 0);
                 if (!payload.empty()) (void)::send(cfd, payload.data(), payload.size(), 0);
             };
-            auto send_json = [&](int status, const std::string& j) {
+            auto send_json = [&](int status, const forkfs::String& j) {
                 send_raw(status, "application/json", to_bytes(j));
             };
 
@@ -229,27 +229,27 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                               "\",\"manifest_id\":\"" + rev_hex_encode(rev2_man) +
                               "\",\"generation\":\"2\",\"updated_at\":\"2026-12-20T00:00:00Z\","
                               "\"publisher\":\"test\",\"durability\":\"service-committed\"}");
-            } else if (method == "GET" && target.find("/revisions/") != std::string::npos &&
-                       target.find("/ancestry") != std::string::npos) {
+            } else if (method == "GET" && target.find("/revisions/") != forkfs::String::npos &&
+                       target.find("/ancestry") != forkfs::String::npos) {
                 send_json(200,
                           "{\"items\":["
                           "{\"revision_id\":\"" + rev_hex_encode(rev2_id) +
                               "\",\"manifest_id\":\"" + rev_hex_encode(rev2_man) +
                               "\",\"parent_revision_id\":\"" + rev_hex_encode(rev1_id) +
                               "\",\"source_sequence\":\"2\",\"object_count\":\"" +
-                              std::to_string(stats_by_rev[rev2_id].first) + "\",\"payload_bytes\":\"" +
-                              std::to_string(stats_by_rev[rev2_id].second) + "\",\"inventory_root\":\"" +
+                              forkfs::to_string(stats_by_rev[rev2_id].first) + "\",\"payload_bytes\":\"" +
+                              forkfs::to_string(stats_by_rev[rev2_id].second) + "\",\"inventory_root\":\"" +
                               rev_hex_encode(inv_by_rev[rev2_id].first) +
                               "\",\"verified_at\":\"2026-12-20T00:00:00Z\"},"
                           "{\"revision_id\":\"" + rev_hex_encode(rev1_id) +
                               "\",\"manifest_id\":\"" + rev_hex_encode(rev1_man) +
                               "\",\"parent_revision_id\":null,\"source_sequence\":\"1\",\"object_count\":\"" +
-                              std::to_string(stats_by_rev[rev1_id].first) + "\",\"payload_bytes\":\"" +
-                              std::to_string(stats_by_rev[rev1_id].second) + "\",\"inventory_root\":\"" +
+                              forkfs::to_string(stats_by_rev[rev1_id].first) + "\",\"payload_bytes\":\"" +
+                              forkfs::to_string(stats_by_rev[rev1_id].second) + "\",\"inventory_root\":\"" +
                               rev_hex_encode(inv_by_rev[rev1_id].first) +
                               "\",\"verified_at\":\"2026-12-20T00:00:00Z\"}"
                           "],\"next_cursor\":null}");
-            } else if (method == "GET" && target.find("/inventory/") != std::string::npos) {
+            } else if (method == "GET" && target.find("/inventory/") != forkfs::String::npos) {
                 size_t pos = target.find("/inventory/") + 11;
                 auto nh = rev_hex_decode_32(target.substr(pos));
                 bool found = false;
@@ -261,19 +261,19 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                     }
                 }
                 if (!found) send_json(404, R"({"error":{"code":"NOT_FOUND","message":"inv","retryable":false}})");
-            } else if (method == "GET" && target.find("/revisions/") != std::string::npos) {
+            } else if (method == "GET" && target.find("/revisions/") != forkfs::String::npos) {
                 size_t pos = target.find("/revisions/") + 11;
                 auto rh = rev_hex_decode_32(target.substr(pos));
                 if (rh && inv_by_rev.contains(*rh)) {
                     ObjectId man = (*rh == rev1_id) ? rev1_man : rev2_man;
-                    std::string par = (*rh == rev1_id) ? "null" : ("\"" + rev_hex_encode(rev1_id) + "\"");
+                    forkfs::String par = (*rh == rev1_id) ? "null" : ("\"" + rev_hex_encode(rev1_id) + "\"");
                     send_json(200,
                               "{\"revision_id\":\"" + rev_hex_encode(*rh) +
                                   "\",\"manifest_id\":\"" + rev_hex_encode(man) +
                                   "\",\"parent_revision_id\":" + par +
                                   ",\"source_sequence\":\"1\",\"object_count\":\"" +
-                                  std::to_string(stats_by_rev[*rh].first) + "\",\"payload_bytes\":\"" +
-                                  std::to_string(stats_by_rev[*rh].second) + "\",\"inventory_root\":\"" +
+                                  forkfs::to_string(stats_by_rev[*rh].first) + "\",\"payload_bytes\":\"" +
+                                  forkfs::to_string(stats_by_rev[*rh].second) + "\",\"inventory_root\":\"" +
                                   rev_hex_encode(inv_by_rev[*rh].first) +
                                   "\",\"verified_at\":\"2026-12-20T00:00:00Z\"}");
                 } else {
@@ -281,8 +281,8 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 }
             } else if (method == "POST" && target.ends_with("/pins")) {
                 int id = ++pins_created;
-                std::string exp = short_pin_and_401_renew.load() ? "2020-01-01T00:00:00Z" : "2099-01-01T00:00:00Z";
-                send_json(201, "{\"pin_id\":\"pin_" + std::to_string(id) +
+                forkfs::String exp = short_pin_and_401_renew.load() ? "2020-01-01T00:00:00Z" : "2099-01-01T00:00:00Z";
+                send_json(201, "{\"pin_id\":\"pin_" + forkfs::to_string(id) +
                                    "\",\"expires_at\":\"" + exp + "\"}");
             } else if (method == "POST" && target.ends_with("/renew")) {
                 ++renew_calls;
@@ -291,15 +291,15 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 } else {
                     send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
                 }
-            } else if (method == "DELETE" && target.find("/pins/") != std::string::npos) {
+            } else if (method == "DELETE" && target.find("/pins/") != forkfs::String::npos) {
                 ++pins_released;
                 send_json(200, R"({"state":"released"})");
             } else if (method == "POST" && target.ends_with("/objects:batch-get")) {
                 ++batch_get_calls;
                 auto jp = rev_parse_json_strict(body).value.as_object();
                 const auto& sc = jp.at("scope").as_object();
-                std::string skind = sc.contains("pin_id") ? "pin" : "revision";
-                std::string sid = sc.contains("pin_id") ? sc.at("pin_id").as_string() : sc.at("revision_id").as_string();
+                forkfs::String skind = sc.contains("pin_id") ? "pin" : "revision";
+                forkfs::String sid = sc.contains("pin_id") ? sc.at("pin_id").as_string() : sc.at("revision_id").as_string();
                 std::vector<RevPackRecord> recs;
                 for (const auto& iv : jp.at("object_ids").as_array()) {
                     auto oid = *rev_hex_decode_32(iv.as_string());
@@ -331,7 +331,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
     } srv_guard{stop, addr, server, srv};
 
     RemoteServiceConfig cfg;
-    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.endpoint = "http://127.0.0.1:" + forkfs::to_string(port);
     cfg.repository_id = repo_id;
     cfg.max_retries = 0;
 
@@ -354,9 +354,9 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
               "all 5 large chunks deferred (not eagerly downloaded)");
         check(!lazy.offline_complete && !dst.is_offline_complete(),
               "container reports offline_complete=false after lazy pull");
-        check(dst.status().find("\"offline_complete\":false") != std::string::npos,
+        check(dst.status().find("\"offline_complete\":false") != forkfs::String::npos,
               "status JSON explicitly reports offline_complete=false");
-        check(dst.status().find("\"tiered_remote_attached\":true") != std::string::npos,
+        check(dst.status().find("\"tiered_remote_attached\":true") != forkfs::String::npos,
               "status JSON reports tiered_remote_attached=true");
 
         // Re-pulling the same lazy revision under a second local label overwrites existing backing
@@ -428,9 +428,9 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
             check(ro.readlink("/link.txt") == "/inline.txt", "symlink local");
             check(ro.get_xattr("/inline.txt", "user.kind") == to_bytes("tiered-test"), "xattr local");
             ro.verify();
-            std::string hist = Namespace(dst).revision_history("lazy-v2", "", 16);
-            check(hist.find(rev_hex_encode(rev2_id)) != std::string::npos &&
-                      hist.find(rev_hex_encode(rev1_id)) != std::string::npos,
+            forkfs::String hist = Namespace(dst).revision_history("lazy-v2", "", 16);
+            check(hist.find(rev_hex_encode(rev2_id)) != forkfs::String::npos &&
+                      hist.find(rev_hex_encode(rev1_id)) != forkfs::String::npos,
                   "revision_history traverses complete ancestry locally on lazy revision");
             check(batch_get_calls.load() == gets_after_pull,
                   "metadata/inline/symlink/xattr/verify/history performed ZERO remote fetches");
@@ -480,7 +480,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 (void)work.read_at("/big.bin", 131072, 65536);
             } catch (const std::system_error& e) {
                 got_eio = (e.code().value() == EIO &&
-                           std::string(e.what()).find("REMOTE_UNAVAILABLE") != std::string::npos);
+                           forkfs::String(e.what()).find("REMOTE_UNAVAILABLE") != forkfs::String::npos);
             }
             check(got_eio, "offline uncached chunk miss throws EIO (REMOTE_UNAVAILABLE)");
 
@@ -491,7 +491,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 (void)ro.read_at("/big.bin", 131072, 65536);
             } catch (const std::system_error& e) {
                 ro_eio = (e.code().value() == EIO &&
-                          std::string(e.what()).find("REMOTE_UNAVAILABLE") != std::string::npos);
+                          forkfs::String(e.what()).find("REMOTE_UNAVAILABLE") != forkfs::String::npos);
             }
             check(ro_eio, "offline uncached chunk miss on ro revision view throws EIO");
         }
@@ -501,7 +501,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
         PullResult hyd = tiered->hydrate_revision("lazy-v2", "lazy-v2");
         check(hyd.revision_id == rev2_id, "hydrate_revision completed for rev2");
         check(dst.is_offline_complete(), "container is offline_complete=true after hydrate");
-        check(dst.status().find("\"offline_complete\":true") != std::string::npos,
+        check(dst.status().find("\"offline_complete\":true") != forkfs::String::npos,
               "status JSON reports offline_complete=true after hydrate");
 
         tiered->detach();
@@ -614,7 +614,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 (void)diff_repo_puller->pull_lazy(diff_repo_opts);
             } catch (const std::runtime_error& e) {
                 diff_repo_rejected =
-                    std::string(e.what()).find("attached to a different Revision Service") != std::string::npos;
+                    forkfs::String(e.what()).find("attached to a different Revision Service") != forkfs::String::npos;
             }
             check(diff_repo_rejected, "lazy pull from different repository_id rejected while attached");
             check(bc.list_remote_backings().size() == backings_before,
@@ -632,7 +632,7 @@ void test_tiered_lazy_fork_cache_offline_and_hydrate(const std::filesystem::path
                 (void)diff_ep_puller->pull_lazy(diff_ep_opts);
             } catch (const std::runtime_error& e) {
                 diff_ep_rejected =
-                    std::string(e.what()).find("attached to a different Revision Service") != std::string::npos;
+                    forkfs::String(e.what()).find("attached to a different Revision Service") != forkfs::String::npos;
             }
             check(diff_ep_rejected, "lazy pull from different endpoint rejected while attached");
             check(bc.list_remote_backings().size() == backings_before,

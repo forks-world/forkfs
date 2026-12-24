@@ -12,6 +12,7 @@ set(LEVELDB_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(LEVELDB_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(${CMAKE_SOURCE_DIR}/third_party/leveldb ${CMAKE_BINARY_DIR}/third_party/leveldb)
 set_target_properties(leveldb PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+link_libraries(forkfs_strings)
 
 function(forkfs_object target)
     add_library(${target} OBJECT ${ARGN})

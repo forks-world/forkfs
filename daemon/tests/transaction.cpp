@@ -15,7 +15,7 @@ int main() {
     char pattern[]="/tmp/ff-concurrency-XXXXXX";
     char* directory=mkdtemp(pattern);
     if(!directory) return 1;
-    std::string path=std::string(directory)+"/store";
+    forkfs::String path=forkfs::String(directory)+"/store";
     try {
         forkfs::Container::create(path);
         {
@@ -27,7 +27,7 @@ int main() {
                 gate.arrive_and_wait();
                 try {store.transact(1,{{"a",Bytes{value}},{"b",Bytes{value}}});++success;}
                 catch(const std::exception& e) {
-                    if(std::string(e.what()).find("transaction conflict")!=std::string::npos) ++conflicts;
+                    if(forkfs::String(e.what()).find("transaction conflict")!=forkfs::String::npos) ++conflicts;
                     else ++unexpected;
                 }
             };

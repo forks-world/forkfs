@@ -26,9 +26,14 @@ if(APPLE)
     endif()
 endif()
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    add_link_options(-static-libstdc++)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smallstring/include/smallstring.hpp" OR
+   NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fmt/include/fmt/format.h")
+    message(FATAL_ERROR "Initialize the smallstring and fmt submodules before building ForkFS")
 endif()
+add_library(forkfs_strings INTERFACE)
+target_include_directories(forkfs_strings SYSTEM INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/smallstring/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fmt/include")
 
 enable_testing()
 add_subdirectory(daemon)

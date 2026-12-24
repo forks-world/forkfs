@@ -17,9 +17,9 @@
 namespace forkfs::revsvc {
 namespace {
 
-const std::string kFsPrefix("\0forkfs/", 8);
-const std::string kRootKey = kFsPrefix + "root";
-const std::string kInodePrefix = kFsPrefix + "inode/";
+const forkfs::String kFsPrefix("\0forkfs/", 8);
+const forkfs::String kRootKey = kFsPrefix + "root";
+const forkfs::String kInodePrefix = kFsPrefix + "inode/";
 
 bool is_zero_id(const ObjectId& id) {
     for (unsigned char b : id) {
@@ -47,12 +47,12 @@ bool valid_inode_hex_id(std::string_view id) {
     return true;
 }
 
-ObjectId treap_priority(const std::string& key) {
-    std::string input = "forkfs.metadata.priority.v1" + key;
+ObjectId treap_priority(const forkfs::String& key) {
+    forkfs::String input = "forkfs.metadata.priority.v1" + key;
     return rev_canonical_object_id(input);
 }
 
-bool treap_higher(const std::string& a, const std::string& b) {
+bool treap_higher(const forkfs::String& a, const forkfs::String& b) {
     auto pa = treap_priority(a);
     auto pb = treap_priority(b);
     return (pa == pb) ? (a > b) : (pa > pb);
@@ -63,22 +63,22 @@ Bytes str_to_bytes(std::string_view s) {
                  reinterpret_cast<const unsigned char*>(s.data() + s.size()));
 }
 
-std::string bytes_to_str(const Bytes& b) {
-    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+forkfs::String bytes_to_str(const Bytes& b) {
+    return forkfs::String(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
-std::string encode_tuple_key(std::string_view a, std::string_view b, std::string_view c) {
-    std::string out;
+forkfs::String encode_tuple_key(std::string_view a, std::string_view b, std::string_view c) {
+    forkfs::String out;
     out.reserve(a.size() + b.size() + c.size() + 32);
-    out += std::to_string(a.size());
+    out += forkfs::to_string(a.size());
     out.push_back(':');
     out.append(a);
     out.push_back('|');
-    out += std::to_string(b.size());
+    out += forkfs::to_string(b.size());
     out.push_back(':');
     out.append(b);
     out.push_back('|');
-    out += std::to_string(c.size());
+    out += forkfs::to_string(c.size());
     out.push_back(':');
     out.append(c);
     return out;
@@ -89,7 +89,7 @@ void fsync_dir(const std::filesystem::path& dir) {
     int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         throw ApiError(500, "INTEGRITY_ERROR",
-                       "failed opening directory for fsync: " + std::string(std::strerror(errno)));
+                       "failed opening directory for fsync: " + forkfs::String(std::strerror(errno)));
     }
     int r = 0;
     do {
@@ -98,7 +98,7 @@ void fsync_dir(const std::filesystem::path& dir) {
     int e = errno;
     ::close(dfd);
     if (r < 0) {
-        throw ApiError(500, "INTEGRITY_ERROR", "directory fsync failed: " + std::string(std::strerror(e)));
+        throw ApiError(500, "INTEGRITY_ERROR", "directory fsync failed: " + forkfs::String(std::strerror(e)));
     }
 }
 
@@ -130,10 +130,10 @@ void create_directories_durable(const std::filesystem::path& dir) {
 void atomic_write_bytes(const std::filesystem::path& path, const unsigned char* data, size_t len) {
     create_directories_durable(path.parent_path());
     std::filesystem::path tmp = path;
-    tmp += ".tmp." + rev_random_hex(8);
+    tmp += std::string_view(".tmp." + rev_random_hex(8));
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) {
-        throw ApiError(500, "INTEGRITY_ERROR", "failed to create temp file: " + std::string(std::strerror(errno)));
+        throw ApiError(500, "INTEGRITY_ERROR", "failed to create temp file: " + forkfs::String(std::strerror(errno)));
     }
     size_t off = 0;
     while (off < len) {
@@ -144,7 +144,7 @@ void atomic_write_bytes(const std::filesystem::path& path, const unsigned char* 
             ::close(fd);
             std::error_code ec;
             std::filesystem::remove(tmp, ec);
-            throw ApiError(500, "INTEGRITY_ERROR", "failed writing file: " + std::string(std::strerror(e)));
+            throw ApiError(500, "INTEGRITY_ERROR", "failed writing file: " + forkfs::String(std::strerror(e)));
         }
         off += static_cast<size_t>(w);
     }
@@ -153,7 +153,7 @@ void atomic_write_bytes(const std::filesystem::path& path, const unsigned char* 
         ::close(fd);
         std::error_code ec;
         std::filesystem::remove(tmp, ec);
-        throw ApiError(500, "INTEGRITY_ERROR", "fsync failed: " + std::string(std::strerror(e)));
+        throw ApiError(500, "INTEGRITY_ERROR", "fsync failed: " + forkfs::String(std::strerror(e)));
     }
     ::close(fd);
     std::error_code ec;
@@ -201,15 +201,15 @@ std::optional<Bytes> read_file_bytes(const std::filesystem::path& path) {
     return b;
 }
 
-void require_json_object(const RevJson& v, const std::string& ctx) {
+void require_json_object(const RevJson& v, const forkfs::String& ctx) {
     if (!v.is_object()) {
         throw ApiError(400, "INVALID_ARGUMENT", ctx + ": JSON body must be an object");
     }
 }
 
 void require_allowed_keys(const RevJson::Object& o,
-                          const std::set<std::string>& allowed,
-                          const std::string& ctx) {
+                          const std::set<forkfs::String>& allowed,
+                          const forkfs::String& ctx) {
     for (const auto& [k, _] : o) {
         if (!allowed.contains(k)) {
             throw ApiError(400, "INVALID_ARGUMENT", ctx + ": unknown field '" + k + "'");
@@ -217,7 +217,7 @@ void require_allowed_keys(const RevJson::Object& o,
     }
 }
 
-std::string req_str(const RevJson::Object& o, const std::string& key, const std::string& ctx) {
+forkfs::String req_str(const RevJson::Object& o, const forkfs::String& key, const forkfs::String& ctx) {
     auto it = o.find(key);
     if (it == o.end() || !it->second.is_string()) {
         throw ApiError(400, "INVALID_ARGUMENT", ctx + ": missing or invalid string field '" + key + "'");
@@ -225,7 +225,7 @@ std::string req_str(const RevJson::Object& o, const std::string& key, const std:
     return it->second.as_string();
 }
 
-std::optional<uint64_t> opt_u64_str(const RevJson::Object& o, const std::string& key, const std::string& ctx) {
+std::optional<uint64_t> opt_u64_str(const RevJson::Object& o, const forkfs::String& key, const forkfs::String& ctx) {
     auto it = o.find(key);
     if (it == o.end() || it->second.is_null()) return std::nullopt;
     if (!it->second.is_string()) {
@@ -238,13 +238,13 @@ std::optional<uint64_t> opt_u64_str(const RevJson::Object& o, const std::string&
     return *parsed;
 }
 
-uint64_t req_u64_str(const RevJson::Object& o, const std::string& key, const std::string& ctx) {
+uint64_t req_u64_str(const RevJson::Object& o, const forkfs::String& key, const forkfs::String& ctx) {
     auto v = opt_u64_str(o, key, ctx);
     if (!v) throw ApiError(400, "INVALID_ARGUMENT", ctx + ": missing required u64 string '" + key + "'");
     return *v;
 }
 
-std::string validate_inode_record(const Bytes& b) {
+forkfs::String validate_inode_record(const Bytes& b) {
     bool large = (b.size() == 64 && std::memcmp(b.data(), "FFINOD03", 8) == 0);
     bool socket_format = (b.size() == 72 && std::memcmp(b.data(), "FFINOD05", 8) == 0);
     bool flagged = (b.size() == 72 && std::memcmp(b.data(), "FFINOD04", 8) == 0) || socket_format;
@@ -253,7 +253,7 @@ std::string validate_inode_record(const Bytes& b) {
     if (!extended && !v1) {
         throw ApiError(422, "INVALID_CLOSURE", "invalid FFINOD record magic or length");
     }
-    std::string codec(reinterpret_cast<const char*>(b.data()), 8);
+    forkfs::String codec(reinterpret_cast<const char*>(b.data()), 8);
     uint64_t type = load_le_u64(b.data() + 8, 4);
     uint64_t encoded_mode = load_le_u64(b.data() + 12, 4);
     uint64_t mode = encoded_mode & ~uint64_t(0x80000000U);
@@ -397,7 +397,7 @@ std::optional<int64_t> parse_rfc3339_utc_seconds(std::string_view s) {
     return p->epoch_s;
 }
 
-std::string format_rfc3339_utc(int64_t epoch_seconds) {
+forkfs::String format_rfc3339_utc(int64_t epoch_seconds) {
     std::time_t t = static_cast<std::time_t>(epoch_seconds);
     struct tm tm_utc{};
     gmtime_r(&t, &tm_utc);
@@ -405,7 +405,7 @@ std::string format_rfc3339_utc(int64_t epoch_seconds) {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
                   tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
-    return std::string(buf);
+    return forkfs::String(buf);
 }
 
 int64_t now_utc_seconds() {
@@ -414,7 +414,7 @@ int64_t now_utc_seconds() {
 
 namespace {
 std::mutex g_locked_data_dirs_mu;
-std::set<std::string> g_locked_data_dirs;
+std::set<forkfs::String> g_locked_data_dirs;
 } // namespace
 
 RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
@@ -425,11 +425,11 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
         create_directories_durable(cfg_.data_dir);
         std::error_code ec;
         auto canon_path = std::filesystem::weakly_canonical(cfg_.data_dir, ec);
-        std::string canon = ec ? cfg_.data_dir.lexically_normal().string() : canon_path.string();
+        forkfs::String canon = ec ? cfg_.data_dir.lexically_normal().string() : canon_path.string();
         {
             std::lock_guard lk(g_locked_data_dirs_mu);
             if (!g_locked_data_dirs.insert(canon).second) {
-                throw std::runtime_error("data_dir is already locked by another writable RevSvcStore: " + canon);
+                throw std::runtime_error(("data_dir is already locked by another writable RevSvcStore: " + canon).c_str());
             }
             locked_data_dir_key_ = canon;
         }
@@ -437,14 +437,14 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
             auto lock_path = cfg_.data_dir / ".revsvc.lock";
             int fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
             if (fd < 0) {
-                throw std::runtime_error("failed to open storage lock file " + lock_path.string() + ": " +
-                                         std::strerror(errno));
+                throw std::runtime_error(("failed to open storage lock file " + lock_path.string() + ": " +
+                                         std::strerror(errno)).c_str());
             }
             if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
                 int err = errno;
                 ::close(fd);
-                throw std::runtime_error("data_dir is already locked by another writable RevSvcStore (" +
-                                         lock_path.string() + "): " + std::strerror(err));
+                throw std::runtime_error(("data_dir is already locked by another writable RevSvcStore (" +
+                                         lock_path.string() + "): " + std::strerror(err)).c_str());
             }
             data_dir_lock_fd_ = fd;
             create_directories_durable(cfg_.data_dir / "repos");
@@ -473,7 +473,7 @@ void RevSvcStore::release_data_dir_lock() noexcept {
     }
 }
 
-std::shared_ptr<RevSvcStore::RepoState> RevSvcStore::repo_state(const std::string& repo_id) {
+std::shared_ptr<RevSvcStore::RepoState> RevSvcStore::repo_state(const forkfs::String& repo_id) {
     std::lock_guard lock(repos_mu_);
     auto& ptr = repos_[repo_id];
     if (!ptr) ptr = std::make_shared<RepoState>();
@@ -486,89 +486,89 @@ void RevSvcStore::require_writable() const {
     }
 }
 
-RepoIdBytes RevSvcStore::parse_repo_id(const std::string& repo_id) const {
+RepoIdBytes RevSvcStore::parse_repo_id(const forkfs::String& repo_id) const {
     auto r = rev_hex_decode_16(repo_id);
     if (!r) throw ApiError(400, "INVALID_ARGUMENT", "invalid repository_id (expected 32 lowercase hex)");
     return *r;
 }
 
-std::filesystem::path RevSvcStore::repo_dir(const std::string& repo_id) const {
-    return cfg_.data_dir / "repos" / repo_id;
+std::filesystem::path RevSvcStore::repo_dir(const forkfs::String& repo_id) const {
+    return cfg_.data_dir / "repos" / std::string_view(repo_id);
 }
 
-std::filesystem::path RevSvcStore::object_path(const std::string& repo_id, const ObjectId& oid) const {
-    std::string h = rev_hex_encode(oid);
-    return repo_dir(repo_id) / "objects" / h.substr(0, 2) / h;
+std::filesystem::path RevSvcStore::object_path(const forkfs::String& repo_id, const ObjectId& oid) const {
+    forkfs::String h = rev_hex_encode(oid);
+    return repo_dir(repo_id) / "objects" / std::string_view(h.substr(0, 2)) / std::string_view(h);
 }
 
-std::filesystem::path RevSvcStore::revision_path(const std::string& repo_id, const ObjectId& rev_id) const {
-    return repo_dir(repo_id) / "revisions" / (rev_hex_encode(rev_id) + ".json");
+std::filesystem::path RevSvcStore::revision_path(const forkfs::String& repo_id, const ObjectId& rev_id) const {
+    return repo_dir(repo_id) / "revisions" / std::string_view(rev_hex_encode(rev_id) + ".json");
 }
 
-std::filesystem::path RevSvcStore::inventory_path(const std::string& repo_id, const ObjectId& node_hash) const {
-    std::string h = rev_hex_encode(node_hash);
-    return repo_dir(repo_id) / "inventories" / h.substr(0, 2) / h;
+std::filesystem::path RevSvcStore::inventory_path(const forkfs::String& repo_id, const ObjectId& node_hash) const {
+    forkfs::String h = rev_hex_encode(node_hash);
+    return repo_dir(repo_id) / "inventories" / std::string_view(h.substr(0, 2)) / std::string_view(h);
 }
 
-std::filesystem::path RevSvcStore::ref_path(const std::string& repo_id, const std::string& ref_name) const {
+std::filesystem::path RevSvcStore::ref_path(const forkfs::String& repo_id, const forkfs::String& ref_name) const {
     // Use lowercase SHA-256 hex of exact ref_name bytes so distinct-case ref names (e.g. main vs Main)
     // never collide on case-insensitive filesystems such as macOS APFS.
-    return repo_dir(repo_id) / "refs" / (rev_hex_encode(rev_sha256(ref_name)) + ".json");
+    return repo_dir(repo_id) / "refs" / std::string_view(rev_hex_encode(rev_sha256(ref_name)) + ".json");
 }
 
-std::filesystem::path RevSvcStore::reflog_path(const std::string& repo_id, const std::string& ref_name) const {
-    return repo_dir(repo_id) / "reflogs" / (rev_hex_encode(rev_sha256(ref_name)) + ".jsonl");
+std::filesystem::path RevSvcStore::reflog_path(const forkfs::String& repo_id, const forkfs::String& ref_name) const {
+    return repo_dir(repo_id) / "reflogs" / std::string_view(rev_hex_encode(rev_sha256(ref_name)) + ".jsonl");
 }
 
-std::filesystem::path RevSvcStore::upload_meta_path(const std::string& repo_id, const std::string& upload_id) const {
-    return repo_dir(repo_id) / "uploads" / (rev_url_encode(upload_id) + ".json");
+std::filesystem::path RevSvcStore::upload_meta_path(const forkfs::String& repo_id, const forkfs::String& upload_id) const {
+    return repo_dir(repo_id) / "uploads" / std::string_view(rev_url_encode(upload_id) + ".json");
 }
 
-std::filesystem::path RevSvcStore::upload_stage_dir(const std::string& repo_id, const std::string& upload_id) const {
-    return repo_dir(repo_id) / "uploads" / (rev_url_encode(upload_id) + ".staged");
+std::filesystem::path RevSvcStore::upload_stage_dir(const forkfs::String& repo_id, const forkfs::String& upload_id) const {
+    return repo_dir(repo_id) / "uploads" / std::string_view(rev_url_encode(upload_id) + ".staged");
 }
 
-std::filesystem::path RevSvcStore::pin_path(const std::string& repo_id, const std::string& pin_id) const {
-    return repo_dir(repo_id) / "pins" / (rev_url_encode(pin_id) + ".json");
+std::filesystem::path RevSvcStore::pin_path(const forkfs::String& repo_id, const forkfs::String& pin_id) const {
+    return repo_dir(repo_id) / "pins" / std::string_view(rev_url_encode(pin_id) + ".json");
 }
 
-std::filesystem::path RevSvcStore::receipt_id_path(const std::string& repo_id, const std::string& receipt_id) const {
-    return repo_dir(repo_id) / "receipts" / "by_id" / (rev_url_encode(receipt_id) + ".json");
+std::filesystem::path RevSvcStore::receipt_id_path(const forkfs::String& repo_id, const forkfs::String& receipt_id) const {
+    return repo_dir(repo_id) / "receipts" / "by_id" / std::string_view(rev_url_encode(receipt_id) + ".json");
 }
 
-std::filesystem::path RevSvcStore::receipt_req_path(const std::string& repo_id,
-                                                    const std::string& principal_id,
-                                                    const std::string& ref_name,
-                                                    const std::string& request_id) const {
-    std::string key = encode_tuple_key(principal_id, ref_name, request_id);
-    std::string h = rev_hex_encode(rev_sha256(key));
-    return repo_dir(repo_id) / "receipts" / "by_req" / (h + ".json");
+std::filesystem::path RevSvcStore::receipt_req_path(const forkfs::String& repo_id,
+                                                    const forkfs::String& principal_id,
+                                                    const forkfs::String& ref_name,
+                                                    const forkfs::String& request_id) const {
+    forkfs::String key = encode_tuple_key(principal_id, ref_name, request_id);
+    forkfs::String h = rev_hex_encode(rev_sha256(key));
+    return repo_dir(repo_id) / "receipts" / "by_req" / std::string_view(h + ".json");
 }
 
-std::filesystem::path RevSvcStore::idempotency_path(const std::string& repo_id,
-                                                    const std::string& principal_id,
-                                                    const std::string& scope_key,
-                                                    const std::string& idempotency_key) const {
-    std::string key = encode_tuple_key(principal_id, scope_key, idempotency_key);
-    std::string h = rev_hex_encode(rev_sha256(key));
-    return repo_dir(repo_id) / "idempotency" / h.substr(0, 2) / (h + ".json");
+std::filesystem::path RevSvcStore::idempotency_path(const forkfs::String& repo_id,
+                                                    const forkfs::String& principal_id,
+                                                    const forkfs::String& scope_key,
+                                                    const forkfs::String& idempotency_key) const {
+    forkfs::String key = encode_tuple_key(principal_id, scope_key, idempotency_key);
+    forkfs::String h = rev_hex_encode(rev_sha256(key));
+    return repo_dir(repo_id) / "idempotency" / std::string_view(h.substr(0, 2)) / std::string_view(h + ".json");
 }
 
-std::filesystem::path RevSvcStore::tx_dir(const std::string& repo_id) const {
+std::filesystem::path RevSvcStore::tx_dir(const forkfs::String& repo_id) const {
     return repo_dir(repo_id) / "tx";
 }
 
-void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object& tx) const {
-    const std::string& ref_name = tx.at("ref_name").as_string();
-    const std::string& principal_id = tx.at("principal_id").as_string();
-    const std::string& scope_key = tx.at("scope_key").as_string();
-    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
-    const std::string& request_hash = tx.at("request_hash").as_string();
-    const std::string& receipt_id = tx.at("receipt_id").as_string();
+void RevSvcStore::apply_cas_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const {
+    const forkfs::String& ref_name = tx.at("ref_name").as_string();
+    const forkfs::String& principal_id = tx.at("principal_id").as_string();
+    const forkfs::String& scope_key = tx.at("scope_key").as_string();
+    const forkfs::String& idempotency_key = tx.at("idempotency_key").as_string();
+    const forkfs::String& request_hash = tx.at("request_hash").as_string();
+    const forkfs::String& receipt_id = tx.at("receipt_id").as_string();
     const RevJson& ref_j = tx.at("ref");
     const RevJson& rcpt_j = tx.at("receipt");
     const RevJson& log_entry_j = tx.at("log_entry");
-    const std::string& resp_body_str = tx.at("response_body").as_string();
+    const forkfs::String& resp_body_str = tx.at("response_body").as_string();
 
     // 1. Receipts (idempotent atomic overwrites)
     write_json_file(receipt_id_path(repo_id, receipt_id), rcpt_j);
@@ -588,8 +588,8 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
         }
     } rfd_guard{rfd};
 
-    auto pread_exact = [&](off_t off, size_t len) -> std::string {
-        std::string out(len, '\0');
+    auto pread_exact = [&](off_t off, size_t len) -> forkfs::String {
+        forkfs::String out(len, '\0');
         size_t got = 0;
         while (got < len) {
             ssize_t n = ::pread(rfd, out.data() + got, len - got, off + static_cast<off_t>(got));
@@ -614,20 +614,20 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
         off_t scan_end = fsize;
         while (scan_end > 0) {
             off_t win_start = std::max<off_t>(0, scan_end - kTailChunk);
-            std::string tail = pread_exact(win_start, static_cast<size_t>(scan_end - win_start));
+            forkfs::String tail = pread_exact(win_start, static_cast<size_t>(scan_end - win_start));
             // Locate the last non-empty line in [win_start, scan_end).
             bool ends_with_nl = (!tail.empty() && tail.back() == '\n');
             size_t line_end = ends_with_nl ? (tail.size() - 1) : tail.size();
-            size_t prev_nl = (line_end == 0) ? std::string::npos : tail.rfind('\n', line_end - 1);
+            size_t prev_nl = (line_end == 0) ? forkfs::String::npos : tail.rfind('\n', line_end - 1);
 
-            if (prev_nl == std::string::npos && win_start > 0) {
+            if (prev_nl == forkfs::String::npos && win_start > 0) {
                 // Single trailing fragment exceeds window; continue stepping back to find its start.
                 scan_end = win_start;
                 continue;
             }
 
-            size_t line_start = (prev_nl == std::string::npos) ? 0 : (prev_nl + 1);
-            std::string last_line = tail.substr(line_start, line_end - line_start);
+            size_t line_start = (prev_nl == forkfs::String::npos) ? 0 : (prev_nl + 1);
+            forkfs::String last_line = tail.substr(line_start, line_end - line_start);
             bool valid_last = false;
             if (ends_with_nl && !last_line.empty()) {
                 auto p = rev_parse_json_strict(last_line);
@@ -660,7 +660,7 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     }
 
     if (!already_logged) {
-        const std::string line = rev_serialize_json(log_entry_j) + "\n";
+        const forkfs::String line = rev_serialize_json(log_entry_j) + "\n";
         off_t append_off = ::lseek(rfd, 0, SEEK_END);
         if (append_off < 0) {
             throw ApiError(500, "INTEGRITY_ERROR", "failed to seek reflog end");
@@ -678,7 +678,7 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
         fsync_dir(lp.parent_path());
 
         // Verify the just-appended tail line is durably readable as valid JSON with matching receipt_id.
-        std::string written = pread_exact(append_off, line.size());
+        forkfs::String written = pread_exact(append_off, line.size());
         bool verified_logged = false;
         if (written.size() == line.size() && !written.empty() && written.back() == '\n') {
             auto p = rev_parse_json_strict(written.substr(0, written.size() - 1));
@@ -714,14 +714,14 @@ void RevSvcStore::apply_cas_tx(const std::string& repo_id, const RevJson::Object
     save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
 }
 
-void RevSvcStore::apply_pin_create_tx(const std::string& repo_id, const RevJson::Object& tx) const {
-    const std::string& pin_id = tx.at("pin_id").as_string();
-    const std::string& principal_id = tx.at("principal_id").as_string();
-    const std::string& scope_key = tx.at("scope_key").as_string();
-    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
-    const std::string& request_hash = tx.at("request_hash").as_string();
+void RevSvcStore::apply_pin_create_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const {
+    const forkfs::String& pin_id = tx.at("pin_id").as_string();
+    const forkfs::String& principal_id = tx.at("principal_id").as_string();
+    const forkfs::String& scope_key = tx.at("scope_key").as_string();
+    const forkfs::String& idempotency_key = tx.at("idempotency_key").as_string();
+    const forkfs::String& request_hash = tx.at("request_hash").as_string();
     const RevJson& pin_j = tx.at("pin");
-    const std::string& resp_body_str = tx.at("response_body").as_string();
+    const forkfs::String& resp_body_str = tx.at("response_body").as_string();
 
     auto pp = pin_path(repo_id, pin_id);
     if (!std::filesystem::exists(pp)) {
@@ -735,16 +735,16 @@ void RevSvcStore::apply_pin_create_tx(const std::string& repo_id, const RevJson:
     save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
 }
 
-void RevSvcStore::apply_upload_create_tx(const std::string& repo_id, const RevJson::Object& tx) const {
-    const std::string& upload_id = tx.at("upload_id").as_string();
-    const std::string& principal_id = tx.at("principal_id").as_string();
-    const std::string& scope_key = tx.at("scope_key").as_string();
-    const std::string& idempotency_key = tx.at("idempotency_key").as_string();
-    const std::string& request_hash = tx.at("request_hash").as_string();
+void RevSvcStore::apply_upload_create_tx(const forkfs::String& repo_id, const RevJson::Object& tx) const {
+    const forkfs::String& upload_id = tx.at("upload_id").as_string();
+    const forkfs::String& principal_id = tx.at("principal_id").as_string();
+    const forkfs::String& scope_key = tx.at("scope_key").as_string();
+    const forkfs::String& idempotency_key = tx.at("idempotency_key").as_string();
+    const forkfs::String& request_hash = tx.at("request_hash").as_string();
     const RevJson& upl_j = tx.at("upload");
     const bool create_stage_dir = tx.at("create_stage_dir").as_bool();
-    const std::string& location = tx.at("location").as_string();
-    const std::string& resp_body_str = tx.at("response_body").as_string();
+    const forkfs::String& location = tx.at("location").as_string();
+    const forkfs::String& resp_body_str = tx.at("response_body").as_string();
 
     if (create_stage_dir) {
         create_directories_durable(upload_stage_dir(repo_id, upload_id));
@@ -762,7 +762,7 @@ void RevSvcStore::apply_upload_create_tx(const std::string& repo_id, const RevJs
     save_idempotency(repo_id, principal_id, scope_key, idempotency_key, request_hash, resp);
 }
 
-void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const std::string& repo_id) const {
+void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const forkfs::String& repo_id) const {
     if (cfg_.read_only) return;
     auto tdir = tx_dir(repo_id);
     std::error_code ec;
@@ -786,7 +786,7 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
         const auto& txo = tx_j->as_object();
         auto kind_it = txo.find("kind");
         if (kind_it != txo.end() && kind_it->second.is_string()) {
-            const std::string& kind = kind_it->second.as_string();
+            const forkfs::String& kind = kind_it->second.as_string();
             if (kind == "cas") {
                 apply_cas_tx(repo_id, txo);
             } else if (kind == "pin_create") {
@@ -800,13 +800,13 @@ void RevSvcStore::recover_repo_pending_transactions_locked(RepoState& st, const 
     st.has_pending_tx = false;
 }
 
-void RevSvcStore::reclaim_upload_staging(const std::string& repo_id, const std::string& upload_id) const {
+void RevSvcStore::reclaim_upload_staging(const forkfs::String& repo_id, const forkfs::String& upload_id) const {
     if (cfg_.read_only) return;
     std::error_code ec;
     std::filesystem::remove_all(upload_stage_dir(repo_id, upload_id), ec);
 }
 
-void RevSvcStore::sweep_terminal_upload_staging_locked(const std::string& repo_id) const {
+void RevSvcStore::sweep_terminal_upload_staging_locked(const forkfs::String& repo_id) const {
     if (cfg_.read_only) return;
     auto udir = repo_dir(repo_id) / "uploads";
     std::error_code ec;
@@ -815,9 +815,9 @@ void RevSvcStore::sweep_terminal_upload_staging_locked(const std::string& repo_i
     constexpr std::string_view kSuffix = ".staged";
     for (const auto& ent : std::filesystem::directory_iterator(udir, ec)) {
         if (!ent.is_directory()) continue;
-        std::string fname = ent.path().filename().string();
+        forkfs::String fname = ent.path().filename().string();
         if (fname.size() <= kSuffix.size() || !fname.ends_with(kSuffix)) continue;
-        auto meta_path = udir / (fname.substr(0, fname.size() - kSuffix.size()) + ".json");
+        auto meta_path = udir / std::string_view(fname.substr(0, fname.size() - kSuffix.size()) + ".json");
         auto mj = read_json_file(meta_path);
         if (!mj || !mj->is_object()) {
             std::filesystem::remove_all(ent.path(), ec);
@@ -826,7 +826,7 @@ void RevSvcStore::sweep_terminal_upload_staging_locked(const std::string& repo_i
         auto o = mj->as_object();
         auto sit = o.find("state");
         if (sit == o.end() || !sit->second.is_string()) continue;
-        const std::string& st_str = sit->second.as_string();
+        const forkfs::String& st_str = sit->second.as_string();
         if (st_str == "committed" || st_str == "failed" || st_str == "cancelled" || st_str == "expired") {
             std::filesystem::remove_all(ent.path(), ec);
         } else if (st_str == "open") {
@@ -849,7 +849,7 @@ void RevSvcStore::recover_pending_transactions() {
     if (!std::filesystem::exists(repos_root, ec)) return;
     for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
         if (!rent.is_directory()) continue;
-        std::string repo_id = rent.path().filename().string();
+        forkfs::String repo_id = rent.path().filename().string();
         auto st = repo_state(repo_id);
         std::lock_guard lock(st->mu);
         recover_repo_pending_transactions_locked(*st, repo_id);
@@ -857,7 +857,7 @@ void RevSvcStore::recover_pending_transactions() {
     }
 }
 
-std::optional<Bytes> RevSvcStore::read_committed_object(const std::string& repo_id, const ObjectId& oid) const {
+std::optional<Bytes> RevSvcStore::read_committed_object(const forkfs::String& repo_id, const ObjectId& oid) const {
     auto raw = read_file_bytes(object_path(repo_id, oid));
     if (!raw) return std::nullopt;
     if (rev_canonical_object_id(*raw) != oid) {
@@ -866,7 +866,7 @@ std::optional<Bytes> RevSvcStore::read_committed_object(const std::string& repo_
     return raw;
 }
 
-void RevSvcStore::write_committed_object(const std::string& repo_id,
+void RevSvcStore::write_committed_object(const forkfs::String& repo_id,
                                          const ObjectId& oid,
                                          const Bytes& payload) const {
     auto p = object_path(repo_id, oid);
@@ -888,16 +888,16 @@ void RevSvcStore::write_json_file(const std::filesystem::path& p, const RevJson&
     atomic_write_string(p, rev_serialize_json(v));
 }
 
-std::optional<StoredResponse> RevSvcStore::check_idempotency(const std::string& repo_id,
-                                                             const std::string& principal_id,
-                                                             const std::string& scope_key,
-                                                             const std::string& idempotency_key,
-                                                             const std::string& request_hash) const {
+std::optional<StoredResponse> RevSvcStore::check_idempotency(const forkfs::String& repo_id,
+                                                             const forkfs::String& principal_id,
+                                                             const forkfs::String& scope_key,
+                                                             const forkfs::String& idempotency_key,
+                                                             const forkfs::String& request_hash) const {
     auto p = idempotency_path(repo_id, principal_id, scope_key, idempotency_key);
     auto j = read_json_file(p);
     if (!j || !j->is_object()) return std::nullopt;
     const auto& o = j->as_object();
-    std::string saved_hash = o.at("request_hash").as_string();
+    forkfs::String saved_hash = o.at("request_hash").as_string();
     if (saved_hash != request_hash) {
         throw ApiError(409, "IDEMPOTENCY_CONFLICT",
                        "Idempotency-Key reused with different request payload");
@@ -912,11 +912,11 @@ std::optional<StoredResponse> RevSvcStore::check_idempotency(const std::string& 
     return resp;
 }
 
-void RevSvcStore::save_idempotency(const std::string& repo_id,
-                                   const std::string& principal_id,
-                                   const std::string& scope_key,
-                                   const std::string& idempotency_key,
-                                   const std::string& request_hash,
+void RevSvcStore::save_idempotency(const forkfs::String& repo_id,
+                                   const forkfs::String& principal_id,
+                                   const forkfs::String& scope_key,
+                                   const forkfs::String& idempotency_key,
+                                   const forkfs::String& request_hash,
                                    const StoredResponse& resp) const {
     RevJson::Object o;
     o["request_hash"] = request_hash;
@@ -930,7 +930,7 @@ void RevSvcStore::save_idempotency(const std::string& repo_id,
     write_json_file(idempotency_path(repo_id, principal_id, scope_key, idempotency_key), RevJson(std::move(o)));
 }
 
-bool RevSvcStore::is_revision_verified(const std::string& repo_id, const ObjectId& rev_id) const {
+bool RevSvcStore::is_revision_verified(const forkfs::String& repo_id, const ObjectId& rev_id) const {
     return std::filesystem::exists(revision_path(repo_id, rev_id));
 }
 
@@ -946,21 +946,21 @@ ValidatedClosure RevSvcStore::validate_closure(
         auto raw = lookup_object(oid);
         if (!raw) {
             throw ApiError(422, "INVALID_CLOSURE",
-                           std::string("missing ") + role + " object " + rev_hex_encode(oid));
+                           forkfs::String("missing ") + role + " object " + rev_hex_encode(oid));
         }
         if (raw->size() > cfg_.max_object_bytes) {
             throw ApiError(413, "PAYLOAD_TOO_LARGE",
-                           std::string(role) + " object exceeds max_object_bytes");
+                           forkfs::String(role) + " object exceeds max_object_bytes");
         }
         if (rev_canonical_object_id(*raw) != oid) {
             throw ApiError(422, "HASH_MISMATCH",
-                           std::string(role) + " object hash mismatch for " + rev_hex_encode(oid));
+                           forkfs::String(role) + " object hash mismatch for " + rev_hex_encode(oid));
         }
         return std::move(*raw);
     };
 
     std::map<ObjectId, uint32_t> objects;
-    std::set<std::string> codecs;
+    std::set<forkfs::String> codecs;
 
     // 1. FFREV001 descriptor
     Bytes rev_bytes = fetch_verified(revision_id, "revision");
@@ -995,16 +995,16 @@ ValidatedClosure RevSvcStore::validate_closure(
     struct Frame {
         ObjectId node_id;
         unsigned depth;
-        std::optional<std::string> min_key;
-        std::optional<std::string> max_key;
-        std::optional<std::string> parent_key;
+        std::optional<forkfs::String> min_key;
+        std::optional<forkfs::String> max_key;
+        std::optional<forkfs::String> parent_key;
     };
 
     std::vector<Frame> stack;
     stack.push_back(Frame{root_node, 1, std::nullopt, std::nullopt, std::nullopt});
     std::set<ObjectId> visited_nodes;
-    std::string root_inode_id;
-    std::set<std::string> seen_inodes;
+    forkfs::String root_inode_id;
+    std::set<forkfs::String> seen_inodes;
 
     while (!stack.empty()) {
         Frame f = std::move(stack.back());
@@ -1025,7 +1025,7 @@ ValidatedClosure RevSvcStore::validate_closure(
         if (key_len < 8 || key_len > 1024 || nb.size() != 108 + static_cast<size_t>(key_len)) {
             throw ApiError(422, "INVALID_CLOSURE", "invalid FFTRNO01 key length");
         }
-        std::string key(reinterpret_cast<const char*>(nb.data() + 108), key_len);
+        forkfs::String key(reinterpret_cast<const char*>(nb.data() + 108), key_len);
         if (!key.starts_with(kFsPrefix)) {
             throw ApiError(422, "INVALID_CLOSURE", "FFTRNO01 key missing \\0forkfs/ prefix");
         }
@@ -1057,13 +1057,13 @@ ValidatedClosure RevSvcStore::validate_closure(
         objects[value_id] = static_cast<uint32_t>(leaf.size());
 
         if (key == kRootKey) {
-            std::string rid(reinterpret_cast<const char*>(leaf.data()), leaf.size());
+            forkfs::String rid(reinterpret_cast<const char*>(leaf.data()), leaf.size());
             if (!valid_inode_hex_id(rid)) {
                 throw ApiError(422, "INVALID_CLOSURE", "invalid \\0forkfs/root inode id");
             }
             root_inode_id = std::move(rid);
         } else if (key.starts_with(kInodePrefix)) {
-            std::string iid = key.substr(kInodePrefix.size());
+            forkfs::String iid = key.substr(kInodePrefix.size());
             if (!valid_inode_hex_id(iid)) {
                 throw ApiError(422, "INVALID_CLOSURE", "invalid inode key suffix");
             }
@@ -1105,13 +1105,13 @@ ValidatedClosure RevSvcStore::validate_closure(
 
     if (expected_object_count && *expected_object_count != out.object_count) {
         throw ApiError(422, "INVALID_CLOSURE",
-                       "expected_object_count mismatch: expected " + std::to_string(*expected_object_count) +
-                           ", actual " + std::to_string(out.object_count));
+                       "expected_object_count mismatch: expected " + forkfs::to_string(*expected_object_count) +
+                           ", actual " + forkfs::to_string(out.object_count));
     }
     if (expected_payload_bytes && *expected_payload_bytes != out.payload_bytes) {
         throw ApiError(422, "INVALID_CLOSURE",
-                       "expected_payload_bytes mismatch: expected " + std::to_string(*expected_payload_bytes) +
-                           ", actual " + std::to_string(out.payload_bytes));
+                       "expected_payload_bytes mismatch: expected " + forkfs::to_string(*expected_payload_bytes) +
+                           ", actual " + forkfs::to_string(out.payload_bytes));
     }
     return out;
 }
@@ -1120,7 +1120,7 @@ ValidatedClosure RevSvcStore::validate_closure(
 
 std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nodes(
     RepoState& st,
-    const std::string& repo_id,
+    const forkfs::String& repo_id,
     const ObjectId& rev_id) {
     {
         std::lock_guard lock(st.mu);
@@ -1186,7 +1186,7 @@ std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nod
 
 std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_object_scope(
     RepoState& st,
-    const std::string& repo_id,
+    const forkfs::String& repo_id,
     const ObjectId& rev_id) {
     {
         std::lock_guard lock(st.mu);
@@ -1265,7 +1265,7 @@ std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_object_scope(
     return objs;
 }
 
-bool RevSvcStore::is_ancestor(const std::string& repo_id,
+bool RevSvcStore::is_ancestor(const forkfs::String& repo_id,
                               const ObjectId& ancestor_id,
                               const ObjectId& descendant_id) const {
     ObjectId cur = descendant_id;
@@ -1287,9 +1287,9 @@ bool RevSvcStore::is_ancestor(const std::string& repo_id,
 
 // ==================== Capabilities & Refs ====================
 
-RevJson RevSvcStore::get_capabilities(const std::string& repo_id,
-                                      const std::string& principal_id,
-                                      const std::vector<std::string>& roles) {
+RevJson RevSvcStore::get_capabilities(const forkfs::String& repo_id,
+                                      const forkfs::String& principal_id,
+                                      const std::vector<forkfs::String>& roles) {
     (void)parse_repo_id(repo_id);
     RevJson::Object codecs;
     codecs["revisions"] = RevJson::Array{"FFREV001"};
@@ -1300,15 +1300,15 @@ RevJson RevSvcStore::get_capabilities(const std::string& repo_id,
     codecs["inventory"] = RevJson::Array{"FFIN0001"};
 
     RevJson::Object limits;
-    limits["max_object_bytes"] = std::to_string(cfg_.max_object_bytes);
-    limits["max_pack_records"] = std::to_string(cfg_.max_pack_records);
-    limits["max_pack_payload_bytes"] = std::to_string(cfg_.max_pack_payload_bytes);
-    limits["max_missing_query_ids"] = std::to_string(cfg_.max_missing_query_ids);
-    limits["max_pin_revisions"] = std::to_string(cfg_.max_pin_revisions);
-    limits["default_lease_seconds"] = std::to_string(cfg_.default_lease_seconds);
-    limits["max_lease_seconds"] = std::to_string(cfg_.max_lease_seconds);
-    limits["max_upload_lifetime_seconds"] = std::to_string(cfg_.max_upload_lifetime_seconds);
-    limits["idempotency_ttl_seconds"] = std::to_string(cfg_.idempotency_ttl_seconds);
+    limits["max_object_bytes"] = forkfs::to_string(cfg_.max_object_bytes);
+    limits["max_pack_records"] = forkfs::to_string(cfg_.max_pack_records);
+    limits["max_pack_payload_bytes"] = forkfs::to_string(cfg_.max_pack_payload_bytes);
+    limits["max_missing_query_ids"] = forkfs::to_string(cfg_.max_missing_query_ids);
+    limits["max_pin_revisions"] = forkfs::to_string(cfg_.max_pin_revisions);
+    limits["default_lease_seconds"] = forkfs::to_string(cfg_.default_lease_seconds);
+    limits["max_lease_seconds"] = forkfs::to_string(cfg_.max_lease_seconds);
+    limits["max_upload_lifetime_seconds"] = forkfs::to_string(cfg_.max_upload_lifetime_seconds);
+    limits["idempotency_ttl_seconds"] = forkfs::to_string(cfg_.idempotency_ttl_seconds);
 
     RevJson::Object storage;
     storage["state"] = "ready";
@@ -1335,9 +1335,9 @@ RevJson RevSvcStore::get_capabilities(const std::string& repo_id,
     return RevJson(std::move(out));
 }
 
-RevJson RevSvcStore::list_refs(const std::string& repo_id,
-                               const std::string& prefix,
-                               const std::string& cursor,
+RevJson RevSvcStore::list_refs(const forkfs::String& repo_id,
+                               const forkfs::String& prefix,
+                               const forkfs::String& cursor,
                                size_t limit) {
     (void)parse_repo_id(repo_id);
     if (limit == 0 || limit > 1000) {
@@ -1363,10 +1363,10 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
             }
         }
         auto sep = cursor.rfind(':');
-        if (sep == std::string::npos || sep == 0 || sep + 1 >= cursor.size()) {
+        if (sep == forkfs::String::npos || sep == 0 || sep + 1 >= cursor.size()) {
             throw ApiError(410, "REF_VIEW_EXPIRED", "ref pagination cursor expired or unrecognized");
         }
-        std::string view_id = cursor.substr(0, sep);
+        forkfs::String view_id = cursor.substr(0, sep);
         auto offset_opt = rev_parse_u64_string(cursor.substr(sep + 1));
         if (!offset_opt) {
             throw ApiError(410, "REF_VIEW_EXPIRED", "ref pagination cursor expired or unrecognized");
@@ -1403,7 +1403,7 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
         out["repository_id"] = repo_id;
         out["refs"] = RevJson(std::move(arr));
         if (i < view.names.size()) {
-            out["next_cursor"] = view_id + ":" + std::to_string(i);
+            out["next_cursor"] = view_id + ":" + forkfs::to_string(i);
         } else {
             out["next_cursor"] = nullptr;
         }
@@ -1411,7 +1411,7 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
         return RevJson(std::move(out));
     }
 
-    std::vector<std::pair<std::string, RevJson>> matched;
+    std::vector<std::pair<forkfs::String, RevJson>> matched;
     auto dir = repo_dir(repo_id) / "refs";
     std::error_code ec;
     if (std::filesystem::exists(dir, ec)) {
@@ -1452,9 +1452,9 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
         view.names.reserve(matched.size());
         for (auto& kv : matched) view.names.push_back(std::move(kv.first));
 
-        std::string view_id = "rv_" + rev_random_hex(12);
+        forkfs::String view_id = "rv_" + rev_random_hex(12);
         st->ref_views.emplace(view_id, std::move(view));
-        out["next_cursor"] = view_id + ":" + std::to_string(end);
+        out["next_cursor"] = view_id + ":" + forkfs::to_string(end);
     } else {
         out["next_cursor"] = nullptr;
     }
@@ -1462,9 +1462,9 @@ RevJson RevSvcStore::list_refs(const std::string& repo_id,
     return RevJson(std::move(out));
 }
 
-RevJson RevSvcStore::get_ref(const std::string& repo_id,
-                             const std::string& ref_name,
-                             const std::string& at_timestamp) {
+RevJson RevSvcStore::get_ref(const forkfs::String& repo_id,
+                             const forkfs::String& ref_name,
+                             const forkfs::String& at_timestamp) {
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name)) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid ref name");
@@ -1506,7 +1506,7 @@ RevJson RevSvcStore::get_ref(const std::string& repo_id,
     if (best->at("action").as_string() == "delete" || best->at("revision_id").is_null()) {
         throw ApiError(404, "NOT_FOUND", "ref was deleted at " + at_timestamp);
     }
-    std::string rev_hex = best->at("revision_id").as_string();
+    forkfs::String rev_hex = best->at("revision_id").as_string();
     auto rev_id = rev_hex_decode_32(rev_hex);
     if (!rev_id || !is_revision_verified(repo_id, *rev_id)) {
         throw ApiError(410, "REVISION_EXPIRED", "revision at requested timestamp is no longer available");
@@ -1525,11 +1525,11 @@ RevJson RevSvcStore::get_ref(const std::string& repo_id,
     return RevJson(std::move(out));
 }
 
-RevJson RevSvcStore::get_reflog(const std::string& repo_id,
-                                const std::string& ref_name,
-                                const std::string& since_ts,
-                                const std::string& until_ts,
-                                const std::string& cursor,
+RevJson RevSvcStore::get_reflog(const forkfs::String& repo_id,
+                                const forkfs::String& ref_name,
+                                const forkfs::String& since_ts,
+                                const forkfs::String& until_ts,
+                                const forkfs::String& cursor,
                                 size_t limit) {
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name)) {
@@ -1604,15 +1604,15 @@ RevJson RevSvcStore::get_reflog(const std::string& repo_id,
     RevJson::Object out;
     out["ref"] = ref_name;
     out["items"] = RevJson(std::move(items));
-    if (next_idx) out["next_cursor"] = std::to_string(*next_idx);
+    if (next_idx) out["next_cursor"] = forkfs::to_string(*next_idx);
     else out["next_cursor"] = nullptr;
     return RevJson(std::move(out));
 }
 
-StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
-                                    const std::string& principal_id,
-                                    const std::string& ref_name,
-                                    const std::string& idempotency_key,
+StoredResponse RevSvcStore::cas_ref(const forkfs::String& repo_id,
+                                    const forkfs::String& principal_id,
+                                    const forkfs::String& ref_name,
+                                    const forkfs::String& idempotency_key,
                                     const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -1629,7 +1629,7 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
                           "writer_epoch", "allow_non_fast_forward"},
                          "refs:cas");
 
-    std::string rev_hex = req_str(o, "revision_id", "refs:cas");
+    forkfs::String rev_hex = req_str(o, "revision_id", "refs:cas");
     auto target_rev = rev_hex_decode_32(rev_hex);
     if (!target_rev) throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id");
 
@@ -1656,8 +1656,8 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
         allow_non_ff = it->second.as_bool();
     }
 
-    std::string req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
-    std::string scope_key = "POST:/refs/" + ref_name + ":cas";
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String scope_key = "POST:/refs/" + ref_name + ":cas";
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -1707,16 +1707,16 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     }
 
     uint64_t new_gen = cur_gen ? (*cur_gen + 1) : 1;
-    std::string now_iso = format_rfc3339_utc(now_utc_seconds());
-    std::string manifest_hex = rev_meta->as_object().at("manifest_id").as_string();
-    std::string inv_root_hex = rev_meta->as_object().at("inventory_root").as_string();
-    std::string receipt_id = "rcpt_" + rev_random_hex(12);
+    forkfs::String now_iso = format_rfc3339_utc(now_utc_seconds());
+    forkfs::String manifest_hex = rev_meta->as_object().at("manifest_id").as_string();
+    forkfs::String inv_root_hex = rev_meta->as_object().at("inventory_root").as_string();
+    forkfs::String receipt_id = "rcpt_" + rev_random_hex(12);
 
     RevJson::Object ref_obj;
     ref_obj["name"] = ref_name;
     ref_obj["revision_id"] = rev_hex;
     ref_obj["manifest_id"] = manifest_hex;
-    ref_obj["generation"] = std::to_string(new_gen);
+    ref_obj["generation"] = forkfs::to_string(new_gen);
     ref_obj["updated_at"] = now_iso;
     ref_obj["publisher"] = principal_id;
     ref_obj["durability"] = "service-committed";
@@ -1729,13 +1729,13 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     rcpt_obj["revision_id"] = rev_hex;
     rcpt_obj["manifest_id"] = manifest_hex;
     rcpt_obj["inventory_root"] = inv_root_hex;
-    rcpt_obj["generation"] = std::to_string(new_gen);
+    rcpt_obj["generation"] = forkfs::to_string(new_gen);
     rcpt_obj["durability"] = "service-committed";
     rcpt_obj["committed_at"] = now_iso;
     rcpt_obj["retention_expires_at"] = nullptr;
 
     RevJson::Object log_entry;
-    log_entry["generation"] = std::to_string(new_gen);
+    log_entry["generation"] = forkfs::to_string(new_gen);
     log_entry["action"] = "cas";
     log_entry["revision_id"] = rev_hex;
     log_entry["manifest_id"] = manifest_hex;
@@ -1752,7 +1752,7 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     RevJson::Object resp_obj;
     resp_obj["ref"] = ref_j;
     resp_obj["receipt"] = rcpt_j;
-    std::string resp_body_str = rev_serialize_json(RevJson(std::move(resp_obj)));
+    forkfs::String resp_body_str = rev_serialize_json(RevJson(std::move(resp_obj)));
 
     // Commit CAS intent atomically to tx/ before applying ref, receipts, reflog, and idempotency;
     // startup recovery replays any surviving tx/ record idempotently on crash.
@@ -1771,7 +1771,7 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     tx_obj["response_body"] = resp_body_str;
 
     auto tdir = tx_dir(repo_id);
-    auto tfile = tdir / (std::to_string(new_gen) + "_" + receipt_id + ".json");
+    auto tfile = tdir / std::string_view(forkfs::to_string(new_gen) + "_" + receipt_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_cas_tx(repo_id, tx_obj);
@@ -1785,7 +1785,7 @@ StoredResponse RevSvcStore::cas_ref(const std::string& repo_id,
     return resp;
 }
 
-RevJson RevSvcStore::get_receipt_by_id(const std::string& repo_id, const std::string& receipt_id) {
+RevJson RevSvcStore::get_receipt_by_id(const forkfs::String& repo_id, const forkfs::String& receipt_id) {
     (void)parse_repo_id(repo_id);
     if (receipt_id.empty() || receipt_id.size() > 128) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid receipt_id");
@@ -1797,10 +1797,10 @@ RevJson RevSvcStore::get_receipt_by_id(const std::string& repo_id, const std::st
     return *j;
 }
 
-RevJson RevSvcStore::get_receipt_by_request(const std::string& repo_id,
-                                            const std::string& principal_id,
-                                            const std::string& ref_name,
-                                            const std::string& request_id) {
+RevJson RevSvcStore::get_receipt_by_request(const forkfs::String& repo_id,
+                                            const forkfs::String& principal_id,
+                                            const forkfs::String& ref_name,
+                                            const forkfs::String& request_id) {
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name) || request_id.empty() || request_id.size() > 128) {
         throw ApiError(400, "INVALID_ARGUMENT", "receipt lookup requires valid ref and request_id");
@@ -1814,9 +1814,9 @@ RevJson RevSvcStore::get_receipt_by_request(const std::string& repo_id,
 
 // ==================== Uploads ====================
 
-StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
-                                          const std::string& principal_id,
-                                          const std::string& idempotency_key,
+StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
+                                          const forkfs::String& principal_id,
+                                          const forkfs::String& idempotency_key,
                                           const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -1828,7 +1828,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     require_allowed_keys(o,
                          {"revision_id", "expected_object_count", "expected_payload_bytes", "lease_seconds"},
                          "POST uploads");
-    std::string rev_hex = req_str(o, "revision_id", "POST uploads");
+    forkfs::String rev_hex = req_str(o, "revision_id", "POST uploads");
     auto rev_id = rev_hex_decode_32(rev_hex);
     if (!rev_id) throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id");
     (void)opt_u64_str(o, "expected_object_count", "POST uploads");
@@ -1842,8 +1842,8 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
         lease_s = static_cast<int64_t>(*req_lease);
     }
 
-    std::string req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
-    std::string scope_key = "POST:/uploads";
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String scope_key = "POST:/uploads";
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -1860,7 +1860,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    std::string upload_id = "upl_" + rev_random_hex(12);
+    forkfs::String upload_id = "upl_" + rev_random_hex(12);
     bool already_verified = is_revision_verified(repo_id, *rev_id);
 
     RevJson::Object upl;
@@ -1881,8 +1881,8 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     }
 
     RevJson upl_j(std::move(upl));
-    std::string resp_body_str = rev_serialize_json(upl_j);
-    std::string location = "/v1/repositories/" + repo_id + "/uploads/" + upload_id;
+    forkfs::String resp_body_str = rev_serialize_json(upl_j);
+    forkfs::String location = "/v1/repositories/" + repo_id + "/uploads/" + upload_id;
 
     // Commit upload creation + idempotency replay record atomically via WAL tx/.
     RevJson::Object tx_obj;
@@ -1898,7 +1898,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     tx_obj["response_body"] = resp_body_str;
 
     auto tdir = tx_dir(repo_id);
-    auto tfile = tdir / (upload_id + ".json");
+    auto tfile = tdir / std::string_view(upload_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_upload_create_tx(repo_id, tx_obj);
@@ -1913,7 +1913,7 @@ StoredResponse RevSvcStore::create_upload(const std::string& repo_id,
     return resp;
 }
 
-RevJson RevSvcStore::get_upload(const std::string& repo_id, const std::string& upload_id) {
+RevJson RevSvcStore::get_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) {
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -1938,8 +1938,8 @@ RevJson RevSvcStore::get_upload(const std::string& repo_id, const std::string& u
     return *j;
 }
 
-RevJson RevSvcStore::renew_upload(const std::string& repo_id,
-                                  const std::string& upload_id,
+RevJson RevSvcStore::renew_upload(const forkfs::String& repo_id,
+                                  const forkfs::String& upload_id,
                                   const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -1959,7 +1959,7 @@ RevJson RevSvcStore::renew_upload(const std::string& repo_id,
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto o = j->as_object();
-    std::string state = o.at("state").as_string();
+    forkfs::String state = o.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload lease expired");
     if (state != "open" && state != "verifying") {
         throw ApiError(409, "UPLOAD_CLOSED", "upload is already in terminal state: " + state);
@@ -1981,7 +1981,7 @@ RevJson RevSvcStore::renew_upload(const std::string& repo_id,
     return updated;
 }
 
-RevJson RevSvcStore::delete_upload(const std::string& repo_id, const std::string& upload_id) {
+RevJson RevSvcStore::delete_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) {
     (void)parse_repo_id(repo_id);
     require_writable();
     auto st = repo_state(repo_id);
@@ -1992,7 +1992,7 @@ RevJson RevSvcStore::delete_upload(const std::string& repo_id, const std::string
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto o = j->as_object();
-    std::string state = o.at("state").as_string();
+    forkfs::String state = o.at("state").as_string();
     if (state == "open" || state == "verifying") {
         o["state"] = "cancelled";
         RevJson updated(std::move(o));
@@ -2006,8 +2006,8 @@ RevJson RevSvcStore::delete_upload(const std::string& repo_id, const std::string
     return *j;
 }
 
-RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
-                                           const std::string& upload_id,
+RevJson RevSvcStore::query_missing_objects(const forkfs::String& repo_id,
+                                           const forkfs::String& upload_id,
                                            const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -2042,7 +2042,7 @@ RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     const auto& uo = uj->as_object();
-    std::string state = uo.at("state").as_string();
+    forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
     if (state != "open") throw ApiError(409, "UPLOAD_CLOSED", "upload is not open");
     auto exp = parse_rfc3339_utc_seconds(uo.at("expires_at").as_string());
@@ -2058,9 +2058,9 @@ RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
     RevJson::Array missing;
     uint64_t already = 0;
     for (const auto& oid : parsed_ids) {
-        std::string h = rev_hex_encode(oid);
+        forkfs::String h = rev_hex_encode(oid);
         if (std::filesystem::exists(object_path(repo_id, oid)) ||
-            std::filesystem::exists(stage_dir / h)) {
+            std::filesystem::exists(stage_dir / std::string_view(h))) {
             ++already;
         } else {
             missing.emplace_back(std::move(h));
@@ -2070,14 +2070,14 @@ RevJson RevSvcStore::query_missing_objects(const std::string& repo_id,
     RevJson::Object out;
     out["upload_id"] = upload_id;
     out["missing_object_ids"] = RevJson(std::move(missing));
-    out["already_present_count"] = std::to_string(already);
+    out["already_present_count"] = forkfs::to_string(already);
     return RevJson(std::move(out));
 }
 
-StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
-                                        const std::string& principal_id,
-                                        const std::string& upload_id,
-                                        const std::string& idempotency_key,
+StoredResponse RevSvcStore::upload_pack(const forkfs::String& repo_id,
+                                        const forkfs::String& principal_id,
+                                        const forkfs::String& upload_id,
+                                        const forkfs::String& idempotency_key,
                                         const Bytes& pack_bytes) {
     RepoIdBytes repo_bytes = parse_repo_id(repo_id);
     require_writable();
@@ -2085,8 +2085,8 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
         throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
     }
 
-    std::string req_hash = rev_hex_encode(rev_sha256(pack_bytes));
-    std::string scope_key = "POST:/uploads/" + upload_id + "/packs";
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(pack_bytes));
+    forkfs::String scope_key = "POST:/uploads/" + upload_id + "/packs";
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -2104,7 +2104,7 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto uo = uj->as_object();
-    std::string state = uo.at("state").as_string();
+    forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
     if (state != "open") throw ApiError(409, "UPLOAD_CLOSED", "upload is not open");
     auto exp = parse_rfc3339_utc_seconds(uo.at("expires_at").as_string());
@@ -2119,7 +2119,7 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     auto dec = rev_decode_and_verify_pack(pack_bytes, ctx, cfg_.max_object_bytes,
                                           cfg_.max_pack_records, cfg_.max_pack_payload_bytes);
     if (!dec.ok) {
-        if (dec.error.find("exceeds max") != std::string::npos) {
+        if (dec.error.find("exceeds max") != forkfs::String::npos) {
             throw ApiError(413, "PAYLOAD_TOO_LARGE", dec.error);
         }
         throw ApiError(422, "HASH_MISMATCH", dec.error);
@@ -2132,8 +2132,8 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     uint64_t dedup = 0;
     uint64_t accepted_bytes = 0;
     for (const auto& rec : dec.records) {
-        std::string h = rev_hex_encode(rec.object_id);
-        auto sp = stage_dir / h;
+        forkfs::String h = rev_hex_encode(rec.object_id);
+        auto sp = stage_dir / std::string_view(h);
         if (std::filesystem::exists(object_path(repo_id, rec.object_id)) || std::filesystem::exists(sp)) {
             ++dedup;
         } else {
@@ -2147,17 +2147,17 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     uint64_t prev_bytes = rev_parse_u64_string(uo.at("received_payload_bytes").as_string()).value_or(0);
     uint64_t tot_objs = prev_objs + accepted;
     uint64_t tot_bytes = prev_bytes + accepted_bytes;
-    uo["received_objects"] = std::to_string(tot_objs);
-    uo["received_payload_bytes"] = std::to_string(tot_bytes);
+    uo["received_objects"] = forkfs::to_string(tot_objs);
+    uo["received_payload_bytes"] = forkfs::to_string(tot_bytes);
     write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
 
     RevJson::Object out;
     out["upload_id"] = upload_id;
-    out["accepted_objects"] = std::to_string(accepted);
-    out["deduplicated_objects"] = std::to_string(dedup);
-    out["accepted_payload_bytes"] = std::to_string(accepted_bytes);
-    out["total_received_objects"] = std::to_string(tot_objs);
-    out["total_received_payload_bytes"] = std::to_string(tot_bytes);
+    out["accepted_objects"] = forkfs::to_string(accepted);
+    out["deduplicated_objects"] = forkfs::to_string(dedup);
+    out["accepted_payload_bytes"] = forkfs::to_string(accepted_bytes);
+    out["total_received_objects"] = forkfs::to_string(tot_objs);
+    out["total_received_payload_bytes"] = forkfs::to_string(tot_bytes);
 
     StoredResponse resp;
     resp.http_status = 200;
@@ -2167,10 +2167,10 @@ StoredResponse RevSvcStore::upload_pack(const std::string& repo_id,
     return resp;
 }
 
-StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
-                                          const std::string& principal_id,
-                                          const std::string& upload_id,
-                                          const std::string& idempotency_key,
+StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
+                                          const forkfs::String& principal_id,
+                                          const forkfs::String& upload_id,
+                                          const forkfs::String& idempotency_key,
                                           const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -2183,8 +2183,8 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     auto exp_count = opt_u64_str(bo, "expected_object_count", "upload:commit");
     auto exp_bytes = opt_u64_str(bo, "expected_payload_bytes", "upload:commit");
 
-    std::string req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
-    std::string scope_key = "POST:/uploads/" + upload_id + ":commit";
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String scope_key = "POST:/uploads/" + upload_id + ":commit";
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -2202,8 +2202,8 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
     if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
     auto uo = uj->as_object();
-    std::string state = uo.at("state").as_string();
-    std::string rev_hex = uo.at("revision_id").as_string();
+    forkfs::String state = uo.at("state").as_string();
+    forkfs::String rev_hex = uo.at("revision_id").as_string();
     auto rev_id = rev_hex_decode_32(rev_hex);
     if (!rev_id) throw ApiError(500, "INTEGRITY_ERROR", "corrupt upload revision_id");
 
@@ -2252,7 +2252,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
 
     auto stage_dir = upload_stage_dir(repo_id, upload_id);
     auto lookup = [&](const ObjectId& oid) -> std::optional<Bytes> {
-        auto sp = stage_dir / rev_hex_encode(oid);
+        auto sp = stage_dir / std::string_view(rev_hex_encode(oid));
         if (auto staged = read_file_bytes(sp)) return staged;
         return read_committed_object(repo_id, oid);
     };
@@ -2267,7 +2267,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         uo["state"] = "failed";
         RevJson::Object err_o;
         err_o["code"] = e.code;
-        err_o["message"] = std::string(e.what());
+        err_o["message"] = forkfs::String(e.what());
         uo["error"] = RevJson(std::move(err_o));
         write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
         reclaim_upload_staging(repo_id, upload_id);
@@ -2276,7 +2276,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         // same Idempotency-Key returns the original status & diagnosis instead of 409 UPLOAD_CLOSED.
         RevJson::Object body_err;
         body_err["code"] = e.code;
-        body_err["message"] = std::string(e.what());
+        body_err["message"] = forkfs::String(e.what());
         body_err["retryable"] = e.retryable;
         if (e.details) body_err["details"] = *e.details;
         RevJson::Object envelope;
@@ -2287,7 +2287,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         err_resp.content_type = "application/json";
         err_resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(envelope))));
         if (e.retry_after_seconds > 0) {
-            err_resp.extra_headers["Retry-After"] = std::to_string(e.retry_after_seconds);
+            err_resp.extra_headers["Retry-After"] = forkfs::to_string(e.retry_after_seconds);
         }
         save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, err_resp);
         return err_resp;
@@ -2296,7 +2296,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     // Persist all staged objects in the validated closure to committed object store atomically.
     for (const auto& entry : closure.sorted_entries) {
         if (!std::filesystem::exists(object_path(repo_id, entry.object_id))) {
-            auto sp = stage_dir / rev_hex_encode(entry.object_id);
+            auto sp = stage_dir / std::string_view(rev_hex_encode(entry.object_id));
             auto raw = read_file_bytes(sp);
             if (!raw) {
                 throw ApiError(500, "INTEGRITY_ERROR", "staged object vanished during commit");
@@ -2314,7 +2314,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
         inv_node_hashes.insert(nh);
     }
 
-    std::string now_iso = format_rfc3339_utc(now_utc_seconds());
+    forkfs::String now_iso = format_rfc3339_utc(now_utc_seconds());
     RevJson::Array codecs_arr;
     for (const auto& c : closure.codecs_used) codecs_arr.emplace_back(c);
 
@@ -2327,10 +2327,10 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
     } else {
         meta["parent_revision_id"] = rev_hex_encode(closure.parent_revision_id);
     }
-    meta["source_sequence"] = std::to_string(closure.source_sequence);
+    meta["source_sequence"] = forkfs::to_string(closure.source_sequence);
     meta["inventory_root"] = rev_hex_encode(inv.root_hash);
-    meta["object_count"] = std::to_string(closure.object_count);
-    meta["payload_bytes"] = std::to_string(closure.payload_bytes);
+    meta["object_count"] = forkfs::to_string(closure.object_count);
+    meta["payload_bytes"] = forkfs::to_string(closure.payload_bytes);
     meta["codecs_used"] = RevJson(std::move(codecs_arr));
     meta["verified_at"] = now_iso;
 
@@ -2362,7 +2362,7 @@ StoredResponse RevSvcStore::commit_upload(const std::string& repo_id,
 
 // ==================== Revisions, Ancestry, Inventory, Batch-Get ====================
 
-RevJson RevSvcStore::get_revision_meta(const std::string& repo_id, const std::string& rev_hex) {
+RevJson RevSvcStore::get_revision_meta(const forkfs::String& repo_id, const forkfs::String& rev_hex) {
     (void)parse_repo_id(repo_id);
     auto rev_id = rev_hex_decode_32(rev_hex);
     if (!rev_id) throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id");
@@ -2373,9 +2373,9 @@ RevJson RevSvcStore::get_revision_meta(const std::string& repo_id, const std::st
     return *j;
 }
 
-RevJson RevSvcStore::get_revision_ancestry(const std::string& repo_id,
-                                           const std::string& rev_hex,
-                                           const std::string& cursor,
+RevJson RevSvcStore::get_revision_ancestry(const forkfs::String& repo_id,
+                                           const forkfs::String& rev_hex,
+                                           const forkfs::String& cursor,
                                            size_t limit) {
     (void)parse_repo_id(repo_id);
     auto tip = rev_hex_decode_32(rev_hex);
@@ -2429,9 +2429,9 @@ RevJson RevSvcStore::get_revision_ancestry(const std::string& repo_id,
     return RevJson(std::move(out));
 }
 
-Bytes RevSvcStore::get_inventory_node(const std::string& repo_id,
-                                      const std::string& rev_hex,
-                                      const std::string& node_hex) {
+Bytes RevSvcStore::get_inventory_node(const forkfs::String& repo_id,
+                                      const forkfs::String& rev_hex,
+                                      const forkfs::String& node_hex) {
     (void)parse_repo_id(repo_id);
     auto rev_id = rev_hex_decode_32(rev_hex);
     auto node_id = rev_hex_decode_32(node_hex);
@@ -2449,7 +2449,7 @@ Bytes RevSvcStore::get_inventory_node(const std::string& repo_id,
     return *raw;
 }
 
-Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& body) {
+Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJson& body) {
     RepoIdBytes repo_bytes = parse_repo_id(repo_id);
     require_json_object(body, "objects:batch-get");
     const auto& bo = body.as_object();
@@ -2489,8 +2489,8 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
 
     auto st = repo_state(repo_id);
 
-    std::string scope_kind;
-    std::string scope_id;
+    forkfs::String scope_kind;
+    forkfs::String scope_id;
     std::vector<ObjectId> scope_revs;
     if (has_pin) {
         if (!so.at("pin_id").is_string()) throw ApiError(400, "INVALID_ARGUMENT", "invalid pin_id");
@@ -2500,7 +2500,7 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
         auto pj = read_json_file(pin_path(repo_id, scope_id));
         if (!pj || !pj->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
         auto po = pj->as_object();
-        std::string pstate = po.at("state").as_string();
+        forkfs::String pstate = po.at("state").as_string();
         if (pstate == "expired" || pstate == "released") {
             throw ApiError(410, "PIN_EXPIRED", "pin is no longer active");
         }
@@ -2566,9 +2566,9 @@ Bytes RevSvcStore::batch_get_objects(const std::string& repo_id, const RevJson& 
 
 // ==================== Pins ====================
 
-StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
-                                       const std::string& principal_id,
-                                       const std::string& idempotency_key,
+StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
+                                       const forkfs::String& principal_id,
+                                       const forkfs::String& idempotency_key,
                                        const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -2583,7 +2583,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     if (ttl_s == 0 || ttl_s > static_cast<uint64_t>(cfg_.max_lease_seconds)) {
         throw ApiError(400, "INVALID_ARGUMENT", "ttl_seconds out of bounds");
     }
-    std::string reason = req_str(bo, "reason", "POST pins");
+    forkfs::String reason = req_str(bo, "reason", "POST pins");
     if (reason != "mount_ro" && reason != "fork_lazy" && reason != "hydrate" && reason != "export") {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid pin reason: " + reason);
     }
@@ -2593,8 +2593,8 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
         throw ApiError(400, "INVALID_ARGUMENT", "selectors must be a non-empty array within max_pin_revisions");
     }
 
-    std::string req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
-    std::string scope_key = "POST:/pins";
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String scope_key = "POST:/pins";
 
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -2630,7 +2630,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
             }
             rev_id = *h;
         } else {
-            std::string rname = req_str(so, "ref", "pin selector");
+            forkfs::String rname = req_str(so, "ref", "pin selector");
             if (!is_valid_ref_name(rname)) throw ApiError(400, "INVALID_ARGUMENT", "invalid selector ref");
             auto rj = read_json_file(ref_path(repo_id, rname));
             if (!rj || !rj->is_object()) throw ApiError(404, "NOT_FOUND", "ref not found: " + rname);
@@ -2650,7 +2650,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    std::string pin_id = "pin_" + rev_random_hex(12);
+    forkfs::String pin_id = "pin_" + rev_random_hex(12);
     RevJson::Array revs_arr;
     for (const auto& r : resolved_revs) revs_arr.emplace_back(rev_hex_encode(r));
 
@@ -2666,7 +2666,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     pin["max_expires_at"] = format_rfc3339_utc(max_exp);
 
     RevJson pin_j(std::move(pin));
-    std::string resp_body_str = rev_serialize_json(pin_j);
+    forkfs::String resp_body_str = rev_serialize_json(pin_j);
 
     // Commit pin creation + idempotency replay record atomically via WAL tx/.
     RevJson::Object tx_obj;
@@ -2680,7 +2680,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     tx_obj["response_body"] = resp_body_str;
 
     auto tdir = tx_dir(repo_id);
-    auto tfile = tdir / (pin_id + ".json");
+    auto tfile = tdir / std::string_view(pin_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
     st->has_pending_tx = true;
     apply_pin_create_tx(repo_id, tx_obj);
@@ -2694,7 +2694,7 @@ StoredResponse RevSvcStore::create_pin(const std::string& repo_id,
     return resp;
 }
 
-RevJson RevSvcStore::get_pin(const std::string& repo_id, const std::string& pin_id) {
+RevJson RevSvcStore::get_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) {
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -2716,8 +2716,8 @@ RevJson RevSvcStore::get_pin(const std::string& repo_id, const std::string& pin_
     return *j;
 }
 
-RevJson RevSvcStore::renew_pin(const std::string& repo_id,
-                               const std::string& pin_id,
+RevJson RevSvcStore::renew_pin(const forkfs::String& repo_id,
+                               const forkfs::String& pin_id,
                                const RevJson& body) {
     (void)parse_repo_id(repo_id);
     require_writable();
@@ -2756,7 +2756,7 @@ RevJson RevSvcStore::renew_pin(const std::string& repo_id,
     return updated;
 }
 
-RevJson RevSvcStore::delete_pin(const std::string& repo_id, const std::string& pin_id) {
+RevJson RevSvcStore::delete_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) {
     (void)parse_repo_id(repo_id);
     require_writable();
     auto st = repo_state(repo_id);

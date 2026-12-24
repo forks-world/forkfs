@@ -21,7 +21,7 @@ constexpr size_t limit=1024*1024,header=12;
 using Clock=std::chrono::steady_clock;
 void need(bool ok,const char* why){if(!ok)throw std::runtime_error(why);}
 uint32_t u32(std::string_view b,size_t at){need(at<=b.size() && b.size()-at>=4,"truncated RPC integer");uint32_t n=0;for(unsigned i=0;i<4;++i)n|=uint32_t(static_cast<unsigned char>(b[at+i]))<<(8*i);return n;}
-void put32(std::string& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
+void put32(forkfs::String& b,uint32_t n){for(unsigned i=0;i<4;++i)b+=static_cast<char>(n>>(8*i));}
 struct Peer{int fd;explicit Peer(int f):fd(f){}~Peer(){if(fd>=0)close(fd);}};
 void wait_fd(int fd,short events,Clock::time_point deadline){
     for(;;){auto left=std::chrono::duration_cast<std::chrono::milliseconds>(deadline-Clock::now()).count();need(left>0,"RPC timeout");
@@ -60,9 +60,9 @@ void authenticate(int fd,const LoopbackEndpoint& endpoint,Clock::time_point dead
             need(n>0,"loopback authentication failed");at+=n;
         }
     };
-    arc4random_buf(client,sizeof client);std::string hello("FFBR001!",8);hello.append(reinterpret_cast<char*>(client),32);
+    arc4random_buf(client,sizeof client);forkfs::String hello("FFBR001!",8);hello.append(reinterpret_cast<char*>(client),32);
     transfer(hello.data(),hello.size(),true);transfer(server,sizeof server,false);
-    std::string proof("FFBR001S",8);proof.append(reinterpret_cast<char*>(client),32);proof.append(reinterpret_cast<char*>(server),32);
+    forkfs::String proof("FFBR001S",8);proof.append(reinterpret_cast<char*>(client),32);proof.append(reinterpret_cast<char*>(server),32);
     CCHmac(kCCHmacAlgSHA256,key,sizeof key,proof.data(),proof.size(),digest);
     unsigned difference=0;for(size_t i=0;i<32;++i)difference|=digest[i]^server[32+i];
     need(difference==0,"loopback server authentication failed");
@@ -70,7 +70,7 @@ void authenticate(int fd,const LoopbackEndpoint& endpoint,Clock::time_point dead
     transfer(digest,sizeof digest,true);
 }
 #endif
-std::string encode_request(const std::vector<std::string>& fields,bool keepalive=false){
+forkfs::String encode_request(const std::vector<forkfs::String>& fields,bool keepalive=false){
     need(!fields.empty() && fields.size()<=16,"RPC requires 1..16 fields");
     size_t payload_size=4;
     for(const auto& field:fields){
@@ -78,7 +78,7 @@ std::string encode_request(const std::vector<std::string>& fields,bool keepalive
         payload_size+=4+field.size();
     }
     need(payload_size<=limit,"RPC payload exceeds 1 MiB");
-    std::string request;
+    forkfs::String request;
     request.reserve(header+payload_size);
     request+=keepalive?"FFRPC002":"FFRPC001";
     put32(request,static_cast<uint32_t>(payload_size));
@@ -89,13 +89,13 @@ std::string encode_request(const std::vector<std::string>& fields,bool keepalive
     }
     return request;
 }
-Clock::time_point deadline_for(const std::vector<std::string>& fields){
+Clock::time_point deadline_for(const std::vector<forkfs::String>& fields){
     const bool remote_op=!fields.empty() &&
         (fields[0]=="fs-publish" || fields[0]=="fs-publish-resume" || fields[0]=="fs-publish-cancel" ||
          fields[0]=="fs-pull" || fields[0]=="fs-hydrate" || fields[0].starts_with("fs-remote-"));
     return Clock::now()+std::chrono::seconds(remote_op?300:10);
 }
-int open_rpc_socket(const std::string& path,const LoopbackEndpoint* loopback,Clock::time_point deadline){
+int open_rpc_socket(const forkfs::String& path,const LoopbackEndpoint* loopback,Clock::time_point deadline){
     sockaddr_un addr{};
     if(!loopback){need(path.size()<sizeof(addr.sun_path),"socket path too long");addr.sun_family=AF_UNIX;memcpy(addr.sun_path,path.c_str(),path.size()+1);}
     Peer peer(socket(loopback?AF_INET:AF_UNIX,SOCK_STREAM,0));need(peer.fd>=0,"RPC socket failed");
@@ -139,7 +139,7 @@ int open_rpc_socket(const std::string& path,const LoopbackEndpoint* loopback,Clo
 #endif
     int fd=peer.fd;peer.fd=-1;return fd;
 }
-std::pair<uint32_t,std::string> exchange_frame(int fd,const std::string& request,Clock::time_point deadline){
+std::pair<uint32_t,forkfs::String> exchange_frame(int fd,const forkfs::String& request,Clock::time_point deadline){
     size_t sent=0;
     while(sent<request.size()){
         wait_fd(fd,POLLOUT,deadline);
@@ -158,7 +158,7 @@ std::pair<uint32_t,std::string> exchange_frame(int fd,const std::string& request
     const auto length=u32(std::string_view(frame_header,sizeof(frame_header)),8);
     need(length>=4 && length<=limit,"invalid RPC reply length");
     char result_code[4];
-    std::string value(length-sizeof(result_code),'\0');
+    forkfs::String value(length-sizeof(result_code),'\0');
     iovec body_buffers[]={{result_code,sizeof(result_code)},{value.data(),value.size()}};
     receive_exact(fd,body_buffers,value.empty()?1:2,deadline);
     auto code=u32(std::string_view(result_code,sizeof(result_code)),0);
@@ -166,16 +166,16 @@ std::pair<uint32_t,std::string> exchange_frame(int fd,const std::string& request
     return {code,std::move(value)};
 }
 }
-std::string request_rpc(const std::string& path,const std::vector<std::string>& fields,const LoopbackEndpoint* loopback){
+forkfs::String request_rpc(const forkfs::String& path,const std::vector<forkfs::String>& fields,const LoopbackEndpoint* loopback){
     auto request=encode_request(fields);
     auto deadline=deadline_for(fields);
     Peer peer(open_rpc_socket(path,loopback,deadline));
     auto [code,value]=exchange_frame(peer.fd,request,deadline);
     if(code>1)throw RpcError(static_cast<int>(code-1),value);
-    if(code)throw std::runtime_error(value);return value;
+    if(code)throw std::runtime_error(value.c_str());return value;
 }
 
-RpcConnection::RpcConnection(std::string socket,std::optional<LoopbackEndpoint> loopback)
+RpcConnection::RpcConnection(forkfs::String socket,std::optional<LoopbackEndpoint> loopback)
     : socket_(std::move(socket)), loopback_(std::move(loopback)) {}
 RpcConnection::~RpcConnection(){close();}
 void RpcConnection::close() noexcept {
@@ -200,7 +200,7 @@ void RpcConnection::connect_locked(Clock::time_point deadline){
     close();
     fd_=open_rpc_socket(socket_,loopback_?&*loopback_:nullptr,deadline);
 }
-std::string RpcConnection::request(const std::vector<std::string>& fields){
+forkfs::String RpcConnection::request(const std::vector<forkfs::String>& fields){
     auto encoded=encode_request(fields,true);
     auto deadline=deadline_for(fields);
     bool reused=false;
@@ -209,7 +209,7 @@ std::string RpcConnection::request(const std::vector<std::string>& fields){
     } else {
         reused=true;
     }
-    std::pair<uint32_t,std::string> reply;
+    std::pair<uint32_t,forkfs::String> reply;
     try {
         reply=exchange_frame(fd_,encoded,deadline);
     } catch(...) {
@@ -235,7 +235,7 @@ std::string RpcConnection::request(const std::vector<std::string>& fields){
         }
     }
     if(reply.first>1)throw RpcError(static_cast<int>(reply.first-1),reply.second);
-    if(reply.first)throw std::runtime_error(reply.second);
+    if(reply.first)throw std::runtime_error(reply.second.c_str());
     return std::move(reply.second);
 }
 }

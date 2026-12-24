@@ -7,15 +7,15 @@
 #include <unistd.h>
 using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned char>;
 using forkfs::Journal;using forkfs::NamespaceView;using forkfs::Mutation;
-static const std::string ns_prefix("\0forkfs/",8),history_prefix("\0forkfs-history/",16);
-static std::string hex_id(const std::array<unsigned char,32>& id){const char* digits="0123456789abcdef";std::string out;for(auto b:id){out+=digits[b>>4];out+=digits[b&15];}return out;}
+static const forkfs::String ns_prefix("\0forkfs/",8),history_prefix("\0forkfs-history/",16);
+static forkfs::String hex_id(const std::array<unsigned char,32>& id){const char* digits="0123456789abcdef";forkfs::String out;for(auto b:id){out+=digits[b>>4];out+=digits[b&15];}return out;}
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("inode path check failed at "+std::to_string(line));}
-static std::string sequence(const std::string& status){
- const std::string key="\"last_committed_seq\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
+static forkfs::String sequence(const forkfs::String& status){
+ const forkfs::String key="\"last_committed_seq\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
  auto end=status.find_first_not_of("0123456789",begin);check(end!=begin);return status.substr(begin,end-begin);
 }
-template<class F> static void missing(F f){bool rejected=false;try{f();}catch(const std::runtime_error& e){rejected=std::string(e.what())=="inode is no longer linked";}check(rejected);}
-static void corrupt_entry_name(const std::string& path,const std::string& parent,const std::string& old_name,const std::string& bad_name){
+template<class F> static void missing(F f){bool rejected=false;try{f();}catch(const std::runtime_error& e){rejected=forkfs::String(e.what())=="inode is no longer linked";}check(rejected);}
+static void corrupt_entry_name(const forkfs::String& path,const forkfs::String& parent,const forkfs::String& old_name,const forkfs::String& bad_name){
  Journal journal(path);NamespaceView view(journal,"main");auto old_key=ns_prefix+"entry/"+parent+"/"+old_name;
  auto new_key=ns_prefix+"entry/"+parent+"/"+bad_name;auto value=view.reference(old_key);check(value.has_value());
  NamespaceView::Changes delta{{old_key,std::nullopt},{new_key,*value}};auto plan=view.plan(delta);std::vector<Mutation> batch;
@@ -30,8 +30,8 @@ int main(int argc,char** argv){
   }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
  if(argc!=1)return 2;char pattern[]="/tmp/ff-path-hints-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
  try{for(bool legacy:{false,true}){
-  auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
-  std::string id;std::vector<std::string> control_names;for(unsigned char c=1;c<32;++c)control_names.emplace_back(1,static_cast<char>(c));
+  auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+  forkfs::String id;std::vector<forkfs::String> control_names;for(unsigned char c=1;c<32;++c)control_names.emplace_back(1,static_cast<char>(c));
   control_names.emplace_back(1,static_cast<char>(0x7f));control_names.emplace_back("\xc2\x80");control_names.emplace_back("\xc2\x9f");
   {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/dir");fs.write("/dir/a",Bytes{'A'});id=fs.stat("/dir/a").id;
    // Directory names and symlink targets accept all non-NUL UTF-8 scalars.
@@ -41,12 +41,12 @@ int main(int argc,char** argv){
    check(fs.read("/renamed\rlink")==Bytes{1});
    fs.mkdir("/directory\n\t");fs.write("/directory\n\t/child\rfile",Bytes{'D'});check(fs.read("/directory\n\t/child\rfile")==Bytes{'D'});
    fs.symlink(control_names[8],"/follow\tlink");check(fs.read("/follow\tlink")==Bytes{8});
-   std::string target="target\n\t\r";target.push_back(static_cast<char>(0x7f));target+="\xc2\x80\xc2\x9f";
+   forkfs::String target="target\n\t\r";target.push_back(static_cast<char>(0x7f));target+="\xc2\x80\xc2\x9f";
    fs.symlink(target,"/symbolic\nlink");check(fs.readlink("/symbolic\nlink")==target);check(fs.lstat("/symbolic\nlink").symlink);
    fs.snapshot("controls");
-   auto unchanged=sequence(store.status());auto rejects=[&](const std::string& value){bool failed=false;try{fs.write(value,Bytes{'X'});}catch(const std::exception&){failed=true;}check(failed && sequence(store.status())==unchanged);};
-   rejects(std::string("/bad\0name",9));rejects("/"+std::string(256,'x'));
-   std::string long_path="/";for(unsigned i=0;i<16;++i){if(i)long_path+='/';long_path+=std::string(255,'p');}long_path+="/x";rejects(long_path);
+   auto unchanged=sequence(store.status());auto rejects=[&](const forkfs::String& value){bool failed=false;try{fs.write(value,Bytes{'X'});}catch(const std::exception&){failed=true;}check(failed && sequence(store.status())==unchanged);};
+   rejects(forkfs::String("/bad\0name",9));rejects("/"+forkfs::String(256,'x'));
+   forkfs::String long_path="/";for(unsigned i=0;i<16;++i){if(i)long_path+='/';long_path+=forkfs::String(255,'p');}long_path+="/x";rejects(long_path);
    bool strict=false;try{fs.set_volume_name("bad\nlabel");}catch(const std::exception&){strict=true;}check(strict && sequence(store.status())==unchanged);
    strict=false;try{fs.set_xattr("/dir/a","user.bad\tname",Bytes{'x'},Namespace::XattrPolicy::Upsert);}catch(const std::exception&){strict=true;}check(strict && sequence(store.status())==unchanged);
    Namespace controls_view(store,"controls",true);for(size_t i=0;i<control_names.size();++i)check(controls_view.read("/"+control_names[i])==Bytes{static_cast<unsigned char>(i)});controls_view.verify();
@@ -56,7 +56,7 @@ int main(int argc,char** argv){
    auto sticky_seq=sequence(store.status());for(uint32_t bad:{02000u,04000u,010000u,0x80000000u}){Namespace::Attributes invalid;invalid.mode=bad;invalid.size=9;bool rejected=false;try{fs.set_attributes("/sticky-file",invalid);}catch(const std::exception&){rejected=true;}check(rejected && sequence(store.status())==sticky_seq && fs.stat("/sticky-file").mode==01777 && fs.read("/sticky-file")==Bytes{'S'});}
    // A long syntactic alias must not become an inode hint used as the base
    // for RPC child paths: path_for_inode should return the compact physical path.
-   std::string dotted="/";for(unsigned i=0;i<2046;++i)dotted+="./";dotted+="dir";check(dotted.size()==4096);
+   forkfs::String dotted="/";for(unsigned i=0;i<2046;++i)dotted+="./";dotted+="dir";check(dotted.size()==4096);
    auto dirid=fs.lstat(dotted).id;check(fs.path_for_inode(dirid)=="/dir");
    fs.write(fs.path_for_inode(dirid)+"/rpc-child",Bytes{'C'});check(fs.read("/dir/rpc-child")==Bytes{'C'});
    auto stable=sequence(store.status());check(fs.path_for_inode(id)=="/dir/a" && sequence(store.status())==stable);
@@ -74,7 +74,7 @@ int main(int argc,char** argv){
    else {fs.remove("/moved/a",false);fs.write("/moved/a",Bytes{'R'});missing([&]{fs.path_for_inode(id);});}
    check(old.path_for_inode(id)=="/dir/a");fs.drop_world("work");fs.fork("before","work");check(work.path_for_inode(id)=="/dir/a");
    if(!legacy){ // Exceed the global 4096-hint budget using cheap shared Worlds.
-    for(unsigned i=0;i<4100;++i){auto name="hint"+std::to_string(i);fs.fork("before",name);Namespace branch(store,name);check(branch.stat("/dir/a").id==id);}
+    for(unsigned i=0;i<4100;++i){auto name="hint"+forkfs::to_string(i);fs.fork("before",name);Namespace branch(store,name);check(branch.stat("/dir/a").id==id);}
     check(old.path_for_inode(id)=="/dir/a" && work.path_for_inode(id)=="/dir/a");
     store.collect_garbage();auto current_id=fs.stat("/moved/a").id;
     check(fs.path_for_inode(current_id)=="/moved/a" && fs.read("/moved/./a")==Bytes{'R'});
@@ -88,12 +88,12 @@ int main(int argc,char** argv){
     check(old.path_for_inode(id)=="/dir/a" && old.read("/dir/../dir/./a")==Bytes{'A'});}
    fs.verify();old.verify();store.verify();}
  }
- for(const auto& bad_name:std::vector<std::string>{".","..","/a","a//"}){
-  auto path=std::string(tmp)+"/bad-name-"+std::to_string(bad_name.size())+"-"+std::to_string(static_cast<unsigned char>(bad_name[0]));
-  std::string parent;{Container::create(path);Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/parent");fs.write("/parent/file",Bytes{'X'});
+ for(const auto& bad_name:std::vector<forkfs::String>{".","..","/a","a//"}){
+  auto path=forkfs::String(tmp)+"/bad-name-"+forkfs::to_string(bad_name.size())+"-"+forkfs::to_string(static_cast<unsigned char>(bad_name[0]));
+  forkfs::String parent;{Container::create(path);Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/parent");fs.write("/parent/file",Bytes{'X'});
    parent=fs.stat("/parent").id;fs.snapshot("clean");}
   corrupt_entry_name(path,parent,"file",bad_name);
-  {Container store(path);Namespace fs(store);fs.snapshot("corrupt");auto rejects=[](auto action){bool failed=false;try{action();}catch(const std::exception& e){failed=std::string(e.what())=="invalid directory name";}check(failed);};
+  {Container store(path);Namespace fs(store);fs.snapshot("corrupt");auto rejects=[](auto action){bool failed=false;try{action();}catch(const std::exception& e){failed=forkfs::String(e.what())=="invalid directory name";}check(failed);};
    rejects([&]{fs.verify();});rejects([&]{fs.diff("clean","corrupt");});}
  }
  std::filesystem::remove_all(tmp);std::cout<<"validated inode hints, rename/link/symlink retarget/reuse, views, eviction, orphan, GC and reopen passed\n";return 0;

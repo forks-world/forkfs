@@ -76,8 +76,8 @@ void durable(int fd) {
     if (fcntl(fd, F_FULLFSYNC) < 0) fail("F_FULLFSYNC");
 #endif
 }
-std::string json_string(const std::string& value) {
-    std::string result="\"";const char* hex="0123456789abcdef";
+forkfs::String json_string(const forkfs::String& value) {
+    forkfs::String result="\"";const char* hex="0123456789abcdef";
     for(unsigned char c:value) {
         if(c=='"' || c=='\\'){result+='\\';result+=static_cast<char>(c);}
         else if(c<32){result+="\\u00";result+=hex[c>>4];result+=hex[c&15];}
@@ -108,14 +108,14 @@ void supported(const Anchor& a) {
 }
 }
 
-void Container::create(const std::string& path) {
+void Container::create(const forkfs::String& path) {
 #ifdef FORKFS_LEGACY_DEFAULT
     create_legacy(path);
 #else
     LevelStore::create(path);
 #endif
 }
-void Container::create_legacy(const std::string& path) {
+void Container::create_legacy(const forkfs::String& path) {
     // O_EXCL prevents destructive reinitialization, including through symlinks.
     Fd fd{open(path.c_str(), O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW, 0600)};
     if (fd.n < 0) fail("create container");
@@ -145,7 +145,7 @@ void Container::create_legacy(const std::string& path) {
     memcpy(header.data()+4096, a.data(), a.size());
     write_at(fd.n, header.data(), header.size(), 0);
     durable(fd.n);
-    auto parent = std::filesystem::path(path).parent_path();
+    auto parent = std::filesystem::path(std::string_view(path)).parent_path();
     if (parent.empty()) parent = ".";
     Fd dir{open(parent.c_str(), O_RDONLY|O_DIRECTORY|O_CLOEXEC)};
     if (dir.n < 0) fail("open parent directory");
@@ -154,7 +154,7 @@ void Container::create_legacy(const std::string& path) {
     // that another process might have replaced while initialization was running.
 }
 
-Container::Container(const std::string& path)
+Container::Container(const forkfs::String& path)
     :repository_path_(path),allocation_cache_(std::make_unique<AllocationCache>()),
      metadata_node_cache_(std::make_unique<MetadataNodeCache>()),tree_height_cache_(std::make_unique<TreeHeightCache>()),
      gc_(std::make_unique<GcEngine>(*this)) {
@@ -166,7 +166,7 @@ Container::Container(const std::string& path)
             reload_remote_backings_locked();
         }
         Namespace::recover_orphans(*this);
-        if (const char* env = std::getenv("FORKFS_DURABILITY"); env && std::string(env) == "buffered") {
+        if (const char* env = std::getenv("FORKFS_DURABILITY"); env && forkfs::String(env) == "buffered") {
             uint32_t ms = 50;
             if (const char* fenv = std::getenv("FORKFS_FLUSH_MS"); fenv && *fenv) {
                 char* end = nullptr;
@@ -295,20 +295,20 @@ void Container::start_gc_worker() { gc_->start_worker(); }
 void Container::stop_gc_worker() { gc_->stop_worker(); }
 GcStatus Container::trigger_gc(const GcOptions& options) { return gc_->trigger_background(options); }
 bool Container::wait_gc_idle(std::chrono::milliseconds timeout) { return gc_->wait_idle(timeout); }
-void Container::put(const std::string& key,const std::vector<unsigned char>& value) {
-    require(!key.starts_with(std::string("\0forkfs/",8)) && !key.starts_with(std::string("\0forkfs-history/",16)),"reserved filesystem key");
+void Container::put(const forkfs::String& key,const std::vector<unsigned char>& value) {
+    require(!key.starts_with(forkfs::String("\0forkfs/",8)) && !key.starts_with(forkfs::String("\0forkfs-history/",16)),"reserved filesystem key");
     std::lock_guard lock(mutex_);
     journal_->put(key,value);
 }
-std::vector<unsigned char> Container::get(const std::string& key) const {
+std::vector<unsigned char> Container::get(const forkfs::String& key) const {
     std::lock_guard lock(mutex_); return journal_->get(key);
 }
 void Container::transact(uint64_t expected,const std::vector<Mutation>& mutations) {
     for(const auto& m:mutations)
-        require(!m.key.starts_with(std::string("\0forkfs/",8)) && !m.key.starts_with(std::string("\0forkfs-history/",16)),"reserved filesystem key");
+        require(!m.key.starts_with(forkfs::String("\0forkfs/",8)) && !m.key.starts_with(forkfs::String("\0forkfs-history/",16)),"reserved filesystem key");
     std::lock_guard lock(mutex_); journal_->transact(expected,mutations);
 }
-std::vector<std::vector<unsigned char>> Container::get_many(const std::vector<std::string>& keys) const {
+std::vector<std::vector<unsigned char>> Container::get_many(const std::vector<forkfs::String>& keys) const {
     std::lock_guard lock(mutex_);
     std::vector<std::vector<unsigned char>> result;
     for(const auto& key:keys) result.push_back(journal_->get(key));
@@ -341,53 +341,53 @@ void Container::checkpoint() {
         anchor_=next; anchor_offset_=target; degraded_=false;
     } catch(...) { journal_->poison(); throw; }
 }
-std::string Container::storage_engine() const {
+forkfs::String Container::storage_engine() const {
     std::lock_guard lock(mutex_);return journal_->is_leveldb()?"leveldb":"legacy";
 }
-std::string Container::storage_profile() const {
-    std::lock_guard lock(mutex_);return "{\"metadata_prepare_ns\":"+std::to_string(metadata_prepare_ns_)+",\"storage_metrics\":"+journal_->metrics_json(true)+"}\n";
+forkfs::String Container::storage_profile() const {
+    std::lock_guard lock(mutex_);return "{\"metadata_prepare_ns\":"+forkfs::to_string(metadata_prepare_ns_)+",\"storage_metrics\":"+journal_->metrics_json(true)+"}\n";
 }
-std::string Container::status() const {
+forkfs::String Container::status() const {
     const auto gcs = gc_ ? gc_->status() : GcStatus{};
     std::lock_guard lock(mutex_);
     auto rsrc = journal_->remote_source();
     RemoteTierStats rstats = rsrc ? rsrc->stats() : RemoteTierStats{};
     const bool offline_complete = (remote_backing_count_ == 0);
-    std::string out = "{\"service\":\"forkfsd\",\"state\":\"" +
-        (journal_->is_leveldb()?std::string("leveldb"):std::string("object-journal")) + "\",\"storage_engine\":\"" +
-        (journal_->is_leveldb()?std::string("leveldb"):std::string("legacy")) + "\",\"storage_format\":\"" +
-        (journal_->is_leveldb()?journal_->level_store().format():std::string("legacy")) + "\",\"repository_id\":\"" + id_ +
+    forkfs::String out = "{\"service\":\"forkfsd\",\"state\":\"" +
+        (journal_->is_leveldb()?forkfs::String("leveldb"):forkfs::String("object-journal")) + "\",\"storage_engine\":\"" +
+        (journal_->is_leveldb()?forkfs::String("leveldb"):forkfs::String("legacy")) + "\",\"storage_format\":\"" +
+        (journal_->is_leveldb()?journal_->level_store().format():forkfs::String("legacy")) + "\",\"repository_id\":\"" + id_ +
         "\",\"degraded_anchor\":" + (degraded_ ? "true" : "false") +
         ",\"mounted\":false,\"transactions_supported\":true,\"requires_reopen\":"+(journal_->requires_reopen()?"true":"false")+",\"last_committed_seq\":" +
-        std::to_string(journal_->sequence()) + ",\"checkpoint_seq\":" +
-        std::to_string(decode_le(anchor_.data()+80,8)) + ",\"replayed_transactions\":" +
-        std::to_string(journal_->replayed()) + ",\"indexed_objects\":" +
-        std::to_string(journal_->objects()) + ",\"object_roots\":" + std::to_string(journal_->count()) +
+        forkfs::to_string(journal_->sequence()) + ",\"checkpoint_seq\":" +
+        forkfs::to_string(decode_le(anchor_.data()+80,8)) + ",\"replayed_transactions\":" +
+        forkfs::to_string(journal_->replayed()) + ",\"indexed_objects\":" +
+        forkfs::to_string(journal_->objects()) + ",\"object_roots\":" + forkfs::to_string(journal_->count()) +
         ",\"compaction_running\":" + (compaction_running_ ? "true" : "false") +
-        ",\"compaction_queued\":" + std::to_string(compaction_queue_.size()) +
+        ",\"compaction_queued\":" + forkfs::to_string(compaction_queue_.size()) +
         ",\"compaction_active\":" + (compaction_active_ ? "true" : "false") +
-        ",\"compaction_completed\":" + std::to_string(compaction_completed_) +
-        ",\"compaction_races\":" + std::to_string(compaction_races_) +
-        ",\"compaction_failures\":" + std::to_string(compaction_failures_) +
+        ",\"compaction_completed\":" + forkfs::to_string(compaction_completed_) +
+        ",\"compaction_races\":" + forkfs::to_string(compaction_races_) +
+        ",\"compaction_failures\":" + forkfs::to_string(compaction_failures_) +
         ",\"compaction_last_error\":" + json_string(compaction_error_) +
         ",\"gc_active\":" + (gcs.active ? "true" : "false") +
         ",\"gc_phase\":" + json_string(gcs.phase) +
-        ",\"gc_rounds_completed\":" + std::to_string(gcs.rounds_completed) +
-        ",\"gc_total_collected_objects\":" + std::to_string(gcs.total_collected_objects) +
-        ",\"gc_total_reclaimed_bytes\":" + std::to_string(gcs.total_reclaimed_bytes) +
+        ",\"gc_rounds_completed\":" + forkfs::to_string(gcs.rounds_completed) +
+        ",\"gc_total_collected_objects\":" + forkfs::to_string(gcs.total_collected_objects) +
+        ",\"gc_total_reclaimed_bytes\":" + forkfs::to_string(gcs.total_reclaimed_bytes) +
         ",\"offline_complete\":" + (offline_complete ? "true" : "false") +
-        ",\"remote_backings\":" + std::to_string(remote_backing_count_) +
+        ",\"remote_backings\":" + forkfs::to_string(remote_backing_count_) +
         ",\"tiered_remote_attached\":" + (rstats.attached ? "true" : "false");
     if (rstats.attached) {
-        out += ",\"read_cache_hits\":" + std::to_string(rstats.cache_hits) +
-               ",\"read_cache_misses\":" + std::to_string(rstats.cache_misses) +
-               ",\"read_cache_bytes\":" + std::to_string(rstats.cache_bytes) +
-               ",\"remote_fetches\":" + std::to_string(rstats.remote_fetches) +
-               ",\"remote_errors\":" + std::to_string(rstats.remote_errors) +
-               ",\"remote_active_pins\":" + std::to_string(rstats.active_pins) +
+        out += ",\"read_cache_hits\":" + forkfs::to_string(rstats.cache_hits) +
+               ",\"read_cache_misses\":" + forkfs::to_string(rstats.cache_misses) +
+               ",\"read_cache_bytes\":" + forkfs::to_string(rstats.cache_bytes) +
+               ",\"remote_fetches\":" + forkfs::to_string(rstats.remote_fetches) +
+               ",\"remote_errors\":" + forkfs::to_string(rstats.remote_errors) +
+               ",\"remote_active_pins\":" + forkfs::to_string(rstats.active_pins) +
                ",\"last_remote_error\":" + json_string(rstats.last_error);
     }
-    out += ",\"metadata_prepare_ns\":" + std::to_string(metadata_prepare_ns_) +
+    out += ",\"metadata_prepare_ns\":" + forkfs::to_string(metadata_prepare_ns_) +
         ",\"storage_metrics\":" + journal_->metrics_json() +
         ",\"uncommitted_tail\":" + (journal_->pending_tail() ? "true" : "false") + "}\n";
     return out;
@@ -405,7 +405,7 @@ size_t Container::collect_garbage() {
     require(handles_.empty() && !compaction_running_,"GC requires an idle offline repository");
     for(const auto& pin:directory_pins_)require(pin.expired(),"GC requires closed directory cursors");
     j.verify();
-    const std::string h("\0forkfs-history/",16);
+    const forkfs::String h("\0forkfs-history/",16);
     using Id=std::array<unsigned char,32>;std::set<Id> live;std::set<Id> live_remote_refs;std::set<std::pair<Id,int>> expanded;
     auto mark=[&](const Id& id){auto payload=j.get_object(id);live.insert(id);return payload;};
     auto extract=[](const std::vector<unsigned char>& b,size_t at){
@@ -413,7 +413,7 @@ size_t Container::collect_garbage() {
     };
     std::vector<std::pair<Id,int>> pending;
     auto trace=[&](Id id,int kind){if(id!=Id{})pending.emplace_back(id,kind);};
-    std::vector<std::string> registry;
+    std::vector<forkfs::String> registry;
     for(const auto& key:j.keys("")) {
         if(key.starts_with(h+"object/")){registry.push_back(key);continue;}
         auto id=j.root_object(key);auto b=mark(id);
@@ -456,7 +456,7 @@ size_t Container::collect_garbage() {
     }
     // Registry names are internal staging/index roots, not user retention pins.
     // Remove only unreachable entries; live indices remain usable for dedup.
-    std::vector<std::string> obsolete;
+    std::vector<forkfs::String> obsolete;
     for(const auto& key:registry)if(!live.contains(j.root_object(key)))obsolete.push_back(key);
     removed=j.collect(j.sequence(),live,obsolete);
     pruned_backings = prune_unreachable_remote_backings_locked(live, live_remote_refs);
@@ -474,14 +474,14 @@ size_t Container::collect_garbage() {
 }
 
 namespace forkfs {
-std::string Container::space_json() const {
+forkfs::String Container::space_json() const {
     std::lock_guard lock(mutex_);struct statvfs st{};if(statvfs(repository_path_.c_str(),&st))fail("statvfs");
-    return "{\"block_size\":"+std::to_string(st.f_frsize)+",\"blocks\":"+std::to_string(st.f_blocks)+
-        ",\"free_blocks\":"+std::to_string(st.f_bfree)+",\"available_blocks\":"+std::to_string(st.f_bavail)+
-        ",\"files\":"+std::to_string(st.f_files)+",\"free_files\":"+std::to_string(st.f_ffree)+"}\n";
+    return "{\"block_size\":"+forkfs::to_string(st.f_frsize)+",\"blocks\":"+forkfs::to_string(st.f_blocks)+
+        ",\"free_blocks\":"+forkfs::to_string(st.f_bfree)+",\"available_blocks\":"+forkfs::to_string(st.f_bavail)+
+        ",\"files\":"+forkfs::to_string(st.f_files)+",\"free_files\":"+forkfs::to_string(st.f_ffree)+"}\n";
 }
 
-std::string Container::acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id) {
+forkfs::String Container::acquire_publish_pin_locked(const std::array<unsigned char,32>& revision_id) {
     auto descriptor = journal_->get_object(revision_id);
     require(descriptor.size() == 80 && !memcmp(descriptor.data(), "FFREV001", 8),
             "cannot pin invalid or missing revision");
@@ -496,19 +496,19 @@ std::string Container::acquire_publish_pin_locked(const std::array<unsigned char
         got += static_cast<size_t>(r);
     }
     const char* hex = "0123456789abcdef";
-    std::string pin_id;
+    forkfs::String pin_id;
     pin_id.reserve(32);
     for (unsigned char c : raw_pin) {
         pin_id.push_back(hex[c >> 4]);
         pin_id.push_back(hex[c & 15]);
     }
-    const std::string h("\0forkfs-history/", 16);
+    const forkfs::String h("\0forkfs-history/", 16);
     std::vector<unsigned char> payload(revision_id.begin(), revision_id.end());
     journal_->transact(journal_->sequence(), {{h + "publish_pin/" + pin_id, std::move(payload)}});
     return pin_id;
 }
 
-std::string Container::acquire_publish_pin(const std::array<unsigned char,32>& revision_id) {
+forkfs::String Container::acquire_publish_pin(const std::array<unsigned char,32>& revision_id) {
     std::lock_guard lock(mutex_);
     return acquire_publish_pin_locked(revision_id);
 }
@@ -535,22 +535,22 @@ void Container::end_hydration_pin(uint64_t pin_id) {
     hydration_pins_.erase(pin_id);
 }
 
-void Container::release_publish_pin(const std::string& pin_id) {
+void Container::release_publish_pin(const forkfs::String& pin_id) {
     require(!pin_id.empty() && pin_id.size() <= 64 &&
             std::all_of(pin_id.begin(), pin_id.end(), [](unsigned char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
             }),
             "invalid publish pin id");
     std::lock_guard lock(mutex_);
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_pin/" + pin_id;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "publish_pin/" + pin_id;
     if (!journal_->contains(key)) return;
     journal_->transact(journal_->sequence(), {{key, std::nullopt}});
 }
 
-std::vector<std::pair<std::string,std::array<unsigned char,32>>> Container::list_publish_pins() const {
+std::vector<std::pair<forkfs::String,std::array<unsigned char,32>>> Container::list_publish_pins() const {
     std::lock_guard lock(mutex_);
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_pin/";
-    std::vector<std::pair<std::string, std::array<unsigned char,32>>> out;
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "publish_pin/";
+    std::vector<std::pair<forkfs::String, std::array<unsigned char,32>>> out;
     for (const auto& key : journal_->keys(pfx)) {
         auto b = journal_->get(key);
         require(b.size() == 32, "invalid publish pin record");
@@ -562,7 +562,7 @@ std::vector<std::pair<std::string,std::array<unsigned char,32>>> Container::list
 }
 
 namespace {
-void validate_remote_name(const std::string& name) {
+void validate_remote_name(const forkfs::String& name) {
     require(!name.empty() && name.size() <= 64 && name != "." && name != ".." &&
             std::all_of(name.begin(), name.end(), [](unsigned char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -571,7 +571,7 @@ void validate_remote_name(const std::string& name) {
             "invalid remote name");
 }
 
-std::string normalize_remote_endpoint(std::string ep) {
+forkfs::String normalize_remote_endpoint(forkfs::String ep) {
     while (!ep.empty() && ep.back() == '/') ep.pop_back();
     require(!ep.empty() && ep.size() <= 1024, "invalid remote endpoint length");
     require(ep.starts_with("http://") || ep.starts_with("https://"),
@@ -583,12 +583,12 @@ std::string normalize_remote_endpoint(std::string ep) {
     size_t scheme_end = ep.find("://") + 3;
     require(scheme_end < ep.size() && ep[scheme_end] != '/', "remote endpoint missing host");
     size_t path_pos = ep.find('/', scheme_end);
-    std::string authority = (path_pos == std::string::npos) ? ep.substr(scheme_end) : ep.substr(scheme_end, path_pos - scheme_end);
-    require(authority.find('@') == std::string::npos, "remote endpoint must not contain userinfo credentials");
+    forkfs::String authority = (path_pos == forkfs::String::npos) ? ep.substr(scheme_end) : ep.substr(scheme_end, path_pos - scheme_end);
+    require(authority.find('@') == forkfs::String::npos, "remote endpoint must not contain userinfo credentials");
     return ep;
 }
 
-void validate_remote_repo_id(const std::string& repo_id) {
+void validate_remote_repo_id(const forkfs::String& repo_id) {
     require(repo_id.size() == 32 &&
             std::all_of(repo_id.begin(), repo_id.end(), [](unsigned char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -596,54 +596,54 @@ void validate_remote_repo_id(const std::string& repo_id) {
             "remote repository_id must be 32 lowercase hex characters");
 }
 
-RemoteProfile decode_remote_profile(const std::string& name, const std::vector<unsigned char>& raw) {
-    std::string s(raw.begin(), raw.end());
+RemoteProfile decode_remote_profile(const forkfs::String& name, const std::vector<unsigned char>& raw) {
+    forkfs::String s(raw.begin(), raw.end());
     require(s.size() >= 10 && s.starts_with("FFREM001\n"), "corrupt remote profile record");
     size_t nl = s.find('\n', 9);
-    require(nl != std::string::npos, "corrupt remote profile record");
-    std::string ep = normalize_remote_endpoint(s.substr(9, nl - 9));
-    std::string rid = s.substr(nl + 1);
-    require(rid.find('\n') == std::string::npos, "corrupt remote profile record");
+    require(nl != forkfs::String::npos, "corrupt remote profile record");
+    forkfs::String ep = normalize_remote_endpoint(s.substr(9, nl - 9));
+    forkfs::String rid = s.substr(nl + 1);
+    require(rid.find('\n') == forkfs::String::npos, "corrupt remote profile record");
     validate_remote_repo_id(rid);
     return RemoteProfile{name, std::move(ep), std::move(rid)};
 }
 } // namespace
 
-RemoteProfile Container::set_remote(const std::string& name, const std::string& endpoint, const std::string& repository_id) {
+RemoteProfile Container::set_remote(const forkfs::String& name, const forkfs::String& endpoint, const forkfs::String& repository_id) {
     validate_remote_name(name);
-    std::string ep = normalize_remote_endpoint(endpoint);
-    std::string rid = repository_id.empty() ? id_ : repository_id;
+    forkfs::String ep = normalize_remote_endpoint(endpoint);
+    forkfs::String rid = repository_id.empty() ? id_ : repository_id;
     validate_remote_repo_id(rid);
-    std::string encoded = "FFREM001\n" + ep + "\n" + rid;
+    forkfs::String encoded = "FFREM001\n" + ep + "\n" + rid;
     std::vector<unsigned char> payload(encoded.begin(), encoded.end());
-    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "remote/" + name;
     std::lock_guard lock(mutex_);
     journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
     return RemoteProfile{name, std::move(ep), std::move(rid)};
 }
 
-void Container::remove_remote(const std::string& name) {
+void Container::remove_remote(const forkfs::String& name) {
     validate_remote_name(name);
-    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "remote/" + name;
     std::lock_guard lock(mutex_);
     require(journal_->contains(key), "remote not found");
     journal_->transact(journal_->sequence(), {{key, std::nullopt}});
 }
 
-std::optional<RemoteProfile> Container::get_remote(const std::string& name) const {
+std::optional<RemoteProfile> Container::get_remote(const forkfs::String& name) const {
     validate_remote_name(name);
-    const std::string key = std::string("\0forkfs-history/", 16) + "remote/" + name;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "remote/" + name;
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return std::nullopt;
     return decode_remote_profile(name, journal_->get(key));
 }
 
 std::vector<RemoteProfile> Container::list_remotes() const {
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "remote/";
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "remote/";
     std::lock_guard lock(mutex_);
     std::vector<RemoteProfile> out;
     for (const auto& key : journal_->keys(pfx)) {
-        std::string name = key.substr(pfx.size());
+        forkfs::String name = key.substr(pfx.size());
         validate_remote_name(name);
         out.push_back(decode_remote_profile(name, journal_->get(key)));
     }
@@ -651,7 +651,7 @@ std::vector<RemoteProfile> Container::list_remotes() const {
 }
 
 namespace {
-void validate_record_id(const std::string& id, const char* kind) {
+void validate_record_id(const forkfs::String& id, const char* kind) {
     require(!id.empty() && id.size() <= 128 && id != "." && id != ".." &&
             std::all_of(id.begin(), id.end(), [](unsigned char c) {
                 return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -661,7 +661,7 @@ void validate_record_id(const std::string& id, const char* kind) {
 }
 
 // Protocol OpaqueId (§1.2): 1..128 printable ASCII bytes (0x21..0x7e).
-void validate_opaque_id(const std::string& id, const char* kind) {
+void validate_opaque_id(const forkfs::String& id, const char* kind) {
     require(!id.empty() && id.size() <= 128 &&
             std::all_of(id.begin(), id.end(), [](unsigned char c) {
                 return c >= 0x21 && c <= 0x7e;
@@ -669,9 +669,9 @@ void validate_opaque_id(const std::string& id, const char* kind) {
             kind);
 }
 
-std::string encode_opaque_key(const std::string& id) {
+forkfs::String encode_opaque_key(const forkfs::String& id) {
     static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
+    forkfs::String out;
     out.reserve(id.size());
     for (unsigned char c : id) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -686,14 +686,14 @@ std::string encode_opaque_key(const std::string& id) {
     return out;
 }
 
-std::string decode_opaque_key(const std::string& enc, const char* err) {
+forkfs::String decode_opaque_key(const forkfs::String& enc, const char* err) {
     auto hex_val = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
         if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
         return -1;
     };
-    std::string out;
+    forkfs::String out;
     out.reserve(enc.size());
     for (size_t i = 0; i < enc.size(); ++i) {
         if (enc[i] == '%') {
@@ -711,22 +711,22 @@ std::string decode_opaque_key(const std::string& enc, const char* err) {
     return out;
 }
 
-std::string decode_tagged_json(const std::vector<unsigned char>& raw, std::string_view magic, const char* err) {
-    std::string s(raw.begin(), raw.end());
+forkfs::String decode_tagged_json(const std::vector<unsigned char>& raw, std::string_view magic, const char* err) {
+    forkfs::String s(raw.begin(), raw.end());
     require(s.size() > magic.size() && s.starts_with(magic), err);
     return s.substr(magic.size());
 }
 
-std::string publish_receipt_storage_key(const std::string& receipt_id, const std::string& receipt_scope) {
+forkfs::String publish_receipt_storage_key(const forkfs::String& receipt_id, const forkfs::String& receipt_scope) {
     validate_opaque_id(receipt_id, "invalid publish receipt id");
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_receipt/";
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "publish_receipt/";
     if (receipt_scope.empty()) {
         return pfx + encode_opaque_key(receipt_id);
     }
     std::vector<unsigned char> sb(receipt_scope.begin(), receipt_scope.end());
     auto h = Journal::object_id(sb);
     static constexpr char kHex[] = "0123456789abcdef";
-    std::string scope_hex;
+    forkfs::String scope_hex;
     scope_hex.reserve(32);
     for (size_t i = 0; i < 16; ++i) {
         scope_hex.push_back(kHex[h[i] >> 4]);
@@ -735,7 +735,7 @@ std::string publish_receipt_storage_key(const std::string& receipt_id, const std
     return pfx + scope_hex + "/" + encode_opaque_key(receipt_id);
 }
 
-void validate_hex64(const std::string& h) {
+void validate_hex64(const forkfs::String& h) {
     require(h.size() == 64 &&
             std::all_of(h.begin(), h.end(), [](unsigned char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
@@ -743,41 +743,41 @@ void validate_hex64(const std::string& h) {
             "invalid 64-hex revision identifier");
 }
 
-std::string shard_index_str(size_t idx) {
+forkfs::String shard_index_str(size_t idx) {
     char buf[16];
     std::snprintf(buf, sizeof(buf), "%06zu", idx);
-    return std::string(buf);
+    return forkfs::String(buf);
 }
 } // namespace
 
-void Container::put_publish_job(const std::string& job_id, const std::string& json_payload) {
+void Container::put_publish_job(const forkfs::String& job_id, const forkfs::String& json_payload) {
     commit_publish_job_transition(job_id, json_payload);
 }
 
-void Container::commit_publish_job_transition(const std::string& job_id,
-                                              const std::string& json_payload,
-                                              const std::string& release_pin_id,
-                                              const std::string& receipt_id,
-                                              const std::string& receipt_json,
-                                              const std::string& receipt_scope) {
+void Container::commit_publish_job_transition(const forkfs::String& job_id,
+                                              const forkfs::String& json_payload,
+                                              const forkfs::String& release_pin_id,
+                                              const forkfs::String& receipt_id,
+                                              const forkfs::String& receipt_json,
+                                              const forkfs::String& receipt_scope) {
     validate_record_id(job_id, "invalid publish job id");
     require(!json_payload.empty() && json_payload.size() <= 65536, "publish job payload out of bounds");
-    const std::string h("\0forkfs-history/", 16);
+    const forkfs::String h("\0forkfs-history/", 16);
     std::vector<Mutation> batch;
     {
-        const std::string encoded = "FFPJB001\n" + json_payload;
+        const forkfs::String encoded = "FFPJB001\n" + json_payload;
         batch.push_back({h + "publish_job/" + job_id,
                          std::vector<unsigned char>(encoded.begin(), encoded.end())});
     }
     if (!receipt_id.empty()) {
         require(!receipt_json.empty() && receipt_json.size() <= 65536, "publish receipt payload out of bounds");
-        const std::string encoded = "FFRCP001\n" + receipt_json;
+        const forkfs::String encoded = "FFRCP001\n" + receipt_json;
         batch.push_back({publish_receipt_storage_key(receipt_id, receipt_scope),
                          std::vector<unsigned char>(encoded.begin(), encoded.end())});
     }
     std::lock_guard lock(mutex_);
     if (!release_pin_id.empty()) {
-        const std::string pin_key = h + "publish_pin/" + release_pin_id;
+        const forkfs::String pin_key = h + "publish_pin/" + release_pin_id;
         if (journal_->contains(pin_key)) {
             batch.push_back({pin_key, std::nullopt});
         }
@@ -785,71 +785,71 @@ void Container::commit_publish_job_transition(const std::string& job_id,
     journal_->transact(journal_->sequence(), batch, true);
 }
 
-std::optional<std::string> Container::get_publish_job(const std::string& job_id) const {
+std::optional<forkfs::String> Container::get_publish_job(const forkfs::String& job_id) const {
     validate_record_id(job_id, "invalid publish job id");
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "publish_job/" + job_id;
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return std::nullopt;
     return decode_tagged_json(journal_->get(key), "FFPJB001\n", "corrupt publish job record");
 }
 
-std::vector<std::pair<std::string, std::string>> Container::list_publish_jobs() const {
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_job/";
+std::vector<std::pair<forkfs::String, forkfs::String>> Container::list_publish_jobs() const {
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "publish_job/";
     std::lock_guard lock(mutex_);
-    std::vector<std::pair<std::string, std::string>> out;
+    std::vector<std::pair<forkfs::String, forkfs::String>> out;
     for (const auto& key : journal_->keys(pfx)) {
-        std::string id = key.substr(pfx.size());
+        forkfs::String id = key.substr(pfx.size());
         validate_record_id(id, "corrupt publish job key");
         out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFPJB001\n", "corrupt publish job record"));
     }
     return out;
 }
 
-void Container::delete_publish_job(const std::string& job_id) {
+void Container::delete_publish_job(const forkfs::String& job_id) {
     validate_record_id(job_id, "invalid publish job id");
-    const std::string key = std::string("\0forkfs-history/", 16) + "publish_job/" + job_id;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "publish_job/" + job_id;
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return;
     journal_->transact(journal_->sequence(), {{key, std::nullopt}});
 }
 
-void Container::put_publish_receipt(const std::string& receipt_id,
-                                    const std::string& json_payload,
-                                    const std::string& receipt_scope) {
+void Container::put_publish_receipt(const forkfs::String& receipt_id,
+                                    const forkfs::String& json_payload,
+                                    const forkfs::String& receipt_scope) {
     require(!json_payload.empty() && json_payload.size() <= 65536, "publish receipt payload out of bounds");
-    const std::string encoded = "FFRCP001\n" + json_payload;
+    const forkfs::String encoded = "FFRCP001\n" + json_payload;
     std::vector<unsigned char> payload(encoded.begin(), encoded.end());
-    const std::string key = publish_receipt_storage_key(receipt_id, receipt_scope);
+    const forkfs::String key = publish_receipt_storage_key(receipt_id, receipt_scope);
     std::lock_guard lock(mutex_);
     journal_->transact(journal_->sequence(), {{key, std::move(payload)}});
 }
 
-std::optional<std::string> Container::get_publish_receipt(const std::string& receipt_id,
-                                                          const std::string& receipt_scope) const {
-    const std::string key = publish_receipt_storage_key(receipt_id, receipt_scope);
+std::optional<forkfs::String> Container::get_publish_receipt(const forkfs::String& receipt_id,
+                                                          const forkfs::String& receipt_scope) const {
+    const forkfs::String key = publish_receipt_storage_key(receipt_id, receipt_scope);
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return std::nullopt;
     return decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record");
 }
 
-std::vector<std::pair<std::string, std::string>> Container::list_publish_receipts() const {
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "publish_receipt/";
+std::vector<std::pair<forkfs::String, forkfs::String>> Container::list_publish_receipts() const {
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "publish_receipt/";
     std::lock_guard lock(mutex_);
-    std::vector<std::pair<std::string, std::string>> out;
+    std::vector<std::pair<forkfs::String, forkfs::String>> out;
     for (const auto& key : journal_->keys(pfx)) {
-        std::string tail = key.substr(pfx.size());
+        forkfs::String tail = key.substr(pfx.size());
         auto slash = tail.find('/');
-        std::string enc_id = (slash == std::string::npos) ? tail : tail.substr(slash + 1);
-        std::string id = decode_opaque_key(enc_id, "corrupt publish receipt key");
+        forkfs::String enc_id = (slash == forkfs::String::npos) ? tail : tail.substr(slash + 1);
+        forkfs::String id = decode_opaque_key(enc_id, "corrupt publish receipt key");
         out.emplace_back(std::move(id), decode_tagged_json(journal_->get(key), "FFRCP001\n", "corrupt publish receipt record"));
     }
     return out;
 }
 
 void Container::reload_remote_backings_locked() {
-    const std::string h("\0forkfs-history/", 16);
-    const std::string hdr_pfx = h + "remote_backing/";
-    const std::string shd_pfx = h + "remote_backing_shard/";
+    const forkfs::String h("\0forkfs-history/", 16);
+    const forkfs::String hdr_pfx = h + "remote_backing/";
+    const forkfs::String shd_pfx = h + "remote_backing_shard/";
     remote_backing_count_ = journal_->keys(hdr_pfx).size();
 
     std::map<std::array<unsigned char,32>, uint32_t> merged;
@@ -875,12 +875,12 @@ void Container::reload_remote_backings_locked() {
 bool Container::prune_unreachable_remote_backings_locked(
     const std::set<std::array<unsigned char,32>>& live_local,
     const std::set<std::array<unsigned char,32>>& live_remote_refs,
-    const std::set<std::string>* only_revs) {
-    const std::string h("\0forkfs-history/", 16);
-    const std::string hdr_pfx = h + "remote_backing/";
-    const std::string shd_pfx = h + "remote_backing_shard/";
+    const std::set<forkfs::String>* only_revs) {
+    const forkfs::String h("\0forkfs-history/", 16);
+    const forkfs::String hdr_pfx = h + "remote_backing/";
+    const forkfs::String shd_pfx = h + "remote_backing_shard/";
 
-    auto decode_hex64 = [](const std::string& hex, std::array<unsigned char,32>& out) -> bool {
+    auto decode_hex64 = [](const forkfs::String& hex, std::array<unsigned char,32>& out) -> bool {
         if (hex.size() != 64) return false;
         auto hv = [](char c) -> int {
             if (c >= '0' && c <= '9') return c - '0';
@@ -898,7 +898,7 @@ bool Container::prune_unreachable_remote_backings_locked(
 
     std::vector<Mutation> deletions;
     for (const auto& hdr_key : journal_->keys(hdr_pfx)) {
-        std::string rhex = hdr_key.substr(hdr_pfx.size());
+        forkfs::String rhex = hdr_key.substr(hdr_pfx.size());
         if (only_revs && !only_revs->contains(rhex)) continue;
         std::array<unsigned char,32> rev_id{};
         if (!decode_hex64(rhex, rev_id)) continue;
@@ -953,23 +953,23 @@ bool Container::is_remote_backed_object_locked(const std::array<unsigned char,32
     return journal_->is_remote_backed(id);
 }
 
-void Container::put_remote_backing(const std::string& revision_hex,
-                                   const std::string& metadata_json,
+void Container::put_remote_backing(const forkfs::String& revision_hex,
+                                   const forkfs::String& metadata_json,
                                    const std::map<std::array<unsigned char,32>, uint32_t>& deferred_objects) {
     validate_hex64(revision_hex);
     require(!metadata_json.empty() && metadata_json.size() <= 200 * 1024, "invalid remote backing metadata size");
-    const std::string h("\0forkfs-history/", 16);
-    const std::string hdr_key = h + "remote_backing/" + revision_hex;
-    const std::string shd_base = h + "remote_backing_shard/" + revision_hex + "/";
+    const forkfs::String h("\0forkfs-history/", 16);
+    const forkfs::String hdr_key = h + "remote_backing/" + revision_hex;
+    const forkfs::String shd_base = h + "remote_backing_shard/" + revision_hex + "/";
 
     std::lock_guard lock(mutex_);
     // Overwrite retained shard keys directly and delete only obsolete shards so no root key
     // ever appears twice in a single LevelStore::transact() batch.
     auto old_shards = journal_->keys(shd_base);
-    std::set<std::string> written_shards;
+    std::set<forkfs::String> written_shards;
     std::vector<Mutation> batch;
 
-    std::string encoded_hdr = "FFRBAK01\n" + metadata_json;
+    forkfs::String encoded_hdr = "FFRBAK01\n" + metadata_json;
     batch.push_back({hdr_key, std::vector<unsigned char>(encoded_hdr.begin(), encoded_hdr.end())});
 
     // Pack up to 4096 entries per shard (12 + 4096*36 = 147,468 bytes < 256 KiB).
@@ -988,7 +988,7 @@ void Container::put_remote_backing(const std::string& revision_hex,
             encode_le(sb.data() + pos + 32, items[i].second, 4);
             pos += 36;
         }
-        std::string sk = shd_base + shard_index_str(shard_idx);
+        forkfs::String sk = shd_base + shard_index_str(shard_idx);
         written_shards.insert(sk);
         batch.push_back({std::move(sk), std::move(sb)});
     }
@@ -1018,11 +1018,11 @@ void Container::put_remote_backing(const std::string& revision_hex,
     reload_remote_backings_locked();
 }
 
-void Container::remove_remote_backing(const std::string& revision_hex) {
+void Container::remove_remote_backing(const forkfs::String& revision_hex) {
     validate_hex64(revision_hex);
-    const std::string h("\0forkfs-history/", 16);
-    const std::string hdr_key = h + "remote_backing/" + revision_hex;
-    const std::string shd_base = h + "remote_backing_shard/" + revision_hex + "/";
+    const forkfs::String h("\0forkfs-history/", 16);
+    const forkfs::String hdr_key = h + "remote_backing/" + revision_hex;
+    const forkfs::String shd_base = h + "remote_backing_shard/" + revision_hex + "/";
 
     std::lock_guard lock(mutex_);
     std::vector<Mutation> batch;
@@ -1038,25 +1038,25 @@ void Container::remove_remote_backing(const std::string& revision_hex) {
     reload_remote_backings_locked();
 }
 
-std::optional<std::string> Container::get_remote_backing(const std::string& revision_hex) const {
+std::optional<forkfs::String> Container::get_remote_backing(const forkfs::String& revision_hex) const {
     validate_hex64(revision_hex);
-    const std::string key = std::string("\0forkfs-history/", 16) + "remote_backing/" + revision_hex;
+    const forkfs::String key = forkfs::String("\0forkfs-history/", 16) + "remote_backing/" + revision_hex;
     std::lock_guard lock(mutex_);
     if (!journal_->contains(key)) return std::nullopt;
     auto raw = journal_->get(key);
-    std::string s(raw.begin(), raw.end());
+    forkfs::String s(raw.begin(), raw.end());
     require(s.size() > 9 && s.starts_with("FFRBAK01\n"), "corrupt remote backing record");
     return s.substr(9);
 }
 
-std::vector<std::pair<std::string, std::string>> Container::list_remote_backings() const {
-    const std::string pfx = std::string("\0forkfs-history/", 16) + "remote_backing/";
+std::vector<std::pair<forkfs::String, forkfs::String>> Container::list_remote_backings() const {
+    const forkfs::String pfx = forkfs::String("\0forkfs-history/", 16) + "remote_backing/";
     std::lock_guard lock(mutex_);
-    std::vector<std::pair<std::string, std::string>> out;
+    std::vector<std::pair<forkfs::String, forkfs::String>> out;
     for (const auto& key : journal_->keys(pfx)) {
-        std::string rhex = key.substr(pfx.size());
+        forkfs::String rhex = key.substr(pfx.size());
         auto raw = journal_->get(key);
-        std::string s(raw.begin(), raw.end());
+        forkfs::String s(raw.begin(), raw.end());
         require(s.size() > 9 && s.starts_with("FFRBAK01\n"), "corrupt remote backing record");
         out.emplace_back(std::move(rhex), s.substr(9));
     }

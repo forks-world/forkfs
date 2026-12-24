@@ -4,24 +4,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <string>
+#include "forkfs_string.h"
 #include <string_view>
 
 namespace forkfs {
 
 struct RevHttpResponse {
     int status = 0;
-    std::map<std::string, std::string> headers; // lower-case header names
+    std::map<forkfs::String, forkfs::String> headers; // lower-case header names
     Bytes body;
-    std::string transport_error;
+    forkfs::String transport_error;
     bool client_error = false; // true for local request validation failures (must not be retried)
 };
 
 struct RevHttpEndpoint {
     bool tls = false;
-    std::string host;
+    forkfs::String host;
     uint16_t port = 80;
-    std::string base_path; // empty or leading '/' without trailing '/'
+    forkfs::String base_path; // empty or leading '/' without trailing '/'
 };
 
 // Parses "http://host[:port][/base_path]" or "https://host[:port][/base_path]" strictly
@@ -36,17 +36,17 @@ public:
         int connect_timeout_ms = 5000;
         int io_timeout_ms = 30000;
         size_t max_response_bytes = 32 * 1024 * 1024; // 32 MiB (accommodates 16 MiB FFPK0001 + framing)
-        std::string ca_cert_path;     // optional PEM CA bundle overriding system trust anchors
-        std::string client_cert_path; // optional PEM client certificate for mTLS
-        std::string client_key_path;  // optional PEM client private key for mTLS
+        forkfs::String ca_cert_path;     // optional PEM CA bundle overriding system trust anchors
+        forkfs::String client_cert_path; // optional PEM client certificate for mTLS
+        forkfs::String client_key_path;  // optional PEM client private key for mTLS
     };
 
-    explicit RevHttpClient(const std::string& endpoint_url);
-    RevHttpClient(const std::string& endpoint_url, const Options& options);
+    explicit RevHttpClient(const forkfs::String& endpoint_url);
+    RevHttpClient(const forkfs::String& endpoint_url, const Options& options);
 
-    RevHttpResponse request(const std::string& method,
-                            const std::string& path_and_query,
-                            const std::map<std::string, std::string>& headers = {},
+    RevHttpResponse request(const forkfs::String& method,
+                            const forkfs::String& path_and_query,
+                            const std::map<forkfs::String, forkfs::String>& headers = {},
                             const Bytes& body = {}) const;
 
 private:

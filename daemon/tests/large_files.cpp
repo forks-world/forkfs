@@ -10,9 +10,9 @@ template<class F> static void rejects(F f){bool failed=false;try{f();}catch(cons
 template<class F> static void rejects_errno(F f,int code){bool failed=false;try{f();}catch(const std::system_error& e){failed=e.code().value()==code;}check(failed);}
 int main(){
     char pattern[]="/tmp/ff-io-large-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-    auto path=std::string(tmp)+"/db";constexpr uint64_t gib=uint64_t{1}<<30,chunk=65536;
+    auto path=forkfs::String(tmp)+"/db";constexpr uint64_t gib=uint64_t{1}<<30,chunk=65536;
     const std::vector<uint64_t> offsets{64*1024*1024-2,10000*chunk+17,4*gib+123,5*gib-4};
-    std::string id;
+    forkfs::String id;
     try{
         Container::create(path);
         {
@@ -27,11 +27,11 @@ int main(){
             work.snapshot("limit");Namespace::Attributes a;a.mode=0700;work.set_attributes("/f",a);work.snapshot("mode");
             auto diff=fs.diff("limit","mode");check(diff.find("\"content_changed\":true")==diff.npos);
             work.write_at("/f",Namespace::maximum_file_size-1,Bytes{'!'});work.snapshot("edited");
-            check(fs.diff("mode","edited").find("\"content_changed\":true")!=std::string::npos);
+            check(fs.diff("mode","edited").find("\"content_changed\":true")!=forkfs::String::npos);
             // Separate inode identities and absent zero chunks still compare by bytes.
             work.write("/holes",{});work.truncate("/holes",Namespace::maximum_file_size);work.snapshot("holes");
             work.write("/replacement",{});work.truncate("/replacement",Namespace::maximum_file_size);work.rename("/replacement","/holes");work.snapshot("sameholes");
-            check(fs.diff("holes","sameholes").find("\"content_changed\":true")==std::string::npos);
+            check(fs.diff("holes","sameholes").find("\"content_changed\":true")==forkfs::String::npos);
             auto stable=store.status();rejects([&]{work.write_at("/f",Namespace::maximum_file_size,Bytes{1});});
             rejects_errno([&]{work.truncate("/f",Namespace::maximum_file_size+1);},EFBIG);rejects([&]{work.append("/f",Bytes{1});});check(store.status()==stable);
             check(old.read_at("/f",4*gib+123,4)==Bytes({'D','A','T','A'}));rejects([&]{old.write_at("/f",0,Bytes{1});});
@@ -59,7 +59,7 @@ int main(){
         }
         {
             forkfs::Journal journal(path);forkfs::NamespaceView live(journal,"main"),large(journal,"large",true);
-            const std::string prefix("\0forkfs/",8);auto key=prefix+"inode/"+id;
+            const forkfs::String prefix("\0forkfs/",8);auto key=prefix+"inode/"+id;
             check(std::memcmp(live.get(key).data(),"FFINOD02",8)==0);check(std::memcmp(large.get(key).data(),"FFINOD03",8)==0);
             auto records=large.keys(prefix+"chunk/"+id+"/");check(records.size()<16);
             check(large.contains(prefix+"chunk/"+id+"/1023"));check(large.contains(prefix+"chunk/"+id+"/x00001024"));

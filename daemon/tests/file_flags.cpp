@@ -8,15 +8,15 @@ using forkfs::Container;using forkfs::Namespace;using forkfs::Journal;using Byte
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("file flags check failed at "+std::to_string(line));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
 template<class F> static void rejects_errno(F f,int code){bool failed=false;try{f();}catch(const std::system_error& e){failed=e.code().value()==code;}check(failed);}
-static void flags(Namespace& fs,const std::string& path,uint32_t value,bool follow=true){Namespace::Attributes a;a.flags=value;if(follow)fs.set_attributes(path,a);else fs.set_link_attributes(path,a);}
-static const std::string prefix("\0forkfs/",8),history("\0forkfs-history/",16);
-static void identity(const std::string& path){
-    Container::create(path);std::string id;uint64_t changed=0;
+static void flags(Namespace& fs,const forkfs::String& path,uint32_t value,bool follow=true){Namespace::Attributes a;a.flags=value;if(follow)fs.set_attributes(path,a);else fs.set_link_attributes(path,a);}
+static const forkfs::String prefix("\0forkfs/",8),history("\0forkfs-history/",16);
+static void identity(const forkfs::String& path){
+    Container::create(path);forkfs::String id;uint64_t changed=0;
     {Container store(path);Namespace fs(store);fs.initialize();fs.write("/f",{});flags(fs,"/f",forkfs::file_flag_hidden);fs.snapshot("before");auto n=fs.stat("/f");id=n.id;changed=n.changed_ns;}
     {Journal j(path);forkfs::NamespaceView view(j,"main");auto bytes=view.get(prefix+"inode/"+id);
         check(bytes.size()==72 && !memcmp(bytes.data(),"FFINOD04",8));bytes[64]=1;bytes[65]=bytes[66]=bytes[67]=0;
         forkfs::NamespaceView::Changes delta{{prefix+"inode/"+id,Journal::object_id(bytes)}};auto plan=view.plan(delta);
-        std::map<std::string,Bytes> objects;auto add=[&](Bytes b){auto hash=Journal::object_id(b);std::string key=history+"object/";const char* digits="0123456789abcdef";
+        std::map<forkfs::String,Bytes> objects;auto add=[&](Bytes b){auto hash=Journal::object_id(b);forkfs::String key=history+"object/";const char* digits="0123456789abcdef";
             for(auto c:hash){key+=digits[c>>4];key+=digits[c&15];}objects.emplace(key,std::move(b));};
         add(bytes);for(auto& b:plan.objects)add(std::move(b));std::vector<forkfs::Mutation> batch;
         for(auto& [key,b]:objects)batch.push_back({key,std::move(b)});batch.push_back({history+"world/main",std::move(plan.manifest)});j.transact(j.sequence(),batch);}
@@ -26,9 +26,9 @@ static void identity(const std::string& path){
 int main(){
     char pattern[]="/tmp/ff-flags-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
     try{
-        identity(std::string(tmp)+"/identity");
+        identity(forkfs::String(tmp)+"/identity");
         for(bool legacy:{false,true}){
-            auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+            auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
             {Container store(path);Namespace fs(store);fs.initialize();fs.write("/f",Bytes{'D'});fs.link("/f","/alias");fs.mkdir("/dir");fs.symlink("/f","/link");
                 auto before=fs.stat("/f");check(before.flags==0);flags(fs,"/f",(forkfs::file_flag_nodump|forkfs::file_flag_hidden));
                 auto n=fs.stat("/alias");check(n.flags==(forkfs::file_flag_nodump|forkfs::file_flag_hidden) && n.modified_ns==before.modified_ns && fs.read("/f")==Bytes{'D'});
