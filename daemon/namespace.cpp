@@ -18,17 +18,17 @@
 namespace forkfs {
 namespace {
 using ObjectId=std::array<unsigned char,32>;
-const std::string history("\0forkfs-history/",16);
-std::string hex_id(const ObjectId& id) {
-    std::string result;result.reserve(64);const char* hex="0123456789abcdef";
+const forkfs::String history("\0forkfs-history/",16);
+forkfs::String hex_id(const ObjectId& id) {
+    forkfs::String result;result.reserve(64);const char* hex="0123456789abcdef";
     for(auto c:id){result+=hex[c>>4];result+=hex[c&15];}return result;
 }
-void valid_view_name(const std::string& name) {
+void valid_view_name(const forkfs::String& name) {
     if(name.empty() || name.size()>64 || !std::all_of(name.begin(),name.end(),[](unsigned char c){
         return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.';
     }) || name=="." || name=="..")throw std::runtime_error("invalid World/revision name");
 }
-ObjectId revision_manifest(const Journal& j,const std::string& name) {
+ObjectId revision_manifest(const Journal& j,const forkfs::String& name) {
     valid_view_name(name);auto b=j.get(history+"revision/"+name);
     if(b.size()!=80 || memcmp(b.data(),"FFREV001",8))throw std::runtime_error("invalid revision record");
     ObjectId id{};std::copy_n(b.data()+8,32,id.begin());return id;
@@ -36,8 +36,8 @@ ObjectId revision_manifest(const Journal& j,const std::string& name) {
 }
 namespace {
 using Bytes=std::vector<unsigned char>;
-const std::string prefix("\0forkfs/",8);
-const std::string root_key=prefix+"root",volume_name_key=prefix+"volume-name";
+const forkfs::String prefix("\0forkfs/",8);
+const forkfs::String root_key=prefix+"root",volume_name_key=prefix+"volume-name";
 void need(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
 [[noreturn]] void bad_handle(const char* message) { throw std::system_error(EBADF,std::generic_category(),message); }
 [[noreturn]] void missing_xattr() {
@@ -58,28 +58,28 @@ uint64_t now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
-std::string inode_key(const std::string& id) {return prefix+"inode/"+id;}
-std::string allocated_key(const std::string& id) {return prefix+"allocated/"+id;}
-std::string xattr_prefix(const std::string& id) {return prefix+"xattr/"+id+"/";}
-std::string content_key(const std::string& id) {return prefix+"content/"+id;}
-std::string prefix_end(std::string value) {
+forkfs::String inode_key(const forkfs::String& id) {return prefix+"inode/"+id;}
+forkfs::String allocated_key(const forkfs::String& id) {return prefix+"allocated/"+id;}
+forkfs::String xattr_prefix(const forkfs::String& id) {return prefix+"xattr/"+id+"/";}
+forkfs::String content_key(const forkfs::String& id) {return prefix+"content/"+id;}
+forkfs::String prefix_end(forkfs::String value) {
     for(size_t i=value.size();i>0;--i)if(static_cast<unsigned char>(value[i-1])!=255){
         value[i-1]=static_cast<char>(static_cast<unsigned char>(value[i-1])+1);value.resize(i);return value;}
     throw std::runtime_error("invalid unbounded prefix");
 }
-std::string directory_prefix(const std::string& id) {return prefix+"entry/"+id+"/";}
-std::string entry_key(const std::string& id,const std::string& name) {return directory_prefix(id)+name;}
-bool valid_id(const std::string& id) {
+forkfs::String directory_prefix(const forkfs::String& id) {return prefix+"entry/"+id+"/";}
+forkfs::String entry_key(const forkfs::String& id,const forkfs::String& name) {return directory_prefix(id)+name;}
+bool valid_id(const forkfs::String& id) {
     return id.size()==32 && std::all_of(id.begin(),id.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
 }
-Bytes id_bytes(const std::string& id) {need(valid_id(id),"invalid inode identity");return Bytes(id.begin(),id.end());}
-std::string decode_id(const Bytes& b) {std::string id(b.begin(),b.end());need(valid_id(id),"invalid inode reference");return id;}
-std::string root(const NamespaceView& journal) {
+Bytes id_bytes(const forkfs::String& id) {need(valid_id(id),"invalid inode identity");return Bytes(id.begin(),id.end());}
+forkfs::String decode_id(const Bytes& b) {forkfs::String id(b.begin(),b.end());need(valid_id(id),"invalid inode reference");return id;}
+forkfs::String root(const NamespaceView& journal) {
     auto value=journal.get_if_present(root_key);
     need(value.has_value(),"filesystem not initialized; use fs-init");
     return decode_id(*value);
 }
-InodeInfo decode_inode(const Bytes& b,const std::string& id,bool orphan=false) {
+InodeInfo decode_inode(const Bytes& b,const forkfs::String& id,bool orphan=false) {
     bool large=b.size()==64 && !memcmp(b.data(),"FFINOD03",8);
     bool socket_format=b.size()==72 && !memcmp(b.data(),"FFINOD05",8);
     bool flagged=(b.size()==72 && !memcmp(b.data(),"FFINOD04",8)) || socket_format;
@@ -101,9 +101,9 @@ InodeInfo decode_inode(const Bytes& b,const std::string& id,bool orphan=false) {
          (!n.fifo || (!n.directory && !n.symlink && !n.socket && !n.chunked && n.size==0)) &&
          (!n.socket || (!n.directory && !n.symlink && !n.fifo && !n.chunked && n.size==0)),"invalid inode state");return n;
 }
-InodeInfo inode(const NamespaceView& journal,const std::string& id) {return decode_inode(journal.get(inode_key(id)),id);}
-std::string orphan_prefix(const std::string& world,const std::string& id) {return history+"orphan/"+world+"/"+id+"/";}
-std::unique_ptr<NamespaceView> retained_orphan(const Journal& journal,const std::string& pre) {
+InodeInfo inode(const NamespaceView& journal,const forkfs::String& id) {return decode_inode(journal.get(inode_key(id)),id);}
+forkfs::String orphan_prefix(const forkfs::String& world,const forkfs::String& id) {return history+"orphan/"+world+"/"+id+"/";}
+std::unique_ptr<NamespaceView> retained_orphan(const Journal& journal,const forkfs::String& pre) {
     if(!journal.contains(pre+"tree"))return {};
     auto b=journal.get(pre+"tree");need(b.size()==40 && !memcmp(b.data(),"FFTREE01",8),"invalid orphan tree");
     return std::make_unique<NamespaceView>(journal,journal.root_object(pre+"tree"));
@@ -121,14 +121,14 @@ Bytes encode(const InodeInfo& n) {
     store(b.data()+32,n.modified_ns,8);store(b.data()+40,n.changed_ns,8);
     store(b.data()+48,n.accessed_ns,8);store(b.data()+56,n.birth_ns,8);if(n.flags)store(b.data()+64,n.flags,4);return b;
 }
-void valid_xattr_name(const std::string& name);
-std::string chunk_suffix(uint64_t index) {
+void valid_xattr_name(const forkfs::String& name);
+forkfs::String chunk_suffix(uint64_t index) {
     need(index<maximum_file_bytes/file_chunk_bytes,"invalid file chunk index");
-    auto digits=std::to_string(index);
+    auto digits=forkfs::to_string(index);
     // Preserve every old key. Extended keys sort after the old 0000..1023 range
     // and remain numerically ordered without rewriting existing content leaves.
-    return index<legacy_file_bytes/file_chunk_bytes?std::string(4-digits.size(),'0')+digits:
-        "x"+std::string(8-digits.size(),'0')+digits;
+    return index<legacy_file_bytes/file_chunk_bytes?forkfs::String(4-digits.size(),'0')+digits:
+        "x"+forkfs::String(8-digits.size(),'0')+digits;
 }
 bool parse_chunk_suffix(std::string_view suffix,uint64_t& index) {
     bool extended=suffix.size()==9 && suffix[0]=='x';
@@ -138,12 +138,12 @@ bool parse_chunk_suffix(std::string_view suffix,uint64_t& index) {
     return index<maximum_file_bytes/file_chunk_bytes &&
         (extended?index>=legacy_file_bytes/file_chunk_bytes:index<legacy_file_bytes/file_chunk_bytes);
 }
-bool valid_orphan_field(const std::string& field) {
+bool valid_orphan_field(const forkfs::String& field) {
     if(field=="inode" || field=="content" || field=="tree")return true;
     if(field.starts_with("xattr/")){valid_xattr_name(field.substr(6));return true;}
     uint64_t index;return field.starts_with("chunk/") && parse_chunk_suffix(std::string_view(field).substr(6),index);
 }
-std::string random_hex_id() {
+forkfs::String random_hex_id() {
     unsigned char bytes[16];
 #ifdef __APPLE__
     arc4random_buf(bytes,sizeof(bytes));
@@ -160,21 +160,21 @@ std::string random_hex_id() {
     close(fd);
 #endif
     static constexpr char hex[]="0123456789abcdef";
-    std::string id(2*sizeof(bytes),'\0');
+    forkfs::String id(2*sizeof(bytes),'\0');
     for(size_t i=0;i<sizeof(bytes);++i){
         id[2*i]=hex[bytes[i]>>4];
         id[2*i+1]=hex[bytes[i]&15];
     }
     return id;
 }
-std::string new_id(const NamespaceView& journal) {
+forkfs::String new_id(const NamespaceView& journal) {
     for(int attempt=0;attempt<8;++attempt) {
         auto id=random_hex_id();
         if(!journal.contains(allocated_key(id)) && !journal.contains(inode_key(id)))return id;
     }
     throw std::runtime_error("inode identity collision");
 }
-void valid_utf8_text(const std::string& value, bool reject_controls) {
+void valid_utf8_text(const forkfs::String& value, bool reject_controls) {
     // Keep original bytes as identity. Decode to reject malformed UTF-8; the
     // strict metadata policy additionally excludes C0/DEL/C1 controls.
     for(size_t at=0;at<value.size();) {
@@ -196,53 +196,53 @@ void valid_utf8_text(const std::string& value, bool reject_controls) {
         if(reject_controls)need(scalar>=0x20 && !(scalar>=0x7f && scalar<=0x9f),"invalid control character in namespace text");
     }
 }
-void valid_namespace_text(const std::string& value) { valid_utf8_text(value,true); }
-void valid_path_text(const std::string& value) { valid_utf8_text(value,false); }
-void valid_input_path_text(const std::string& value) {
+void valid_namespace_text(const forkfs::String& value) { valid_utf8_text(value,true); }
+void valid_path_text(const forkfs::String& value) { valid_utf8_text(value,false); }
+void valid_input_path_text(const forkfs::String& value) {
     try{valid_path_text(value);}catch(const std::runtime_error& error){throw std::system_error(EINVAL,std::generic_category(),error.what());}
 }
-void valid_input_component(const std::string& name) {
+void valid_input_component(const forkfs::String& name) {
     if(name.size()>255)throw std::system_error(ENAMETOOLONG,std::generic_category(),"path component exceeds 255 bytes");
     valid_input_path_text(name);
 }
-void validate_mount_child_name(const std::string& name) {
+void validate_mount_child_name(const forkfs::String& name) {
     need(!name.empty() && name!="." && name!=".." && name.find('/')==name.npos,"invalid mount name");
 }
-void append_mount_child_name(std::string& path,const std::string& name) {
+void append_mount_child_name(forkfs::String& path,const forkfs::String& name) {
     if(path!="/")path+='/';
     if(path.size()>4096 || name.size()>4096-path.size())
         throw std::system_error(ENAMETOOLONG,std::generic_category(),"path exceeds 4096 bytes");
     valid_input_component(name);
     path+=name;
 }
-void valid_stored_entry_name(const std::string& name) {
-    need(!name.empty() && name!="." && name!=".." && name.find('/')==std::string::npos,
+void valid_stored_entry_name(const forkfs::String& name) {
+    need(!name.empty() && name!="." && name!=".." && name.find('/')==forkfs::String::npos,
          "invalid directory name");
     need(name.size()<=255,"invalid directory name");
     valid_path_text(name);
 }
-void valid_volume_name(const std::string& name) {
+void valid_volume_name(const forkfs::String& name) {
     if(name.size()>255)throw std::system_error(ENAMETOOLONG,std::generic_category(),"volume name exceeds 255 bytes");
     if(name.empty() || name=="." || name==".." || name.find('/')!=name.npos)throw std::system_error(EINVAL,std::generic_category(),"invalid volume name");
     try{valid_namespace_text(name);}catch(const std::runtime_error& error){throw std::system_error(EINVAL,std::generic_category(),error.what());}
 }
-std::string read_volume_name(const NamespaceView& view) {
+forkfs::String read_volume_name(const NamespaceView& view) {
     if(!view.contains(volume_name_key))return "ForkFS";
-    auto bytes=view.get(volume_name_key);std::string name(bytes.begin(),bytes.end());valid_volume_name(name);return name;
+    auto bytes=view.get(volume_name_key);forkfs::String name(bytes.begin(),bytes.end());valid_volume_name(name);return name;
 }
-void valid_xattr_name(const std::string& name) {
+void valid_xattr_name(const forkfs::String& name) {
     need(!name.empty(),"invalid empty extended attribute name");need(name.size()<=255,"extended attribute name exceeds 255 bytes");valid_namespace_text(name);
 }
-std::vector<std::string> components(const std::string& path,bool allow_trailing=false) {
+std::vector<forkfs::String> components(const forkfs::String& path,bool allow_trailing=false) {
     need(!path.empty() && path[0]=='/',"path must be absolute");
     if(path.size()>4096)throw std::system_error(ENAMETOOLONG,std::generic_category(),"path exceeds 4096 bytes");
-    std::vector<std::string> result;
+    std::vector<forkfs::String> result;
     if(path=="/")return result;
     const bool trailing=path.back()=='/';
     need(allow_trailing || !trailing,"trailing slash is unsupported");
     size_t begin=1;
     while(begin<path.size()) {
-        auto end=path.find('/',begin);if(end==std::string::npos)end=path.size();
+        auto end=path.find('/',begin);if(end==forkfs::String::npos)end=path.size();
         auto name=path.substr(begin,end-begin);
         if(!name.empty()) {
             valid_input_component(name);
@@ -256,13 +256,13 @@ std::vector<std::string> components(const std::string& path,bool allow_trailing=
     if(trailing && !result.empty())result.push_back(".");
     return result;
 }
-std::vector<std::string> target_components(const std::string& target,bool input=false) {
+std::vector<forkfs::String> target_components(const forkfs::String& target,bool input=false) {
     need(!target.empty(),"invalid symlink target length");
     if(target.size()>4096)throw std::system_error(ENAMETOOLONG,std::generic_category(),"symlink target exceeds 4096 bytes");
     if(input)valid_input_path_text(target);else valid_path_text(target);
-    std::vector<std::string> result;size_t start=0;
+    std::vector<forkfs::String> result;size_t start=0;
     while(start<target.size()) {
-        auto end=target.find('/',start);if(end==std::string::npos)end=target.size();auto name=target.substr(start,end-start);
+        auto end=target.find('/',start);if(end==forkfs::String::npos)end=target.size();auto name=target.substr(start,end-start);
         if(!name.empty()){
             if(name.size()>255)throw std::system_error(ENAMETOOLONG,std::generic_category(),"symlink component exceeds 255 bytes");
             result.push_back(name);
@@ -271,24 +271,24 @@ std::vector<std::string> target_components(const std::string& target,bool input=
     // Preserve a target's trailing slash requirement during traversal.
     if(target.back()=='/' && !result.empty())result.push_back(".");return result;
 }
-std::string read_symlink_target(const NamespaceView& view,const InodeInfo& inode) {
+forkfs::String read_symlink_target(const NamespaceView& view,const InodeInfo& inode) {
     if(!inode.symlink)throw std::system_error(EINVAL,std::generic_category(),"path is not a symbolic link");
     auto bytes=view.get(content_key(inode.id));
     need(bytes.size()==inode.size,"symlink size mismatch");
-    std::string target(bytes.begin(),bytes.end());
+    forkfs::String target(bytes.begin(),bytes.end());
     target_components(target);
     return target;
 }
-struct Parent {std::string id,name,key;};
-std::string walk(const NamespaceView& journal,const std::vector<std::string>& names,size_t count,
-                 std::vector<std::string>* ancestry=nullptr,bool follow_final=true,Parent* missing=nullptr,
+struct Parent {forkfs::String id,name,key;};
+forkfs::String walk(const NamespaceView& journal,const std::vector<forkfs::String>& names,size_t count,
+                 std::vector<forkfs::String>* ancestry=nullptr,bool follow_final=true,Parent* missing=nullptr,
                  bool* followed_symlink=nullptr,Parent* physical_parent=nullptr,bool posix_errors=false,
                  bool allow_missing_target_slash=false,InodeInfo* resolved_inode=nullptr) {
     const bool track_physical=physical_parent!=nullptr;
-    std::vector<std::string> stack{root(journal)};std::vector<Parent> incoming;if(track_physical)incoming.emplace_back();
-    std::deque<std::string> pending(names.begin(),names.begin()+count);
+    std::vector<forkfs::String> stack{root(journal)};std::vector<Parent> incoming;if(track_physical)incoming.emplace_back();
+    std::deque<forkfs::String> pending(names.begin(),names.begin()+count);
     if(followed_symlink)*followed_symlink=false;
-    unsigned follows=0;size_t expanded=0;std::string id=stack.back();
+    unsigned follows=0;size_t expanded=0;forkfs::String id=stack.back();
     // Reuse the decoded inode while it still describes the top of the path stack.
     std::optional<InodeInfo> current;
     while(!pending.empty()) {
@@ -317,7 +317,7 @@ std::string walk(const NamespaceView& journal,const std::vector<std::string>& na
             if(followed_symlink)*followed_symlink=true;
             if(++follows>40)throw std::system_error(ELOOP,std::generic_category(),"too many symbolic links");
             auto b=journal.get(content_key(child));need(b.size()==n.size,"symlink size mismatch");
-            std::string target(b.begin(),b.end());auto parts=target_components(target);expanded+=target.size();need(expanded<=65536,"symlink expansion limit");
+            forkfs::String target(b.begin(),b.end());auto parts=target_components(target);expanded+=target.size();need(expanded<=65536,"symlink expansion limit");
             if(allow_missing_target_slash && pending.empty() && target.back()=='/' && !parts.empty() && parts.back()==".")parts.pop_back();
             if(target[0]=='/'){stack.resize(1);if(track_physical)incoming.resize(1);current.reset();}
             for(auto i=parts.rbegin();i!=parts.rend();++i)pending.push_front(*i);id=stack.back();
@@ -331,7 +331,7 @@ std::string walk(const NamespaceView& journal,const std::vector<std::string>& na
     if(resolved_inode)*resolved_inode=current?std::move(*current):inode(journal,id);
     return id;
 }
-Parent parent(const NamespaceView& journal,const std::string& path,std::vector<std::string>* ancestry=nullptr,bool allow_trailing=false,bool posix_errors=false) {
+Parent parent(const NamespaceView& journal,const forkfs::String& path,std::vector<forkfs::String>* ancestry=nullptr,bool allow_trailing=false,bool posix_errors=false) {
     auto names=components(path,allow_trailing);
     if(allow_trailing && path.back()=='/' && !names.empty())names.pop_back();
     need(!names.empty(),"cannot modify filesystem root");
@@ -343,13 +343,13 @@ Parent parent(const NamespaceView& journal,const std::string& path,std::vector<s
     }
     return {id,names.back(),entry_key(id,names.back())};
 }
-std::string resolve(const NamespaceView& journal,const std::string& path,bool follow=true,Parent* missing=nullptr,
+forkfs::String resolve(const NamespaceView& journal,const forkfs::String& path,bool follow=true,Parent* missing=nullptr,
                     bool* followed_symlink=nullptr,bool posix_errors=false,InodeInfo* resolved_inode=nullptr) {
     auto names=components(path,true);
     return walk(journal,names,names.size(),nullptr,follow,missing,followed_symlink,nullptr,posix_errors,false,resolved_inode);
 }
-struct PhysicalPath { Parent parent;std::string id;std::vector<std::string> ancestry;bool exists=true; };
-PhysicalPath physical_path(const NamespaceView& journal,const std::string& path,bool allow_missing=false) {
+struct PhysicalPath { Parent parent;forkfs::String id;std::vector<forkfs::String> ancestry;bool exists=true; };
+PhysicalPath physical_path(const NamespaceView& journal,const forkfs::String& path,bool allow_missing=false) {
     auto names=components(path,true);
     if(path.back()=='/' && !names.empty())names.pop_back(); // discard only components()' synthetic dot
     need(!names.empty() && names.back()!="." && names.back()!="..","cannot modify filesystem root or dot entries");
@@ -376,23 +376,23 @@ class FileContent {
     using Changes=Namespace::Changes;
     static constexpr uint64_t chunk_size=file_chunk_bytes;
     InodeInfo& n_;
-    std::function<bool(const std::string&)> contains_;
-    std::function<Bytes(const std::string&)> get_;
-    std::function<std::vector<std::string>(const std::string&)> keys_;
-    std::string inline_,chunks_;
+    std::function<bool(const forkfs::String&)> contains_;
+    std::function<Bytes(const forkfs::String&)> get_;
+    std::function<std::vector<forkfs::String>(const forkfs::String&)> keys_;
+    forkfs::String inline_,chunks_;
     Changes* changes_;
     const NamespaceView* view_=nullptr;
-    bool contains(const std::string& key) const {
+    bool contains(const forkfs::String& key) const {
         if(changes_){auto it=changes_->find(key);if(it!=changes_->end())return bool(it->second);}
         if(changes_)for(const auto& [lower,upper]:changes_->erased)if(lower<=key && key<upper)return false;
         return contains_(key);
     }
-    Bytes get(const std::string& key) const {
+    Bytes get(const forkfs::String& key) const {
         if(changes_){auto it=changes_->find(key);if(it!=changes_->end()){need(bool(it->second),"missing file content");return *it->second;}}
         if(changes_)for(const auto& [lower,upper]:changes_->erased)need(key<lower || key>=upper,"missing file content");
         return get_(key);
     }
-    std::optional<Bytes> read_chunk(const std::string& key) const {
+    std::optional<Bytes> read_chunk(const forkfs::String& key) const {
         if(changes_){
             auto it=changes_->find(key);
             if(it!=changes_->end())return it->second;
@@ -403,10 +403,10 @@ class FileContent {
         if(!contains_(key))return std::nullopt;
         return get_(key);
     }
-    std::string chunk_key(uint64_t index) const {
+    forkfs::String chunk_key(uint64_t index) const {
         return chunks_+chunk_suffix(index);
     }
-    void put_chunk(const std::string& key,Bytes data) {
+    void put_chunk(const forkfs::String& key,Bytes data) {
         while(!data.empty() && data.back()==0)data.pop_back();
         (*changes_)[key]=data.empty()?std::optional<Bytes>{}:std::move(data);
     }
@@ -421,7 +421,7 @@ public:
     FileContent(InodeInfo& n,const NamespaceView& view,Changes* changes=nullptr)
         :n_(n),contains_([&view](const auto& k){return view.contains(k);}),get_([&view](const auto& k){return view.get(k);}),
          keys_([&view](const auto& k){return view.keys(k);}),inline_(content_key(n.id)),chunks_(prefix+"chunk/"+n.id+"/"),changes_(changes),view_(&view) {}
-    FileContent(InodeInfo& n,const Journal& journal,const std::string& pre,Changes* changes=nullptr)
+    FileContent(InodeInfo& n,const Journal& journal,const forkfs::String& pre,Changes* changes=nullptr)
         :n_(n),contains_([&journal](const auto& k){return journal.contains(k);}),get_([&journal](const auto& k){return journal.get(k);}),
          keys_([&journal](const auto& k){return journal.keys(k);}),inline_(pre+"content"),chunks_(pre+"chunk/"),changes_(changes) {}
     uint64_t size() const {return n_.size;}
@@ -439,10 +439,10 @@ public:
         auto index=offset/chunk_size;auto key=chunk_key(index);bool present=contains(key);
         if(present==data)return offset;
         // Seek over metadata leaves, never over hole bytes or payload objects.
-        auto page=[&](const std::string& after,size_t limit){
+        auto page=[&](const forkfs::String& after,size_t limit){
             if(view_)return view_->page(chunks_,after,limit);
             auto keys=keys_(chunks_);auto begin=std::upper_bound(keys.begin(),keys.end(),after);
-            auto end=begin+std::min<size_t>(limit,keys.end()-begin);return std::vector<std::string>(begin,end);
+            auto end=begin+std::min<size_t>(limit,keys.end()-begin);return std::vector<forkfs::String>(begin,end);
         };
         if(data){auto keys=page(key,1);if(!keys.empty()){
                 uint64_t next;need(parse_chunk_suffix(std::string_view(keys[0]).substr(chunks_.size()),next),"invalid file chunk index");
@@ -568,7 +568,7 @@ public:
         }
         return true;
     }
-    std::vector<std::string> records() const {return n_.chunked?keys_(chunks_):std::vector<std::string>{inline_};}
+    std::vector<forkfs::String> records() const {return n_.chunked?keys_(chunks_):std::vector<forkfs::String>{inline_};}
     void verify() const {
         need(n_.size<=Namespace::maximum_file_size,"invalid file size");
         if(!n_.chunked){need(get(inline_).size()==n_.size && n_.size<=Namespace::maximum_io_size,"inode content size mismatch");return;}
@@ -588,34 +588,34 @@ public:
 
 namespace {
 class Xattrs {
-    using Changes=std::map<std::string,std::optional<Bytes>>;
-    std::function<bool(const std::string&)> contains_;
-    std::function<Bytes(const std::string&)> get_;
-    std::function<uint64_t(const std::string&)> size_;
-    std::function<std::vector<std::string>(const std::string&)> keys_;
+    using Changes=std::map<forkfs::String,std::optional<Bytes>>;
+    std::function<bool(const forkfs::String&)> contains_;
+    std::function<Bytes(const forkfs::String&)> get_;
+    std::function<uint64_t(const forkfs::String&)> size_;
+    std::function<std::vector<forkfs::String>(const forkfs::String&)> keys_;
     const NamespaceView* view_=nullptr;
-    std::string prefix_;
+    forkfs::String prefix_;
     Changes* changes_;
 public:
-    Xattrs(const NamespaceView& view,const std::string& id,Changes* changes=nullptr)
+    Xattrs(const NamespaceView& view,const forkfs::String& id,Changes* changes=nullptr)
         :contains_([&view](const auto& key){return view.contains(key);}),get_([&view](const auto& key){return view.get(key);}),size_([&view](const auto& key){return view.value_size(key);}),
          keys_([&view](const auto& key){return view.keys(key);}),view_(&view),prefix_(xattr_prefix(id)),changes_(changes) {}
-    Xattrs(const Journal& journal,const std::string& orphan,Changes* changes=nullptr)
+    Xattrs(const Journal& journal,const forkfs::String& orphan,Changes* changes=nullptr)
         :contains_([&journal](const auto& key){return journal.contains(key);}),get_([&journal](const auto& key){return journal.get(key);}),size_([&journal](const auto& key){return journal.object_size(journal.root_object(key));}),
          keys_([&journal](const auto& key){return journal.keys(key);}),prefix_(orphan+"xattr/"),changes_(changes) {}
-    std::vector<std::string> records() const {return keys_(prefix_);}
-    Bytes get(const std::string& name) const {
+    std::vector<forkfs::String> records() const {return keys_(prefix_);}
+    Bytes get(const forkfs::String& name) const {
         valid_xattr_name(name);auto key=prefix_+name;if(!contains_(key))missing_xattr();auto value=get_(key);
         need(value.size()<=maximum_xattr_bytes,"extended attribute exceeds 262143 bytes");return value;
     }
-    std::vector<std::string> names() const {
-        std::vector<std::string> result;
+    std::vector<forkfs::String> names() const {
+        std::vector<forkfs::String> result;
         uint64_t total=0;
         auto reserve=[&](size_t count) {
             need(count<=Namespace::maximum_xattr_count,"extended attribute count limit reached");
             result.reserve(count);
         };
-        auto add=[&](const std::string& key,uint64_t size) {
+        auto add=[&](const forkfs::String& key,uint64_t size) {
             auto name=key.substr(prefix_.size());
             valid_xattr_name(name);
             need(size<=Namespace::maximum_xattr_storage_bytes-total,"extended attribute storage limit reached");
@@ -633,7 +633,7 @@ public:
         }
         return result;
     }
-    bool edit(const std::string& name,const std::optional<Bytes>& value,Namespace::XattrPolicy policy) {
+    bool edit(const forkfs::String& name,const std::optional<Bytes>& value,Namespace::XattrPolicy policy) {
         valid_xattr_name(name);need(policy==Namespace::XattrPolicy::Upsert || policy==Namespace::XattrPolicy::Create || policy==Namespace::XattrPolicy::Replace,"invalid extended attribute policy");
         auto key=prefix_+name;
         const bool exists=contains_(key);
@@ -655,7 +655,7 @@ public:
             need(exists || count<Namespace::maximum_xattr_count,"extended attribute count limit reached");
         };
         const auto entries=view_?view_->page_references(prefix_,{},Namespace::maximum_xattr_count+1)
-            :std::vector<std::pair<std::string,NamespaceView::ObjectId>>{};
+            :std::vector<std::pair<forkfs::String,NamespaceView::ObjectId>>{};
         if(view_ && entries.size()<=Namespace::maximum_xattr_count) {
             check_count(entries.size());
             for(const auto& [other,id]:entries)if(other!=key)add_size(view_->object_size(id));
@@ -671,11 +671,11 @@ public:
     void verify(bool flag) const {auto values=names();need(flag==!values.empty(),"invalid extended attribute inode flag");for(const auto& name:values)(void)get(name);}
 };
 }
-Namespace::XattrPolicy Namespace::xattr_policy(const std::string& value) {
+Namespace::XattrPolicy Namespace::xattr_policy(const forkfs::String& value) {
     if(value=="upsert")return XattrPolicy::Upsert;if(value=="create")return XattrPolicy::Create;if(value=="replace")return XattrPolicy::Replace;
     throw std::runtime_error("invalid extended attribute policy");
 }
-std::pair<InodeInfo,bool> Namespace::xattr_inode(const NamespaceView& view,const std::string& target,XattrTarget kind) const {
+std::pair<InodeInfo,bool> Namespace::xattr_inode(const NamespaceView& view,const forkfs::String& target,XattrTarget kind) const {
     if(kind!=XattrTarget::Handle) {
         InodeInfo n{};
         if(kind==XattrTarget::Inode) {
@@ -689,17 +689,17 @@ std::pair<InodeInfo,bool> Namespace::xattr_inode(const NamespaceView& view,const
     const auto& info=find_handle(target);bool linked=view.contains(inode_key(info.inode));
     return {linked?inode(view,info.inode):decode_inode(container_.journal_->get(orphan_prefix(view_,info.inode)+"inode"),info.inode,true),linked};
 }
-Bytes Namespace::read_xattr(const std::string& target,const std::string& name,XattrTarget kind) const {
+Bytes Namespace::read_xattr(const forkfs::String& target,const forkfs::String& name,XattrTarget kind) const {
     std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,kind);
     if(!linked)if(auto retained=retained_orphan(*container_.journal_,orphan_prefix(view_,n.id)))return Xattrs(*retained,n.id).get(name);
     return linked?Xattrs(view,n.id).get(name):Xattrs(*container_.journal_,orphan_prefix(view_,n.id)).get(name);
 }
-std::vector<std::string> Namespace::read_xattr_names(const std::string& target,XattrTarget kind) const {
+std::vector<forkfs::String> Namespace::read_xattr_names(const forkfs::String& target,XattrTarget kind) const {
     std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto [n,linked]=xattr_inode(view,target,kind);
     if(!linked)if(auto retained=retained_orphan(*container_.journal_,orphan_prefix(view_,n.id)))return Xattrs(*retained,n.id).names();
     return linked?Xattrs(view,n.id).names():Xattrs(*container_.journal_,orphan_prefix(view_,n.id)).names();
 }
-void Namespace::edit_xattr(const std::string& target,const std::string& name,const std::optional<Bytes>& value,
+void Namespace::edit_xattr(const forkfs::String& target,const forkfs::String& name,const std::optional<Bytes>& value,
                            XattrPolicy policy,XattrTarget kind,InodeInfo* attributes) {
     need(!revision_,"revision view is read-only");
     auto edit=[&](InodeInfo& n,Xattrs attrs) {
@@ -784,7 +784,7 @@ void Namespace::commit_changes(const NamespaceView& view,Changes& changes) {
         need(changes.references.empty(),"cannot publish object references during filesystem initialization");
         for(auto& [key,value]:changes)batch.push_back({key,std::move(value)});
     } else {
-        NamespaceView::Changes delta;std::map<std::string,Bytes> new_objects;
+        NamespaceView::Changes delta;std::map<forkfs::String,Bytes> new_objects;
         // Apply references first; explicit byte mutations and deletions override them.
         for(const auto& [key,id]:changes.references)delta[key]=id;
         const auto allocated=prefix+"allocated/";
@@ -849,10 +849,10 @@ void Namespace::commit_changes(const NamespaceView& view,Changes& changes) {
     journal.transact(journal.sequence(),batch);
 }
 
-void Namespace::commit_orphan_changes(const NamespaceView& retained,const std::string& pre,const InodeInfo& n,Changes& changes) {
+void Namespace::commit_orphan_changes(const NamespaceView& retained,const forkfs::String& pre,const InodeInfo& n,Changes& changes) {
     auto& journal=*container_.journal_;std::vector<Mutation> batch;
     if(!changes.empty()) {
-        NamespaceView::Changes delta;std::map<std::string,Bytes> objects;
+        NamespaceView::Changes delta;std::map<forkfs::String,Bytes> objects;
         for(auto& [key,value]:changes) {
             if(value){auto id=Journal::object_id(*value);delta[key]=id;
                 auto name=history+"object/"+hex_id(id);if(!journal.contains(name))objects.try_emplace(std::move(name),std::move(*value));}
@@ -866,20 +866,20 @@ void Namespace::commit_orphan_changes(const NamespaceView& retained,const std::s
     batch.push_back({pre+"inode",encode(n)});journal.transact(journal.sequence(),batch);
 }
 
-std::string Namespace::diff(const std::string& before,const std::string& after,const std::string& after_path,size_t limit) const {
+forkfs::String Namespace::diff(const forkfs::String& before,const forkfs::String& after,const forkfs::String& after_path,size_t limit) const {
     need(limit>=1 && limit<=64,"invalid diff page limit; expected 1..64");
     if(!after_path.empty())components(after_path);
     valid_view_name(before);valid_view_name(after);
     std::lock_guard lock(container_.mutex_);const auto& journal=*container_.journal_;
     auto before_manifest=revision_manifest(journal,before),after_manifest=revision_manifest(journal,after);
     NamespaceView left(journal,before_manifest),right(journal,after_manifest);
-    auto quote=[](const std::string& value){std::string result="\"";static constexpr char hex[]="0123456789abcdef";for(unsigned char c:value){if(c=='"' || c=='\\')result+='\\';if(c<0x20){result+="\\u00";result+=hex[c>>4];result+=hex[c&15];}else result+=static_cast<char>(c);}return result+'"';};
-    auto type=[&](const std::optional<InodeInfo>& n){return n?quote(n->directory?"directory":n->fifo?"fifo":n->socket?"socket":n->symlink?"symlink":"file"):std::string("null");};
-    auto identity=[&](const std::optional<InodeInfo>& n){return n?quote(n->id):std::string("null");};
+    auto quote=[](const forkfs::String& value){forkfs::String result="\"";static constexpr char hex[]="0123456789abcdef";for(unsigned char c:value){if(c=='"' || c=='\\')result+='\\';if(c<0x20){result+="\\u00";result+=hex[c>>4];result+=hex[c&15];}else result+=static_cast<char>(c);}return result+'"';};
+    auto type=[&](const std::optional<InodeInfo>& n){return n?quote(n->directory?"directory":n->fifo?"fifo":n->socket?"socket":n->symlink?"symlink":"file"):forkfs::String("null");};
+    auto identity=[&](const std::optional<InodeInfo>& n){return n?quote(n->id):forkfs::String("null");};
     auto same_metadata=[](const InodeInfo& a,const InodeInfo& b){return a.id==b.id && a.directory==b.directory && a.symlink==b.symlink && a.fifo==b.fifo && a.socket==b.socket &&
         a.mode==b.mode && a.flags==b.flags && a.links==b.links && a.size==b.size && a.modified_ns==b.modified_ns && a.changed_ns==b.changed_ns && a.accessed_ns==b.accessed_ns && a.birth_ns==b.birth_ns;};
     auto attribute_ids=[](const NamespaceView& view,const std::optional<InodeInfo>& n){
-        std::map<std::string,ObjectId> result;if(n){auto pre=xattr_prefix(n->id);for(const auto& key:view.keys(pre))result.emplace(key.substr(pre.size()),*view.reference(key));}return result;
+        std::map<forkfs::String,ObjectId> result;if(n){auto pre=xattr_prefix(n->id);for(const auto& key:view.keys(pre))result.emplace(key.substr(pre.size()),*view.reference(key));}return result;
     };
     auto same_content=[&](InodeInfo& a,InodeInfo& b){
         if(a.directory || b.directory || a.fifo || b.fifo || a.socket || b.socket)return a.directory==b.directory && a.fifo==b.fifo && a.socket==b.socket;
@@ -907,10 +907,10 @@ std::string Namespace::diff(const std::string& before,const std::string& after,c
         }
         return true;
     };
-    std::vector<std::string> changes;std::string last;bool eof=true;
+    std::vector<forkfs::String> changes;forkfs::String last;bool eof=true;
     if(before_manifest!=after_manifest) {
-        using Pair=std::pair<std::string,std::string>;
-        std::map<std::string,Pair> pending{{"/",{root(left),root(right)}}};std::set<std::string> left_dirs,right_dirs;
+        using Pair=std::pair<forkfs::String,forkfs::String>;
+        std::map<forkfs::String,Pair> pending{{"/",{root(left),root(right)}}};std::set<forkfs::String> left_dirs,right_dirs;
         while(!pending.empty()) {
             auto entry=pending.extract(pending.begin());auto path=std::move(entry.key());auto [a_id,b_id]=std::move(entry.mapped());
             std::optional<InodeInfo> a=a_id.empty()?std::nullopt:std::optional(inode(left,a_id));
@@ -925,7 +925,7 @@ std::string Namespace::diff(const std::string& before,const std::string& after,c
                         ",\"xattrs_changed\":"+(attrs_changed?"true":"false")+",\"metadata_changed\":"+(metadata?"true":"false")+",\"content_changed\":"+(content?"true":"false")+"}");last=path;
                 }
             }
-            auto children=[&](const NamespaceView& view,const std::optional<InodeInfo>& n,std::set<std::string>& visited,bool old){
+            auto children=[&](const NamespaceView& view,const std::optional<InodeInfo>& n,std::set<forkfs::String>& visited,bool old){
                 if(!n || !n->directory)return;
                 need(visited.insert(n->id).second,"directory cycle or hardlink");auto pre=directory_prefix(n->id);
                 for(const auto& key:view.keys(pre)) {
@@ -937,21 +937,21 @@ std::string Namespace::diff(const std::string& before,const std::string& after,c
             children(left,a,left_dirs,true);children(right,b,right_dirs,false);
         }
     }
-    std::string result="{\"before_revision_id\":"+quote(hex_id(journal.root_object(history+"revision/"+before)))+
+    forkfs::String result="{\"before_revision_id\":"+quote(hex_id(journal.root_object(history+"revision/"+before)))+
         ",\"after_revision_id\":"+quote(hex_id(journal.root_object(history+"revision/"+after)))+",\"volume_name_changed\":"+(read_volume_name(left)!=read_volume_name(right)?"true":"false")+
         ",\"before_volume_name\":"+quote(read_volume_name(left))+",\"after_volume_name\":"+quote(read_volume_name(right))+",\"changes\":[";
     for(size_t i=0;i<changes.size();++i){if(i)result+=',';result+=changes[i];}
     return result+"],\"next_after\":"+quote(eof?"":last)+",\"eof\":"+(eof?"true":"false")+"}\n";
 }
 
-std::string Namespace::revision_history(const std::string& tip,const std::string& after_id,size_t limit) const {
+forkfs::String Namespace::revision_history(const forkfs::String& tip,const forkfs::String& after_id,size_t limit) const {
     valid_view_name(tip);need(limit>=1 && limit<=64,"invalid history page limit; expected 1..64");
     need(after_id.empty() || (after_id.size()==64 && std::all_of(after_id.begin(),after_id.end(),[](char c){
         return (c>='0' && c<='9') || (c>='a' && c<='f');})),"invalid history cursor");
     std::lock_guard lock(container_.mutex_);const auto& journal=*container_.journal_;
     auto tip_id=journal.root_object(history+"revision/"+tip),current=tip_id;
     std::set<ObjectId> visited;
-    bool found=after_id.empty(),eof=true;std::vector<std::string> entries;std::string last;
+    bool found=after_id.empty(),eof=true;std::vector<forkfs::String> entries;forkfs::String last;
     while(current!=ObjectId{}) {
         need(visited.insert(current).second,"invalid revision ancestry cycle");
         auto descriptor=journal.get_object(current);
@@ -963,16 +963,16 @@ std::string Namespace::revision_history(const std::string& tip,const std::string
         if(!found){if(id==after_id)found=true;current=parent;continue;}
         if(entries.size()==limit){eof=false;break;}
         entries.push_back("{\"revision_id\":\""+id+"\",\"parent_revision_id\":"+(parent==ObjectId{}?"null":"\""+hex_id(parent)+"\"")+
-            ",\"manifest_id\":\""+hex_id(manifest)+"\",\"captured_sequence\":"+std::to_string(sequence)+"}");
+            ",\"manifest_id\":\""+hex_id(manifest)+"\",\"captured_sequence\":"+forkfs::to_string(sequence)+"}");
         last=id;current=parent;
     }
     need(found,"invalid history cursor; revision is not in tip ancestry");
-    std::string result="{\"tip_revision_id\":\""+hex_id(tip_id)+"\",\"entries\":[";
+    forkfs::String result="{\"tip_revision_id\":\""+hex_id(tip_id)+"\",\"entries\":[";
     for(size_t i=0;i<entries.size();++i){if(i)result+=',';result+=entries[i];}
     return result+"],\"next_after\":\""+(eof?"":last)+"\",\"eof\":"+(eof?"true":"false")+"}\n";
 }
 
-ObjectId Namespace::prepare_snapshot_locked(const NamespaceView& view,const std::string& name,std::vector<Mutation>& batch) {
+ObjectId Namespace::prepare_snapshot_locked(const NamespaceView& view,const forkfs::String& name,std::vector<Mutation>& batch) {
     auto& j=*container_.journal_;
     need(!j.contains(history+"revision/"+name),"revision name already exists");
     root(view);
@@ -1000,12 +1000,12 @@ ObjectId Namespace::prepare_snapshot_locked(const NamespaceView& view,const std:
     batch.push_back({base,Bytes(revision_id.begin(),revision_id.end())});
     return revision_id;
 }
-std::string Namespace::snapshot(const std::string& name) {
+forkfs::String Namespace::snapshot(const forkfs::String& name) {
     valid_view_name(name);need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;NamespaceView view(j,view_,false);std::vector<Mutation> batch;
     auto id=prepare_snapshot_locked(view,name,batch);j.transact(j.sequence(),batch,true);return hex_id(id);
 }
-std::string Namespace::restore(const std::string& revision,const std::string& safety_revision) {
+forkfs::String Namespace::restore(const forkfs::String& revision,const forkfs::String& safety_revision) {
     valid_view_name(revision);valid_view_name(safety_revision);need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;
     for(const auto& [owner,count]:container_.open_counts_)
@@ -1021,7 +1021,7 @@ std::string Namespace::restore(const std::string& revision,const std::string& sa
     j.transact(j.sequence(),batch,true);container_.compaction_cv_.notify_all();
     return "{\"safety_revision_id\":\""+hex_id(safety_id)+"\",\"target_revision_id\":\""+hex_id(target_id)+"\",\"restored_manifest_id\":\""+hex_id(manifest)+"\"}\n";
 }
-void Namespace::fork(const std::string& revision,const std::string& world) {
+void Namespace::fork(const forkfs::String& revision,const forkfs::String& world) {
     valid_view_name(revision);valid_view_name(world);need(world!="main","main World already exists");
     need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;
@@ -1038,26 +1038,26 @@ void Namespace::require_offline_locked() const {
 }
 namespace {
 struct WorldRoots {
-    std::string head_key;
-    std::string base_key;
+    forkfs::String head_key;
+    forkfs::String base_key;
     ObjectId manifest;
     ObjectId base;
 
-    std::string describe(const std::string& name) const {
+    forkfs::String describe(const forkfs::String& name) const {
         return "{\"world\":\"" + name + "\",\"manifest_id\":\"" + hex_id(manifest)
             + "\",\"base_revision_id\":\"" + hex_id(base) + "\"";
     }
 
-    std::string token(const Journal& journal, const std::string& repository,
-                      const std::string& name) const {
+    forkfs::String token(const Journal& journal, const forkfs::String& repository,
+                      const forkfs::String& name) const {
         // The sequence distinguishes a recreated name even with identical roots.
         const auto fields = "FFDISCARD01/" + repository + "/" + name + "/"
-            + std::to_string(journal.sequence()) + "/" + hex_id(manifest) + "/" + hex_id(base);
+            + forkfs::to_string(journal.sequence()) + "/" + hex_id(manifest) + "/" + hex_id(base);
         return hex_id(Journal::object_id(Bytes(fields.begin(), fields.end())));
     }
 };
 
-WorldRoots world_roots(const Journal& journal, const std::string& name) {
+WorldRoots world_roots(const Journal& journal, const forkfs::String& name) {
     WorldRoots roots{history + "world/" + name, history + "base/" + name, {}, {}};
     const bool has_head = journal.contains(roots.head_key);
     const bool has_base = journal.contains(roots.base_key);
@@ -1072,7 +1072,7 @@ WorldRoots world_roots(const Journal& journal, const std::string& name) {
     return roots;
 }
 
-void validate_discard_name(const std::string& name) {
+void validate_discard_name(const forkfs::String& name) {
     valid_view_name(name);
     if (name == "main") {
         throw std::system_error(EPERM, std::generic_category(), "cannot drop main World");
@@ -1080,7 +1080,7 @@ void validate_discard_name(const std::string& name) {
 }
 }
 
-std::string Namespace::discard_plan(const std::string& name) const {
+forkfs::String Namespace::discard_plan(const forkfs::String& name) const {
     validate_discard_name(name);
     std::lock_guard lock(container_.mutex_);
     const auto& journal = *container_.journal_;
@@ -1091,8 +1091,8 @@ std::string Namespace::discard_plan(const std::string& name) const {
         + roots.token(journal, container_.id_, name) + "\"}\n";
 }
 
-std::string Namespace::drop_world(const std::string& name,
-                                  const std::optional<std::string>& expected_token) {
+forkfs::String Namespace::drop_world(const forkfs::String& name,
+                                  const std::optional<forkfs::String>& expected_token) {
     validate_discard_name(name);
     std::lock_guard lock(container_.mutex_);
     auto& journal = *container_.journal_;
@@ -1116,7 +1116,7 @@ std::string Namespace::drop_world(const std::string& name,
     return result;
 }
 
-std::string Namespace::forget_revision_plan(const std::string& name) const {
+forkfs::String Namespace::forget_revision_plan(const forkfs::String& name) const {
     valid_view_name(name);
     std::lock_guard lock(container_.mutex_);
     const auto& j=*container_.journal_;
@@ -1125,12 +1125,12 @@ std::string Namespace::forget_revision_plan(const std::string& name) const {
     auto key=history+"revision/"+name;
     if(!j.contains(key))throw std::system_error(ENOENT,std::generic_category(),"revision does not exist");
     auto id=j.root_object(key);
-    const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+std::to_string(j.sequence())+"/"+hex_id(id);
+    const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+forkfs::to_string(j.sequence())+"/"+hex_id(id);
     auto token=hex_id(Journal::object_id(Bytes(fields.begin(),fields.end())));
     return "{\"revision\":\""+name+"\",\"revision_id\":\""+hex_id(id)+"\",\"token\":\""+token+"\"}\n";
 }
-std::string Namespace::forget_revision(const std::string& name,
-                                       const std::optional<std::string>& expected_token) {
+forkfs::String Namespace::forget_revision(const forkfs::String& name,
+                                       const std::optional<forkfs::String>& expected_token) {
     valid_view_name(name);
     std::lock_guard lock(container_.mutex_);
     auto& j=*container_.journal_;
@@ -1153,7 +1153,7 @@ std::string Namespace::forget_revision(const std::string& name,
     }
     auto id=j.root_object(key);
     if(expected_token) {
-        const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+std::to_string(j.sequence())+"/"+hex_id(id);
+        const auto fields="FFFORGET01/"+container_.id_+"/"+name+"/"+forkfs::to_string(j.sequence())+"/"+hex_id(id);
         auto current_token=hex_id(Journal::object_id(Bytes(fields.begin(),fields.end())));
         if(*expected_token!=current_token) {
             throw std::system_error(ESTALE,std::generic_category(),"forget-revision plan is stale");
@@ -1164,14 +1164,14 @@ std::string Namespace::forget_revision(const std::string& name,
     j.transact(j.sequence(),{{key,std::nullopt}},true);
     return "{\"revision\":\""+name+"\",\"revision_id\":\""+hex_id(id)+"\",\"collected_objects\":0}\n";
 }
-std::vector<std::string> Namespace::worlds() const {
-    std::lock_guard lock(container_.mutex_);const auto& j=*container_.journal_;std::vector<std::string> result;
+std::vector<forkfs::String> Namespace::worlds() const {
+    std::lock_guard lock(container_.mutex_);const auto& j=*container_.journal_;std::vector<forkfs::String> result;
     if(j.contains(root_key))result.push_back("main");auto p=history+"world/";
     for(const auto& key:j.keys(p)){auto name=key.substr(p.size());valid_view_name(name);if(name!="main")result.push_back(name);}
     return result;
 }
-std::vector<std::string> Namespace::revisions() const {
-    std::lock_guard lock(container_.mutex_);const auto& j=*container_.journal_;std::vector<std::string> result;
+std::vector<forkfs::String> Namespace::revisions() const {
+    std::lock_guard lock(container_.mutex_);const auto& j=*container_.journal_;std::vector<forkfs::String> result;
     auto p=history+"revision/";
     for(const auto& key:j.keys(p)){auto name=key.substr(p.size());valid_view_name(name);result.push_back(name);}
     return result;
@@ -1203,16 +1203,16 @@ void Namespace::initialize() {
         changes[root_key]=id_bytes(id);changes[inode_key(id)]=encode(n);changes[allocated_key(id)]=Bytes{};
     });
 }
-std::string Namespace::volume_name() const {
+forkfs::String Namespace::volume_name() const {
     std::lock_guard lock(container_.mutex_);NamespaceView view(*container_.journal_,view_,revision_);root(view);return read_volume_name(view);
 }
-void Namespace::set_volume_name(const std::string& name) {
+void Namespace::set_volume_name(const forkfs::String& name) {
     if(revision_)throw std::system_error(EROFS,std::generic_category(),"revision view is read-only");
     valid_volume_name(name);
     update([&](const NamespaceView& view,Changes& changes){root(view);if(read_volume_name(view)==name)return;
         changes[volume_name_key]=name=="ForkFS"?std::optional<Bytes>{}:Bytes(name.begin(),name.end());});
 }
-InodeInfo Namespace::stage_directory(const NamespaceView& view,InodeInfo& parent,const std::string& key,
+InodeInfo Namespace::stage_directory(const NamespaceView& view,InodeInfo& parent,const forkfs::String& key,
                                     uint32_t mode,Changes& changes) {
     auto id=new_id(view);
     auto child=created({id,true,mode,2,0,now(),now()});
@@ -1226,7 +1226,7 @@ InodeInfo Namespace::stage_directory(const NamespaceView& view,InodeInfo& parent
     changes[allocated_key(id)]=Bytes{};
     return child;
 }
-void Namespace::mkdir(const std::string& path,uint32_t mode) {
+void Namespace::mkdir(const forkfs::String& path,uint32_t mode) {
     need(mode<=supported_mode_bits,"invalid creation mode");
     update([&](const NamespaceView& j,Changes& c) {
         auto names=components(path,true);
@@ -1267,12 +1267,12 @@ void Namespace::mkdir(const std::string& path,uint32_t mode) {
     });
 }
 std::pair<InodeInfo,InodeInfo> Namespace::mkdir_inode(
-    const std::string& parent_id,const std::string& name,uint64_t mode) {
+    const forkfs::String& parent_id,const forkfs::String& name,uint64_t mode) {
     need(valid_id(parent_id),"invalid inode identity");
     validate_mount_child_name(name);
     need(mode<=supported_mode_bits,"unsupported mode bits");
     InodeInfo parent_info{},child{};
-    std::string path;
+    forkfs::String path;
     update([&](const NamespaceView& view,Changes& changes) {
         path=path_for_inode_locked(view,parent_id,&parent_info);
         need(parent_info.directory,"parent is not a directory");
@@ -1285,7 +1285,7 @@ std::pair<InodeInfo,InodeInfo> Namespace::mkdir_inode(
     remember_path(child.id,path);
     return {std::move(child),std::move(parent_info)};
 }
-void Namespace::mkfifo(const std::string& path,uint32_t mode) {
+void Namespace::mkfifo(const forkfs::String& path,uint32_t mode) {
     need(mode<=supported_mode_bits,"invalid creation mode");
     update([&](const NamespaceView& j,Changes& c) {
         auto p=parent(j,path);need(!j.contains(p.key),"path already exists");
@@ -1294,7 +1294,7 @@ void Namespace::mkfifo(const std::string& path,uint32_t mode) {
         c[p.key]=id_bytes(id);c[inode_key(id)]=encode(n);c[content_key(id)]=Bytes{};c[allocated_key(id)]=Bytes{};c[inode_key(p.id)]=encode(pn);
     });
 }
-void Namespace::mksocket(const std::string& path,uint32_t mode) {
+void Namespace::mksocket(const forkfs::String& path,uint32_t mode) {
     need(mode<=supported_mode_bits,"invalid creation mode");
     update([&](const NamespaceView& j,Changes& c) {
         auto p=parent(j,path);need(!j.contains(p.key),"path already exists");
@@ -1303,7 +1303,7 @@ void Namespace::mksocket(const std::string& path,uint32_t mode) {
         c[p.key]=id_bytes(id);c[inode_key(id)]=encode(n);c[content_key(id)]=Bytes{};c[allocated_key(id)]=Bytes{};c[inode_key(p.id)]=encode(pn);
     });
 }
-void Namespace::write(const std::string& path,const Bytes& value) {
+void Namespace::write(const forkfs::String& path,const Bytes& value) {
     need(value.size()<=256*1024,"file I/O exceeds 256 KiB");
     update([&](const NamespaceView& j,Changes& c) {
         auto p=parent(j,path);bool exists=j.contains(p.key);auto id=exists?decode_id(j.get(p.key)):new_id(j);
@@ -1317,7 +1317,7 @@ void Namespace::write(const std::string& path,const Bytes& value) {
         if(!exists){auto pn=inode(j,p.id);mutable_inode(pn);touch(pn);c[inode_key(p.id)]=encode(pn);c[p.key]=id_bytes(id);c[allocated_key(id)]=Bytes{};}
     });
 }
-void Namespace::clone_file(const std::string& source,const std::string& target) {
+void Namespace::clone_file(const forkfs::String& source,const forkfs::String& target) {
     update([&](const NamespaceView& view,Changes& changes) {
         auto source_id=resolve(view,source);
         auto original=inode(view,source_id);
@@ -1336,7 +1336,7 @@ void Namespace::clone_file(const std::string& source,const std::string& target) 
         changes[allocated_key(id)]=Bytes{};
         changes[destination.key]=id_bytes(id);
 
-        auto reference=[&](const std::string& from,const std::string& to) {
+        auto reference=[&](const forkfs::String& from,const forkfs::String& to) {
             auto object=view.reference(from);
             need(object.has_value(),"clone source object disappeared");
             changes.references[to]=*object;
@@ -1356,7 +1356,7 @@ void Namespace::clone_file(const std::string& source,const std::string& target) 
         changes[inode_key(destination.id)]=encode(parent_inode);
     });
 }
-void Namespace::replace_file(const std::string& path,const Bytes& value) {
+void Namespace::replace_file(const forkfs::String& path,const Bytes& value) {
     need(value.size()<=256*1024,"file I/O exceeds 256 KiB");
     update([&](const NamespaceView& view,Changes& changes) {
         auto p=parent(view,path);mutable_inode(inode(view,p.id));uint32_t mode=0644;
@@ -1371,8 +1371,8 @@ void Namespace::replace_file(const std::string& path,const Bytes& value) {
         changes[p.key]=id_bytes(id);changes[inode_key(p.id)]=encode(pn);
     });
 }
-Bytes Namespace::read(const std::string& path) const {return read_at(path,0,UINT64_MAX);}
-void Namespace::edit_content(const std::string& path,const std::function<bool(FileContent&)>& edit) {
+Bytes Namespace::read(const forkfs::String& path) const {return read_at(path,0,UINT64_MAX);}
+void Namespace::edit_content(const forkfs::String& path,const std::function<bool(FileContent&)>& edit) {
     update([&](const NamespaceView& view,Changes& changes) {
         auto id=resolve(view,path,true,nullptr,nullptr,true);
         auto n=inode(view,id);
@@ -1386,33 +1386,33 @@ void Namespace::edit_content(const std::string& path,const std::function<bool(Fi
         touch(n);changes[inode_key(id)]=encode(n);
     });
 }
-void Namespace::write_at(const std::string& path,uint64_t offset,const Bytes& value) {
+void Namespace::write_at(const forkfs::String& path,uint64_t offset,const Bytes& value) {
     need(offset<=INT64_MAX,"file offset exceeds signed 64-bit range");
     edit_content(path,[&](FileContent& data){return data.write(offset,value);});
 }
-uint64_t Namespace::append(const std::string& path,const Bytes& value) {
+uint64_t Namespace::append(const forkfs::String& path,const Bytes& value) {
     uint64_t offset=0;edit_content(path,[&](FileContent& data){offset=data.size();return data.write(offset,value);});return offset;
 }
-void Namespace::truncate(const std::string& path,uint64_t size) {
+void Namespace::truncate(const forkfs::String& path,uint64_t size) {
     if(size>maximum_file_size)throw std::system_error(EFBIG,std::generic_category(),"file exceeds 1 TiB");
     edit_content(path,[&](FileContent& data){return data.resize(size);});
 }
-void Namespace::punch_hole(const std::string& path,uint64_t offset,uint64_t length) {
+void Namespace::punch_hole(const forkfs::String& path,uint64_t offset,uint64_t length) {
     need(offset<=INT64_MAX && length<=INT64_MAX,"invalid hole punch range");
     edit_content(path,[&](FileContent& data){return data.punch(offset,length);});
 }
-Bytes Namespace::read_at(const std::string& path,uint64_t offset,uint64_t count) const {
+Bytes Namespace::read_at(const forkfs::String& path,uint64_t offset,uint64_t count) const {
     need(offset<=INT64_MAX,"file offset exceeds signed 64-bit range");
     std::lock_guard lock(container_.mutex_);auto view=read_view_locked();auto n=inode(view,resolve(view,path,true,nullptr,nullptr,true));
     if(n.fifo||n.socket)throw std::system_error(ENOTSUP,std::generic_category(),"special inode has no byte stream");
     if(n.directory)throw std::system_error(EISDIR,std::generic_category(),"cannot read a directory");
     return FileContent(n,view).read(offset,count);
 }
-uint64_t Namespace::seek_region(const std::string& path,uint64_t offset,bool data) const {
+uint64_t Namespace::seek_region(const forkfs::String& path,uint64_t offset,bool data) const {
     std::lock_guard lock(container_.mutex_);NamespaceView view(*container_.journal_,view_,revision_);
     auto n=inode(view,resolve(view,path));if(n.fifo||n.socket)throw std::system_error(ESPIPE,std::generic_category(),"special inode is not seekable");return FileContent(n,view).seek_region(offset,data);
 }
-uint64_t Namespace::handle_seek_region(const std::string& token,uint64_t offset,bool data) const {
+uint64_t Namespace::handle_seek_region(const forkfs::String& token,uint64_t offset,bool data) const {
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);const auto& j=*container_.journal_;
     NamespaceView view(j,view_,revision_);
     if(view.contains(inode_key(info.inode))){auto n=inode(view,info.inode);if(n.directory)throw std::system_error(ENOTSUP,std::generic_category(),"directory metadata handles do not support seek regions");if(n.fifo||n.socket)throw std::system_error(ESPIPE,std::generic_category(),"special inode is not seekable");return FileContent(n,view).seek_region(offset,data);}
@@ -1421,15 +1421,15 @@ uint64_t Namespace::handle_seek_region(const std::string& token,uint64_t offset,
     if(auto retained=retained_orphan(j,pre))return FileContent(n,*retained).seek_region(offset,data);
     return FileContent(n,j,pre).seek_region(offset,data);
 }
-std::vector<std::string> Namespace::list(const std::string& path) const {
+std::vector<forkfs::String> Namespace::list(const forkfs::String& path) const {
     std::lock_guard lock(container_.mutex_);auto j=read_view_locked();
     InodeInfo directory{};
     resolve(j,path,true,nullptr,nullptr,true,&directory);
     if(!directory.directory)throw std::system_error(ENOTDIR,std::generic_category(),"path is not a directory");
-    auto pre=directory_prefix(directory.id);std::vector<std::string> result;
+    auto pre=directory_prefix(directory.id);std::vector<forkfs::String> result;
     for(const auto& key:j.keys(pre))result.push_back(key.substr(pre.size()));return result;
 }
-Namespace::DirectoryCursor Namespace::open_directory(const std::string& path) const {
+Namespace::DirectoryCursor Namespace::open_directory(const forkfs::String& path) const {
     std::lock_guard lock(container_.mutex_);
     need(container_.journal_->is_leveldb(),"directory cursors require LevelDB");
     auto view=read_view_locked();
@@ -1437,7 +1437,7 @@ Namespace::DirectoryCursor Namespace::open_directory(const std::string& path) co
     resolve(view,path,true,nullptr,nullptr,true,&directory);
     return pin_directory_locked(view,directory);
 }
-Namespace::DirectoryCursor Namespace::open_directory_inode(const std::string& id) const {
+Namespace::DirectoryCursor Namespace::open_directory_inode(const forkfs::String& id) const {
     need(valid_id(id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
     need(container_.journal_->is_leveldb(),"directory cursors require LevelDB");
@@ -1472,7 +1472,7 @@ Namespace::DirectoryPage Namespace::read_directory(DirectoryCursor& cursor,size_
     const auto& journal=*container_.journal_;
     NamespaceView snapshot(journal,cursor.manifest_,container_.metadata_node_cache_.get());
     DirectoryPage page{};
-    std::string last_key;
+    forkfs::String last_key;
     if(attributes){
         auto references=snapshot.page_references(cursor.prefix_,cursor.after_,limit+1);
         const auto count=std::min(limit,references.size());
@@ -1504,13 +1504,13 @@ void Namespace::rewind_directory(DirectoryCursor& cursor) const {
     std::lock_guard lock(container_.mutex_);need(cursor.lifetime_.lock()==container_.lifetime_ && cursor.view_==view_ && cursor.revision_==revision_,"directory cursor belongs to another repository/view");
     cursor.after_.clear();cursor.done_=cursor.manifest_==ObjectId{};
 }
-InodeInfo Namespace::stat(const std::string& path) const {
+InodeInfo Namespace::stat(const forkfs::String& path) const {
     return stat_path(path,true);
 }
 NamespaceView Namespace::read_view_locked() const {
     return NamespaceView(*container_.journal_,view_,revision_,true,container_.metadata_node_cache_.get());
 }
-InodeInfo Namespace::stat_path(const std::string& path,bool follow_final) const {
+InodeInfo Namespace::stat_path(const forkfs::String& path,bool follow_final) const {
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
     InodeInfo result{};
@@ -1543,13 +1543,13 @@ void apply_attributes(InodeInfo& n,const Namespace::Attributes& a) {
     if(a.accessed_ns)n.accessed_ns=*a.accessed_ns;if(a.birth_ns)n.birth_ns=*a.birth_ns;
 }
 }
-void Namespace::set_attributes(const std::string& path,const Attributes& a) {
+void Namespace::set_attributes(const forkfs::String& path,const Attributes& a) {
     set_path_attributes(path,a,true);
 }
-void Namespace::set_link_attributes(const std::string& path,const Attributes& a) {
+void Namespace::set_link_attributes(const forkfs::String& path,const Attributes& a) {
     set_path_attributes(path,a,false);
 }
-void Namespace::set_path_attributes(const std::string& path,const Attributes& a,bool follow_final) {
+void Namespace::set_path_attributes(const forkfs::String& path,const Attributes& a,bool follow_final) {
     valid_attributes(a);
     update([&](const NamespaceView& view,Changes& changes) {
         auto id=resolve(view,path,follow_final,nullptr,nullptr,true);auto n=inode(view,id);if(n.fifo && a.size)throw std::system_error(EINVAL,std::generic_category(),"FIFO size is fixed at zero");mutable_attributes(n,a);if(n.socket && a.size)throw std::system_error(EINVAL,std::generic_category(),"socket size is fixed at zero");
@@ -1562,7 +1562,7 @@ void Namespace::set_path_attributes(const std::string& path,const Attributes& a,
         apply_attributes(n,a);changes[inode_key(id)]=encode(n);
     });
 }
-void Namespace::handle_set_attributes(const std::string& token,const Attributes& a) {
+void Namespace::handle_set_attributes(const forkfs::String& token,const Attributes& a) {
     valid_attributes(a);need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);
     NamespaceView view(*container_.journal_,view_,revision_);bool linked=view.contains(inode_key(info.inode));
@@ -1582,10 +1582,10 @@ void Namespace::handle_set_attributes(const std::string& token,const Attributes&
     if(retained){apply_attributes(n,a);commit_orphan_changes(*retained,pre,n,changes);return;}
     apply_attributes(n,a);changes[key]=encode(n);commit_changes(view,changes);
 }
-InodeInfo Namespace::lstat(const std::string& path) const {
+InodeInfo Namespace::lstat(const forkfs::String& path) const {
     return stat_path(path,false);
 }
-void Namespace::symlink(const std::string& target,const std::string& path) {
+void Namespace::symlink(const forkfs::String& target,const forkfs::String& path) {
     target_components(target,true);
     update([&](const NamespaceView& view,Changes& c) {
         auto p=parent(view,path,nullptr,false,true);mutable_inode(inode(view,p.id));
@@ -1596,14 +1596,14 @@ void Namespace::symlink(const std::string& target,const std::string& path) {
         c[p.key]=id_bytes(id);c[inode_key(p.id)]=encode(pn);
     });
 }
-std::string Namespace::readlink(const std::string& path) const {
+forkfs::String Namespace::readlink(const forkfs::String& path) const {
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
     InodeInfo link{};
     resolve(view,path,false,nullptr,nullptr,true,&link);
     return read_symlink_target(view,link);
 }
-std::string Namespace::readlink_inode(const std::string& id,InodeInfo* attributes) const {
+forkfs::String Namespace::readlink_inode(const forkfs::String& id,InodeInfo* attributes) const {
     need(valid_id(id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
@@ -1616,7 +1616,7 @@ std::string Namespace::readlink_inode(const std::string& id,InodeInfo* attribute
     }
     return target;
 }
-void Namespace::link(const std::string& source,const std::string& target) {
+void Namespace::link(const forkfs::String& source,const forkfs::String& target) {
     update([&](const NamespaceView& j,Changes& c) {
         auto id=resolve(j,source,false,nullptr,nullptr,true);auto n=inode(j,id);mutable_metadata(n);
         if(n.directory)throw std::system_error(EPERM,std::generic_category(),"directory hard links are forbidden");
@@ -1662,10 +1662,10 @@ void Namespace::retire(const NamespaceView& j,Changes& c,const InodeInfo& n) {
         for(const auto& key:records){auto suffix=n.chunked?"chunk/"+key.substr(chunks.size()):"content";c[pre+suffix]=j.get(key);}
     }
 }
-void Namespace::remove(const std::string& path,bool directory) {
+void Namespace::remove(const forkfs::String& path,bool directory) {
     update([&](const NamespaceView& j,Changes& c) {
         const bool trailing=!path.empty() && path.back()=='/';
-        Parent p;std::string id;
+        Parent p;forkfs::String id;
         if(trailing) {auto resolved=physical_path(j,path);p=std::move(resolved.parent);id=std::move(resolved.id);}
         else {p=parent(j,path,nullptr,false,true);if(!j.contains(p.key))throw std::system_error(ENOENT,std::generic_category(),"path not found");id=decode_id(j.get(p.key));}
         auto n=inode(j,id),pn=inode(j,p.id);mutable_metadata(n);mutable_metadata(pn);
@@ -1689,24 +1689,24 @@ void Namespace::remove(const std::string& path,bool directory) {
         touch(pn);c[inode_key(p.id)]=encode(pn);
     });
 }
-void Namespace::rename(const std::string& source,const std::string& target) {
+void Namespace::rename(const forkfs::String& source,const forkfs::String& target) {
     rename_impl(source,target,false);
 }
-void Namespace::rename_exclusive(const std::string& source,const std::string& target) {
+void Namespace::rename_exclusive(const forkfs::String& source,const forkfs::String& target) {
     rename_impl(source,target,true);
 }
-void Namespace::rename_impl(const std::string& source,const std::string& target,bool exclusive) {
+void Namespace::rename_impl(const forkfs::String& source,const forkfs::String& target,bool exclusive) {
     update([&](const NamespaceView& j,Changes& c) {
         const bool source_trailing=!source.empty() && source.back()=='/';
         const bool target_trailing=!target.empty() && target.back()=='/';
-        Parent src;std::string id;
+        Parent src;forkfs::String id;
         if(source_trailing) {auto resolved=physical_path(j,source);src=std::move(resolved.parent);id=std::move(resolved.id);}
         else {src=parent(j,source,nullptr,false,source_trailing||target_trailing);if(!j.contains(src.key)) {
                 if(source_trailing||target_trailing)throw std::system_error(ENOENT,std::generic_category(),"source not found");
                 need(false,"source not found");
             }id=decode_id(j.get(src.key));}
         auto n=inode(j,id);
-        Parent dst;std::vector<std::string> ancestry;std::string target_id;bool target_exists;
+        Parent dst;std::vector<forkfs::String> ancestry;forkfs::String target_id;bool target_exists;
         if(target_trailing) {
             auto resolved=physical_path(j,target,true);dst=std::move(resolved.parent);ancestry=std::move(resolved.ancestry);
             target_exists=resolved.exists;target_id=std::move(resolved.id);
@@ -1716,7 +1716,7 @@ void Namespace::rename_impl(const std::string& source,const std::string& target,
         if(target_trailing && !target_exists && !n.directory)throw std::system_error(ENOENT,std::generic_category(),"directory target does not exist");
         if(src.key==dst.key)return;
         if(n.directory)need(std::find(ancestry.begin(),ancestry.end(),id)==ancestry.end(),"cannot move directory into itself");
-        std::map<std::string,InodeInfo> parents;parents.emplace(src.id,inode(j,src.id));parents.emplace(dst.id,inode(j,dst.id));
+        std::map<forkfs::String,InodeInfo> parents;parents.emplace(src.id,inode(j,src.id));parents.emplace(dst.id,inode(j,dst.id));
         if(target_exists) {
             auto replaced=target_id;if(replaced==id)return;
             non_append_inode(inode(j,dst.id));auto other=inode(j,replaced);mutable_metadata(other);
@@ -1732,9 +1732,9 @@ void Namespace::rename_impl(const std::string& source,const std::string& target,
         for(auto& [parent_id,pn]:parents){touch(pn);c[inode_key(parent_id)]=encode(pn);}
     });
 }
-void Namespace::exchange(const std::string& source,const std::string& target) {
+void Namespace::exchange(const forkfs::String& source,const forkfs::String& target) {
     update([&](const NamespaceView& j,Changes& c) {
-        std::vector<std::string> source_ancestry,target_ancestry;
+        std::vector<forkfs::String> source_ancestry,target_ancestry;
         auto src=parent(j,source,&source_ancestry);need(j.contains(src.key),"source not found");auto source_id=decode_id(j.get(src.key));auto source_inode=inode(j,source_id);
         auto dst=parent(j,target,&target_ancestry);need(j.contains(dst.key),"target not found");auto target_id=decode_id(j.get(dst.key));auto target_inode=inode(j,target_id);
         mutable_metadata(source_inode);mutable_metadata(target_inode);
@@ -1763,15 +1763,15 @@ void Namespace::verify() const {
 }
 namespace {
 void verify_namespace(const NamespaceView& j) {
-    auto root_id=root(j);need(inode(j,root_id).directory,"root inode is not a directory");std::set<std::string> expected;std::map<std::string,uint64_t> references;
-    std::set<std::string> directories;expected.insert(root_key);
+    auto root_id=root(j);need(inode(j,root_id).directory,"root inode is not a directory");std::set<forkfs::String> expected;std::map<forkfs::String,uint64_t> references;
+    std::set<forkfs::String> directories;expected.insert(root_key);
     if(j.contains(volume_name_key)){(void)read_volume_name(j);expected.insert(volume_name_key);}
-    std::function<void(const std::string&)> visit=[&](const std::string& id) {
+    std::function<void(const forkfs::String&)> visit=[&](const forkfs::String& id) {
         auto n=inode(j,id);expected.insert(inode_key(id));
         Xattrs attributes(j,id);attributes.verify(n.xattrs);for(const auto& key:attributes.records())expected.insert(key);
         need(j.contains(allocated_key(id)) && j.get(allocated_key(id)).empty(),"inode missing allocation record");
         if(!n.directory){FileContent content(n,j);content.verify();if(n.fifo||n.socket)need(!n.chunked && n.size==0 && j.contains(content_key(id)) && j.get(content_key(id)).empty(),"invalid special inode content marker");
-            if(n.symlink){auto data=j.get(content_key(id));target_components(std::string(data.begin(),data.end()));}
+            if(n.symlink){auto data=j.get(content_key(id));target_components(forkfs::String(data.begin(),data.end()));}
             for(const auto& key:content.records())expected.insert(key);return;}
         need(directories.insert(id).second,"directory cycle or hardlink");uint64_t subdirs=0;
         auto pre=directory_prefix(id);
@@ -1798,7 +1798,7 @@ void Namespace::verify_locked() const {
     if(journal.is_leveldb())(void)j.references(); // Validate the full CoW tree before namespace traversal.
     verify_namespace(j);
     if(!revision_) {
-        auto pre=history+"orphan/"+view_+"/";auto orphan_keys=journal.keys(pre);std::set<std::string> checked;
+        auto pre=history+"orphan/"+view_+"/";auto orphan_keys=journal.keys(pre);std::set<forkfs::String> checked;
         for(const auto& key:orphan_keys) {
             auto relative=key.substr(pre.size());need(relative.size()>=33 && valid_id(relative.substr(0,32)) && relative[32]=='/',"invalid orphan root");
             auto id=relative.substr(0,32);need(valid_orphan_field(relative.substr(33)),"invalid orphan field");
@@ -1811,23 +1811,23 @@ void Namespace::verify_locked() const {
                 if(n.directory)need(n.links==2 && n.size==0 && !n.chunked && !retained->contains(content_key(id)) && retained->keys(directory_prefix(id)).empty(),"invalid orphan directory metadata");
                 else {FileContent content(n,*retained);content.verify();
                     if(n.fifo||n.socket)need(!n.chunked && n.size==0 && retained->contains(content_key(id)) && retained->get(content_key(id)).empty(),"invalid orphan special inode content marker");
-                    if(n.symlink){auto data=retained->get(content_key(id));target_components(std::string(data.begin(),data.end()));}}
+                    if(n.symlink){auto data=retained->get(content_key(id));target_components(forkfs::String(data.begin(),data.end()));}}
                 auto fields=journal.keys(orphan_prefix(view_,id));need(fields.size()==2,"unexpected orphan tree record");continue;
             }
             if(n.directory)need(n.links==2 && n.size==0 && !n.chunked && !journal.contains(orphan_prefix(view_,id)+"content") && !journal.contains(orphan_prefix(view_,id)+"tree"),"invalid flat orphan directory metadata");
             else {FileContent content(n,journal,orphan_prefix(view_,id));content.verify();
                 if(n.fifo||n.socket)need(!n.chunked && n.size==0 && journal.contains(orphan_prefix(view_,id)+"content") && journal.get(orphan_prefix(view_,id)+"content").empty(),"invalid orphan special inode content marker");
-                if(n.symlink){auto data=journal.get(orphan_prefix(view_,id)+"content");target_components(std::string(data.begin(),data.end()));}}
+                if(n.symlink){auto data=journal.get(orphan_prefix(view_,id)+"content");target_components(forkfs::String(data.begin(),data.end()));}}
             Xattrs attributes(journal,orphan_prefix(view_,id));attributes.verify(n.xattrs);
-            std::set<std::string> fields;if(!n.directory){FileContent content(n,journal,orphan_prefix(view_,id));for(const auto& record:content.records())fields.insert(record);}for(const auto& record:attributes.records())fields.insert(record);fields.insert(orphan_prefix(view_,id)+"inode");
+            std::set<forkfs::String> fields;if(!n.directory){FileContent content(n,journal,orphan_prefix(view_,id));for(const auto& record:content.records())fields.insert(record);}for(const auto& record:attributes.records())fields.insert(record);fields.insert(orphan_prefix(view_,id)+"inode");
             for(const auto& record:journal.keys(orphan_prefix(view_,id)))need(fields.contains(record),"unexpected orphan record");
         }
     }
 }
 namespace {
-std::string merge_json_string(const std::string& value) {
+forkfs::String merge_json_string(const forkfs::String& value) {
     constexpr char hex[] = "0123456789abcdef";
-    std::string result = "\"";
+    forkfs::String result = "\"";
     for (unsigned char byte : value) {
         if (byte == '"' || byte == '\\') result += '\\';
         if (byte < 0x20) {
@@ -1852,13 +1852,13 @@ bool revision_ancestor(const Journal& journal, const ObjectId& base, ObjectId re
 }
 
 // Treat an inode and its file content, chunks, and xattrs as one merge unit.
-std::string merge_group(const std::string& key) {
+forkfs::String merge_group(const forkfs::String& key) {
     need(key.starts_with(prefix), "invalid merge namespace key");
     auto relative = std::string_view(key).substr(prefix.size());
     for (auto kind : {"content/", "chunk/", "xattr/"}) {
         if (relative.starts_with(kind)) {
             auto id = relative.substr(std::strlen(kind), 32);
-            if (valid_id(std::string(id))) return inode_key(std::string(id));
+            if (valid_id(forkfs::String(id))) return inode_key(forkfs::String(id));
         }
     }
     return key;
@@ -1867,7 +1867,7 @@ std::string merge_group(const std::string& key) {
 using MergeInputs = std::array<NamespaceView::Map, 3>;
 enum MergeSide { Base, Source, Target };
 
-std::optional<InodeInfo> merge_directory(const Journal& journal, const std::string& key,
+std::optional<InodeInfo> merge_directory(const Journal& journal, const forkfs::String& key,
                                          const MergeInputs& inputs) {
     if (!key.starts_with(prefix + "inode/")) return std::nullopt;
     auto read = [&](const NamespaceView::Map& records) -> std::optional<InodeInfo> {
@@ -1896,7 +1896,7 @@ std::optional<InodeInfo> merge_directory(const Journal& journal, const std::stri
     return target;
 }
 
-std::string merge_conflict(const std::string& key) {
+forkfs::String merge_conflict(const forkfs::String& key) {
     auto relative = key.substr(prefix.size());
     if (relative.starts_with("inode/")) {
         return "{\"kind\":\"inode\",\"inode_id\":" + merge_json_string(relative.substr(6)) + "}";
@@ -1909,8 +1909,8 @@ std::string merge_conflict(const std::string& key) {
 }
 }
 
-std::string Namespace::merge(const std::string& base, const std::string& source,
-                             const std::optional<std::string>& expected_token) {
+forkfs::String Namespace::merge(const forkfs::String& base, const forkfs::String& source,
+                             const std::optional<forkfs::String>& expected_token) {
     valid_view_name(view_);
     valid_view_name(base);
     valid_view_name(source);
@@ -1931,7 +1931,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     const auto base_id = journal.root_object(history + "revision/" + base);
     const auto source_id = journal.root_object(history + "revision/" + source);
     const auto fields = "FFMERGE01/" + container_.repository_id() + "/" + view_ + "/"
-        + std::to_string(journal.sequence()) + "/" + target_manifest + "/" + hex_id(base_id) + "/" + hex_id(source_id);
+        + forkfs::to_string(journal.sequence()) + "/" + target_manifest + "/" + hex_id(base_id) + "/" + hex_id(source_id);
     const auto token = hex_id(Journal::object_id(Bytes(fields.begin(), fields.end())));
     if (expected_token && *expected_token != token) {
         throw std::system_error(ESTALE, std::generic_category(), "merge plan is stale");
@@ -1955,7 +1955,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     const auto response = "{\"world\":" + merge_json_string(view_) + ",\"base_revision_id\":\"" + hex_id(base_id)
         + "\",\"source_revision_id\":\"" + hex_id(source_id) + "\",\"target_manifest_id\":"
         + (target_manifest == "flat"?"null":"\"" + target_manifest + "\"");
-    auto finish = [&](const std::string& state, const std::string& manifest = {}) {
+    auto finish = [&](const forkfs::String& state, const forkfs::String& manifest = {}) {
         return response + ",\"state\":\"" + state + "\",\"token\":\"" + token + "\""
             + (manifest.empty()?"":",\"manifest_id\":\"" + manifest + "\"") + "}\n";
     };
@@ -1976,7 +1976,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     check_budget();
     verify_namespace(target_view);
     check_budget();
-    std::map<std::string, MergeInputs> groups;
+    std::map<forkfs::String, MergeInputs> groups;
     auto group = [&](const NamespaceView::Map& refs, MergeSide side) {
         for (const auto& [key, id] : refs) groups[merge_group(key)][side].emplace(key, id);
     };
@@ -1985,7 +1985,7 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     group(source_view.references(), Source);
     group(target, Target);
     auto candidate = target;
-    std::set<std::string> source_directory_edits, target_directory_edits;
+    std::set<forkfs::String> source_directory_edits, target_directory_edits;
     const auto entries = prefix + "entry/";
     for (const auto& [key, inputs] : groups) {
         if (key.starts_with(entries)) {
@@ -1994,8 +1994,8 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
             if (inputs[Target] != inputs[Base]) target_directory_edits.insert(directory);
         }
     }
-    std::map<std::string, InodeInfo> directories;
-    std::vector<std::string> conflicts;
+    std::map<forkfs::String, InodeInfo> directories;
+    std::vector<forkfs::String> conflicts;
     for (const auto& [key, inputs] : groups) {
         check_budget();
         if (inputs[Source] == inputs[Base] || inputs[Source] == inputs[Target]) continue;
@@ -2081,12 +2081,12 @@ std::string Namespace::merge(const std::string& base, const std::string& source,
     return result;
 }
 
-const Container::OpenHandle& Namespace::find_handle(const std::string& token) const {
+const Container::OpenHandle& Namespace::find_handle(const forkfs::String& token) const {
     auto it=container_.handles_.find(token);if(it==container_.handles_.end())bad_handle("invalid or expired file handle");
     if(it->second.view!=view_ || it->second.revision!=revision_)bad_handle("file handle belongs to another view");return it->second;
 }
-std::string Namespace::open(const std::string& path,Access access) {return open(path,access,OpenOptions{});}
-InodeInfo Namespace::stage_empty_file(const NamespaceView& view,InodeInfo& parent,const std::string& key,
+forkfs::String Namespace::open(const forkfs::String& path,Access access) {return open(path,access,OpenOptions{});}
+InodeInfo Namespace::stage_empty_file(const NamespaceView& view,InodeInfo& parent,const forkfs::String& key,
                                      uint32_t mode,Changes& changes) {
     auto id=new_id(view);
     auto file=created({id,false,mode,1,0,now(),now()});
@@ -2100,7 +2100,7 @@ InodeInfo Namespace::stage_empty_file(const NamespaceView& view,InodeInfo& paren
     return file;
 }
 std::pair<InodeInfo,InodeInfo> Namespace::create_file_inode(
-    const std::string& parent_id,const std::string& name,uint64_t mode) {
+    const forkfs::String& parent_id,const forkfs::String& name,uint64_t mode) {
     need(valid_id(parent_id),"invalid inode identity");
     need(mode<=supported_mode_bits,"unsupported mode bits");
     std::lock_guard lock(container_.mutex_);
@@ -2133,12 +2133,12 @@ void Namespace::validate_open_options(Access access,const OpenOptions& options) 
     need(options.mode<=supported_mode_bits,"invalid creation mode");
     if(revision_ && (access!=Access::Read || options.create || options.truncate))throw std::system_error(EROFS,std::generic_category(),"revision view is read-only");
 }
-std::string Namespace::open(const std::string& path,Access access,const OpenOptions& options) {
+forkfs::String Namespace::open(const forkfs::String& path,Access access,const OpenOptions& options) {
     validate_open_options(access,options);
     std::lock_guard lock(container_.mutex_);auto& j=*container_.journal_;
     need(j.is_leveldb(),"file handles require the LevelDB backend");
     need(container_.handles_.size()<4096,"file handle limit reached");NamespaceView view(j,view_,revision_);
-    Changes changes;std::string id;InodeInfo resolved{};
+    Changes changes;forkfs::String id;InodeInfo resolved{};
     if(options.create) {
         auto p=parent(view,path,nullptr,false,true);bool exists=view.contains(p.key);
         if(exists && options.exclusive)throw std::system_error(EEXIST,std::generic_category(),"path already exists");
@@ -2157,7 +2157,7 @@ std::string Namespace::open(const std::string& path,Access access,const OpenOpti
     }
     return finish_open_locked(view,path,id,access,options,changes,changes.empty()?&resolved:nullptr);
 }
-std::string Namespace::open_inode(const std::string& id,Access access,bool positioned_append) {
+forkfs::String Namespace::open_inode(const forkfs::String& id,Access access,bool positioned_append) {
     need(valid_id(id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
@@ -2176,7 +2176,7 @@ std::string Namespace::open_inode(const std::string& id,Access access,bool posit
     Changes changes;
     return finish_open_locked(view,path,id,access,options,changes,&resolved);
 }
-std::string Namespace::finish_open_locked(const NamespaceView& view,const std::string& path,const std::string& id,
+forkfs::String Namespace::finish_open_locked(const NamespaceView& view,const forkfs::String& path,const forkfs::String& id,
                                           Access access,const OpenOptions& options,Changes& changes,InodeInfo* existing) {
     if(existing){
         auto& n=*existing;
@@ -2207,7 +2207,7 @@ std::string Namespace::finish_open_locked(const NamespaceView& view,const std::s
     remember_path(id,path);container_.compaction_cv_.notify_all();return token;
 }
 
-std::string Namespace::new_handle_token_locked(const std::string& inode_id) const {
+forkfs::String Namespace::new_handle_token_locked(const forkfs::String& inode_id) const {
     // Handles are process-local, even when the underlying inode is persistent.
     for(int attempt=0;attempt<8;++attempt){
         auto token=random_hex_id();
@@ -2215,7 +2215,7 @@ std::string Namespace::new_handle_token_locked(const std::string& inode_id) cons
     }
     throw std::runtime_error("file handle identity collision");
 }
-std::string Namespace::dup(const std::string& token) {
+forkfs::String Namespace::dup(const forkfs::String& token) {
     std::lock_guard lock(container_.mutex_);auto info=find_handle(token);
     need(container_.handles_.size()<4096,"file handle limit reached");
     if(container_.journal_->requires_reopen())
@@ -2225,8 +2225,8 @@ std::string Namespace::dup(const std::string& token) {
     try{if(!revision_)++container_.open_counts_[{view_,info.inode}];}catch(...){container_.handles_.erase(result);throw;}
     return result;
 }
-bool Namespace::try_lock(const std::string& token,Lock mode) {return try_lock_range(token,mode,0,0);}
-bool Namespace::try_lock_range(const std::string& token,Lock mode,uint64_t start,uint64_t length) {
+bool Namespace::try_lock(const forkfs::String& token,Lock mode) {return try_lock_range(token,mode,0,0);}
+bool Namespace::try_lock_range(const forkfs::String& token,Lock mode,uint64_t start,uint64_t length) {
     need(mode==Lock::Shared || mode==Lock::Exclusive || mode==Lock::Unlock,"invalid lock mode");
     need(start<=INT64_MAX && (length==0 || length<=uint64_t(INT64_MAX)+1-start),"lock range exceeds signed offset space");
     auto end=length?start+length:uint64_t(INT64_MAX)+1;
@@ -2253,7 +2253,7 @@ bool Namespace::try_lock_range(const std::string& token,Lock mode,uint64_t start
     need(normalized.size()<=128,"open description lock range limit reached");
     info.cursor->locks=std::move(normalized);return true;
 }
-uint64_t Namespace::seek(const std::string& token,int64_t offset,Seek origin) {
+uint64_t Namespace::seek(const forkfs::String& token,int64_t offset,Seek origin) {
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);uint64_t base=0;
     NamespaceView view(*container_.journal_,view_,revision_);
     auto id_key=inode_key(info.inode);
@@ -2269,11 +2269,11 @@ uint64_t Namespace::seek(const std::string& token,int64_t offset,Seek origin) {
     else {if(uint64_t(offset)>uint64_t(INT64_MAX)-base)throw std::system_error(EOVERFLOW,std::generic_category(),"file position overflow");result=base+uint64_t(offset);}
     info.cursor->position=result;return result;
 }
-Bytes Namespace::handle_read_next(const std::string& token,uint64_t count) {
+Bytes Namespace::handle_read_next(const forkfs::String& token,uint64_t count) {
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);if(!info.readable)bad_handle("handle is not readable");
     auto data=read_handle_locked(info,info.cursor->position,count);info.cursor->position+=data.size();return data;
 }
-size_t Namespace::handle_write_next(const std::string& token,const Bytes& value) {
+size_t Namespace::handle_write_next(const forkfs::String& token,const Bytes& value) {
     uint64_t next=0;std::shared_ptr<Container::Cursor> cursor;
     edit_handle(token,[&](FileContent& data,bool append) {
         const auto& info=find_handle(token);cursor=info.cursor;next=cursor->position;
@@ -2281,7 +2281,7 @@ size_t Namespace::handle_write_next(const std::string& token,const Bytes& value)
     },[&]{cursor->position=next;});return value.size();
 }
 
-void Namespace::close(const std::string& token) {
+void Namespace::close(const forkfs::String& token) {
     std::lock_guard lock(container_.mutex_);auto info=find_handle(token);
     if(!info.revision) {
         auto count=container_.open_counts_.find({info.view,info.inode});need(count!=container_.open_counts_.end() && count->second>0,"invalid open count");
@@ -2293,7 +2293,7 @@ void Namespace::close(const std::string& token) {
     }
     container_.handles_.erase(token);
 }
-InodeInfo Namespace::handle_stat(const std::string& token) const {
+InodeInfo Namespace::handle_stat(const forkfs::String& token) const {
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);const auto& j=*container_.journal_;
     NamespaceView view(j,view_,revision_);auto key=inode_key(info.inode);
     if(auto record=view.get_if_present(key)){auto n=decode_inode(*record,info.inode);allocation_info(n,view);return n;}
@@ -2303,7 +2303,7 @@ InodeInfo Namespace::handle_stat(const std::string& token) const {
     else n.allocated_size=FileContent(n,j,pre).allocated_bytes(*container_.allocation_cache_);
     return n;
 }
-InodeInfo Namespace::handle_mkdir(const std::string& token,const std::string& name,uint64_t mode) {
+InodeInfo Namespace::handle_mkdir(const forkfs::String& token,const forkfs::String& name,uint64_t mode) {
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);
     if(revision_)throw std::system_error(EROFS,std::generic_category(),"revision view is read-only");
     auto& journal=*container_.journal_;NamespaceView view(journal,view_,revision_);
@@ -2320,7 +2320,7 @@ InodeInfo Namespace::handle_mkdir(const std::string& token,const std::string& na
     auto child=stage_directory(view,parent_inode,child_key,static_cast<uint32_t>(mode),changes);
     commit_changes(view,changes);return child;
 }
-Bytes Namespace::handle_read(const std::string& token,uint64_t offset,uint64_t count) const {
+Bytes Namespace::handle_read(const forkfs::String& token,uint64_t offset,uint64_t count) const {
     need(offset<=INT64_MAX,"file offset exceeds signed 64-bit range");
     std::lock_guard lock(container_.mutex_);const auto& info=find_handle(token);if(!info.readable)bad_handle("handle is not readable");
     return read_handle_locked(info,offset,count);
@@ -2330,7 +2330,7 @@ Bytes Namespace::read_handle_locked(const Container::OpenHandle& info,uint64_t o
     auto view=read_view_locked();
     auto record=view.get_if_present(inode_key(info.inode));
     bool linked=record.has_value();
-    std::string pre;
+    forkfs::String pre;
     if(!linked){
         need(!revision_,"revision inode missing");
         pre=orphan_prefix(view_,info.inode);
@@ -2344,7 +2344,7 @@ Bytes Namespace::read_handle_locked(const Container::OpenHandle& info,uint64_t o
     if(auto retained=retained_orphan(j,pre))return FileContent(n,*retained).read(offset,count);
     return FileContent(n,j,pre).read(offset,count);
 }
-void Namespace::edit_handle(const std::string& token,const std::function<bool(FileContent&,bool)>& edit,const std::function<void()>& committed) {
+void Namespace::edit_handle(const forkfs::String& token,const std::function<bool(FileContent&,bool)>& edit,const std::function<void()>& committed) {
     need(!revision_,"revision view is read-only");
     std::lock_guard lock(container_.mutex_);NamespaceView view(*container_.journal_,view_,revision_);Changes changes;
     const auto& info=find_handle(token);if(!info.writable)bad_handle("handle is not writable");
@@ -2352,7 +2352,7 @@ void Namespace::edit_handle(const std::string& token,const std::function<bool(Fi
     auto record=view.get_if_present(key);
     const bool linked=record.has_value();
     auto& j=*container_.journal_;
-    std::string pre;
+    forkfs::String pre;
     if(!linked){
         pre=orphan_prefix(view_,info.inode);
         record=j.get(pre+"inode");
@@ -2368,22 +2368,22 @@ void Namespace::edit_handle(const std::string& token,const std::function<bool(Fi
     if(edit(data,info.append)){touch(n);changes[linked?key:pre+"inode"]=encode(n);}
     commit_changes(view,changes);if(committed)committed();
 }
-void Namespace::handle_write(const std::string& token,uint64_t offset,const Bytes& value) {
+void Namespace::handle_write(const forkfs::String& token,uint64_t offset,const Bytes& value) {
     need(offset<=INT64_MAX,"file offset exceeds signed 64-bit range");
     edit_handle(token,[&](FileContent& data,bool append){return data.write(append?data.size():offset,value);});
 }
-void Namespace::handle_writeback(const std::string& token,uint64_t offset,const Bytes& value) {
+void Namespace::handle_writeback(const forkfs::String& token,uint64_t offset,const Bytes& value) {
     need(offset<=INT64_MAX,"file offset exceeds signed 64-bit range");
     edit_handle(token,[&](FileContent& data,bool){return data.write(offset,value,true);});
 }
-uint64_t Namespace::handle_append(const std::string& token,const Bytes& value) {
+uint64_t Namespace::handle_append(const forkfs::String& token,const Bytes& value) {
     uint64_t offset=0;edit_handle(token,[&](FileContent& data,bool){offset=data.size();return data.write(offset,value);});return offset;
 }
-void Namespace::handle_truncate(const std::string& token,uint64_t size) {
+void Namespace::handle_truncate(const forkfs::String& token,uint64_t size) {
     if(size>maximum_file_size)throw std::system_error(EFBIG,std::generic_category(),"file exceeds 1 TiB");
     edit_handle(token,[&](FileContent& data,bool){return data.resize(size);});
 }
-void Namespace::handle_punch_hole(const std::string& token,uint64_t offset,uint64_t length) {
+void Namespace::handle_punch_hole(const forkfs::String& token,uint64_t offset,uint64_t length) {
     need(offset<=INT64_MAX && length<=INT64_MAX,"invalid hole punch range");
     edit_handle(token,[&](FileContent& data,bool){return data.punch(offset,length);});
 }
@@ -2392,7 +2392,7 @@ void Namespace::recover_orphans(Container& container) {
     auto& j=*container.journal_;auto pre=history+"orphan/";auto keys=j.keys(pre);
     std::vector<Mutation> batch;
     for(const auto& key:keys) {
-        auto relative=key.substr(pre.size());auto slash=relative.find('/');need(slash!=std::string::npos,"invalid orphan root");
+        auto relative=key.substr(pre.size());auto slash=relative.find('/');need(slash!=forkfs::String::npos,"invalid orphan root");
         auto world=relative.substr(0,slash);valid_view_name(world);relative=relative.substr(slash+1);
         need(relative.size()>=33 && valid_id(relative.substr(0,32)) && relative[32]=='/' &&
             (valid_orphan_field(relative.substr(33))),"invalid orphan root");
@@ -2405,7 +2405,7 @@ void Namespace::recover_orphans(Container& container) {
 }
 
 namespace forkfs {
-void Namespace::remember_path(const std::string& id,const std::string& path) const noexcept {
+void Namespace::remember_path(const forkfs::String& id,const forkfs::String& path) const noexcept {
     // Caller holds the repository mutex. An optional hint must never turn an
     // already committed operation into a failure if allocation is unavailable.
     try {
@@ -2424,13 +2424,13 @@ void Namespace::remember_path(const std::string& id,const std::string& path) con
         if(paths.size()>Container::maximum_inode_path_hints){paths.erase(container_.inode_path_order_.front());container_.inode_path_order_.pop_front();}
     }catch(...){} // Optimization only; resolution remains authoritative.
 }
-std::string Namespace::path_for_inode(const std::string& id) const {
+forkfs::String Namespace::path_for_inode(const forkfs::String& id) const {
     need(valid_id(id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
     return path_for_inode_locked(view,id);
 }
-InodeInfo Namespace::stat_inode(const std::string& id) const {
+InodeInfo Namespace::stat_inode(const forkfs::String& id) const {
     need(valid_id(id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
     auto view=read_view_locked();
@@ -2439,7 +2439,7 @@ InodeInfo Namespace::stat_inode(const std::string& id) const {
     allocation_info(result,view);
     return result;
 }
-InodeInfo Namespace::lookup_inode(const std::string& parent_id,const std::string& name) const {
+InodeInfo Namespace::lookup_inode(const forkfs::String& parent_id,const forkfs::String& name) const {
     validate_mount_child_name(name);
     need(valid_id(parent_id),"invalid inode identity");
     std::lock_guard lock(container_.mutex_);
@@ -2455,7 +2455,7 @@ InodeInfo Namespace::lookup_inode(const std::string& parent_id,const std::string
     remember_path(result.id,path);
     return result;
 }
-std::string Namespace::path_for_inode_locked(const NamespaceView& view,const std::string& id,
+forkfs::String Namespace::path_for_inode_locked(const NamespaceView& view,const forkfs::String& id,
                                              InodeInfo* resolved_inode) const {
     auto hint=container_.inode_paths_.find({view_,revision_,id});
     if(hint!=container_.inode_paths_.end()){
@@ -2469,8 +2469,8 @@ std::string Namespace::path_for_inode_locked(const NamespaceView& view,const std
             // Keep directory hints on physical paths.
             bool followed_symlink=false;
             const auto& path=cached.path;
-            bool canonical=path=="/" || (!path.ends_with('/') && path.find("//")==std::string::npos &&
-                path.find("/./")==std::string::npos && path.find("/../")==std::string::npos &&
+            bool canonical=path=="/" || (!path.ends_with('/') && path.find("//")==forkfs::String::npos &&
+                path.find("/./")==forkfs::String::npos && path.find("/../")==forkfs::String::npos &&
                 !path.ends_with("/.") && !path.ends_with("/.."));
             InodeInfo resolved{};
             if(canonical && resolve(view,path,false,nullptr,&followed_symlink,false,&resolved)==id &&
@@ -2488,9 +2488,9 @@ std::string Namespace::path_for_inode_locked(const NamespaceView& view,const std
         // Rename, link removal, ancestor symlink retargeting and path reuse can
         // stale a hint. Fall back without changing the inode identity requested.
     }
-    struct PendingPath {std::string inode,path;bool too_long;};
+    struct PendingPath {forkfs::String inode,path;bool too_long;};
     // Keep overlong branches in the walk without retaining unbounded path strings.
-    std::vector<PendingPath> pending{{root(view),"/",false}};std::set<std::string> visited;bool found_too_long=false;
+    std::vector<PendingPath> pending{{root(view),"/",false}};std::set<forkfs::String> visited;bool found_too_long=false;
     while(!pending.empty()) {
         auto entry=std::move(pending.back());pending.pop_back();auto& current=entry.inode;
         // A file may have a short hardlink alias elsewhere, so defer the error.

@@ -8,7 +8,7 @@ static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_e
 template<class F> static void rejects(F f,int line=__builtin_LINE()){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed,line);}
 int main(){
     char pattern[]="/tmp/ff-retention-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-    auto path=std::string(tmp)+"/db";Bytes abandoned(65536,0xa7);std::string old_inode;
+    auto path=forkfs::String(tmp)+"/db";Bytes abandoned(65536,0xa7);forkfs::String old_inode;
     try {
         Container::create(path);
         {

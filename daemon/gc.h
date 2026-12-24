@@ -8,7 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <string>
+#include "forkfs_string.h"
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,7 +27,7 @@ struct GcOptions {
 };
 
 struct GcStatus {
-    std::string phase = "idle";
+    forkfs::String phase = "idle";
     bool active = false;
     bool background_running = false;
     uint64_t round = 0;
@@ -55,8 +55,8 @@ struct GcStatus {
     uint64_t total_segments_compacted = 0;
     uint64_t total_segment_bytes_reclaimed = 0;
     uint64_t last_duration_ns = 0;
-    std::string last_error;
-    std::string to_json() const;
+    forkfs::String last_error;
+    forkfs::String to_json() const;
 };
 
 // Incremental, online physical garbage collector for LevelDB CoW repositories.
@@ -96,12 +96,12 @@ private:
     void validate_options(const GcOptions& options) const;
     void check_memory_budget() const;
     void trace_items(const LevelStore::Snapshot& snap, size_t budget);
-    void enqueue_root(const std::string& key, const Id& id, const std::vector<unsigned char>& payload);
+    void enqueue_root(const forkfs::String& key, const Id& id, const std::vector<unsigned char>& payload);
     void drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
-                                   std::vector<std::string>& dirty_roots,
+                                   std::vector<forkfs::String>& dirty_roots,
                                    std::vector<Id>& dirty_manifests,
                                    std::vector<Id>& dirty_objects);
-    void fail_round_locked(const std::string& error);
+    void fail_round_locked(const forkfs::String& error);
     void cleanup_round_locked();
     void sync_status_locked();
     void worker_loop();
@@ -118,15 +118,15 @@ private:
     LevelStore::Snapshot remark_snap_{};
     std::set<Id> live_;
     std::set<Id> live_remote_refs_;
-    std::set<std::string> start_backing_revs_;
+    std::set<forkfs::String> start_backing_revs_;
     std::set<Id> remote_backed_ids_;
     std::set<std::pair<Id, int>> expanded_;
     std::vector<std::pair<Id, int>> pending_;
     std::vector<Id> pending_sweep_objects_;
-    std::vector<std::pair<std::string, Id>> pending_sweep_roots_;
-    std::string root_cursor_;
-    std::string registry_cursor_;
-    std::string object_cursor_;
+    std::vector<std::pair<forkfs::String, Id>> pending_sweep_roots_;
+    forkfs::String root_cursor_;
+    forkfs::String registry_cursor_;
+    forkfs::String object_cursor_;
     bool roots_eof_ = false;
     bool registry_eof_ = false;
     bool object_eof_ = false;

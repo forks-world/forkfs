@@ -20,7 +20,7 @@
 namespace {
 using Bytes = std::vector<unsigned char>;
 
-Bytes bytes_of(const std::string& s) {
+Bytes bytes_of(const forkfs::String& s) {
     return Bytes(s.begin(), s.end());
 }
 
@@ -63,15 +63,15 @@ void test_metadata_payload_separation() {
     forkfs::Container::create(repo.string());
     {
         forkfs::Container c(repo.string());
-        CHECK(c.status().find("\"storage_format\":\"FFLDB003\"") != std::string::npos);
-        CHECK(c.status().find("\"segmented_objects\":true") != std::string::npos);
+        CHECK(c.status().find("\"storage_format\":\"FFLDB003\"") != forkfs::String::npos);
+        CHECK(c.status().find("\"segmented_objects\":true") != forkfs::String::npos);
         forkfs::Namespace fs(c);
         fs.initialize();
         // Empty file, small file, and multi-chunk files totaling > 1.5 MiB.
         fs.write("/empty", {});
         fs.write("/small", bytes_of("hello-segmented"));
         for (int i = 0; i < 8; ++i) {
-            fs.write("/big-" + std::to_string(i), pattern(static_cast<unsigned char>(i + 1), 200 * 1024));
+            fs.write("/big-" + forkfs::to_string(i), pattern(static_cast<unsigned char>(i + 1), 200 * 1024));
         }
         fs.snapshot("v1");
         c.checkpoint(); // compact LevelDB SSTs so WAL does not hold write buffers
@@ -90,7 +90,7 @@ void test_metadata_payload_separation() {
     CHECK(fs.read("/empty").empty());
     CHECK(fs.read("/small") == bytes_of("hello-segmented"));
     for (int i = 0; i < 8; ++i) {
-        CHECK(fs.read("/big-" + std::to_string(i)) == pattern(static_cast<unsigned char>(i + 1), 200 * 1024));
+        CHECK(fs.read("/big-" + forkfs::to_string(i)) == pattern(static_cast<unsigned char>(i + 1), 200 * 1024));
     }
     c.verify();
     fs.verify();
@@ -224,7 +224,7 @@ void test_concurrent_readers_during_segment_relocation() {
 
     // Seed several live files whose objects will be repeatedly relocated during GC.
     for (int i = 0; i < 12; ++i) {
-        fs.write("/live-" + std::to_string(i), pattern(static_cast<unsigned char>(i + 10), 4096));
+        fs.write("/live-" + forkfs::to_string(i), pattern(static_cast<unsigned char>(i + 10), 4096));
     }
     fs.snapshot("base");
     c.start_gc_worker();
@@ -236,7 +236,7 @@ void test_concurrent_readers_during_segment_relocation() {
             forkfs::Namespace rfs(c, "base", true);
             while (!stop.load()) {
                 for (int i = 0; i < 12; ++i) {
-                    auto got = rfs.read("/live-" + std::to_string(i));
+                    auto got = rfs.read("/live-" + forkfs::to_string(i));
                     if (got != pattern(static_cast<unsigned char>(i + 10), 4096)) {
                         throw std::runtime_error("reader data mismatch during segment relocation");
                     }
@@ -413,11 +413,11 @@ void test_concurrent_rollover_during_online_reclaim() {
             std::vector<forkfs::Mutation> muts;
             forkfs::Mutation m;
             if (i % 5 == 0) {
-                m.key = "live/" + std::to_string(i);
+                m.key = "live/" + forkfs::to_string(i);
                 m.value = payload;
                 live_records.emplace_back(oid, std::move(payload));
             } else {
-                m.key = "dead/" + std::to_string(i);
+                m.key = "dead/" + forkfs::to_string(i);
                 m.value = std::move(payload);
                 dead_ids.push_back(oid);
             }
@@ -427,9 +427,9 @@ void test_concurrent_rollover_during_online_reclaim() {
             // Periodically sweep dead objects so sealed segments become dead/sparse while
             // foreground rollovers continue concurrently.
             if (dead_ids.size() >= 8) {
-                std::vector<std::string> dead_roots;
+                std::vector<forkfs::String> dead_roots;
                 for (int j = i - 10; j <= i; ++j) {
-                    if (j >= 0 && j % 5 != 0) dead_roots.push_back("dead/" + std::to_string(j));
+                    if (j >= 0 && j % 5 != 0) dead_roots.push_back("dead/" + forkfs::to_string(j));
                 }
                 (void)store.sweep_batch(store.sequence(), dead_ids, dead_roots);
                 dead_ids.clear();

@@ -9,9 +9,9 @@ using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("trailing path check failed at "+std::to_string(line));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
 template<class F> static int error(F f){try{f();}catch(const std::system_error& e){return e.code().value();}catch(const std::exception&){return -1;}return 0;}
-static std::string sequence(const std::string& status){const std::string key="\"last_committed_seq\":";auto p=status.find(key);check(p!=status.npos);p+=key.size();auto e=status.find_first_not_of("0123456789",p);return status.substr(p,e-p);}
+static forkfs::String sequence(const forkfs::String& status){const forkfs::String key="\"last_committed_seq\":";auto p=status.find(key);check(p!=status.npos);p+=key.size();auto e=status.find_first_not_of("0123456789",p);return status.substr(p,e-p);}
 int main(){char pattern[]="/tmp/ff-trailing-paths-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+try{for(bool legacy:{false,true}){auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
  {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/dir");fs.mkdir("/dir/sub");fs.write("/file",Bytes{'F'});fs.symlink("/dir","/dirlink");fs.symlink("/file","/filelink");fs.symlink("/absent","/dangling");fs.symlink("/loop","/loop");
   fs.symlink("/", "/dir/to-root");
   fs.symlink("..", "/dir/sub/to-parent");
@@ -41,7 +41,7 @@ try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"
   fs.rename("/replace-source","/replace-alias/");check(fs.lstat("/replace-alias").id==replace_link&&fs.stat("/replace-target").id==source_id);
   fs.mkdir("/dangling-source");fs.symlink("/made-by-rename","/dangling-alias");auto dangling_link=fs.lstat("/dangling-alias").id;auto dangling_id=fs.stat("/dangling-source").id;
   fs.rename("/dangling-source","/dangling-alias/");check(fs.lstat("/dangling-alias").id==dangling_link&&fs.stat("/made-by-rename").id==dangling_id);
-  for(const auto& [alias,target,physical]:std::vector<std::tuple<std::string,std::string,std::string>>{{"/relative-tail","new-relative/","/new-relative"},{"/dot-relative-tail","./new-dot-relative/","/new-dot-relative"},{"/parent-relative-tail","dir/../new-parent-relative/","/new-parent-relative"}}) {
+  for(const auto& [alias,target,physical]:std::vector<std::tuple<forkfs::String,forkfs::String,forkfs::String>>{{"/relative-tail","new-relative/","/new-relative"},{"/dot-relative-tail","./new-dot-relative/","/new-dot-relative"},{"/parent-relative-tail","dir/../new-parent-relative/","/new-parent-relative"}}) {
    fs.mkdir("/tail-source");fs.symlink(target,alias);auto link_id=fs.lstat(alias).id;auto moved_id=fs.stat("/tail-source").id;
    fs.rename("/tail-source",alias+"/");check(fs.lstat(alias).id==link_id&&fs.stat(physical).id==moved_id);
   }
@@ -70,15 +70,15 @@ try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"
   check(error([&]{fs.rename_exclusive("/slash-file","/slash-empty/");})==EEXIST);
   check(error([&]{fs.rename("/slash-file","/slash-dangling/");})==ENOENT);
   check(error([&]{fs.rename("/dir/","/dirlink/sub/new/");})!=0);
-  std::string raw4096="/"+std::string(4093,'/')+"x/",raw4097="/"+std::string(4094,'/')+"x/";
+  forkfs::String raw4096="/"+forkfs::String(4093,'/')+"x/",raw4097="/"+forkfs::String(4094,'/')+"x/";
   check(raw4096.size()==4096&&error([&]{fs.rename(raw4096,"/unused");})==ENOENT);
   check(error([&]{fs.rename(raw4097,"/unused");})==ENAMETOOLONG);
-  check(error([&]{fs.remove("/"+std::string(256,'x')+"/",true);})==ENAMETOOLONG);
+  check(error([&]{fs.remove("/"+forkfs::String(256,'x')+"/",true);})==ENAMETOOLONG);
   check(sequence(store.status())==failed_seq&&sequence(store.status())!=before_slash);
   check(fs.read("/slash-file")==Bytes{'f'}&&fs.stat("/slash-empty").directory&&fs.lstat("/slash-dangling").symlink);
   auto before_mutations=sequence(store.status());rejects([&]{fs.remove("/dir/",true);});rejects([&]{fs.rename("/dir/","/dir/sub/new/");});rejects([&]{fs.link("/file","/new/");});Namespace::OpenOptions create;create.create=true;rejects([&]{fs.open("/created/",Namespace::Access::ReadWrite,create);});check(sequence(store.status())==before_mutations);
-  check(fs.stat(std::string(4096,'/')).id==fs.stat("/").id);rejects([&]{fs.stat(std::string(4097,'/'));});
-  std::string long_path="/";for(unsigned i=0;i<15;++i){std::string name(255,static_cast<char>('a'+i));long_path+=name;fs.mkdir(long_path);long_path+="/";}long_path+=std::string(253,'z');fs.mkdir(long_path);check(long_path.size()==4094);
+  check(fs.stat(forkfs::String(4096,'/')).id==fs.stat("/").id);rejects([&]{fs.stat(forkfs::String(4097,'/'));});
+  forkfs::String long_path="/";for(unsigned i=0;i<15;++i){forkfs::String name(255,static_cast<char>('a'+i));long_path+=name;fs.mkdir(long_path);long_path+="/";}long_path+=forkfs::String(253,'z');fs.mkdir(long_path);check(long_path.size()==4094);
   auto long_id=fs.lstat(long_path+"/").id;check(fs.path_for_inode(long_id)==long_path);auto child_path=fs.path_for_inode(long_id)+"/x";check(child_path.size()==4096);fs.write(child_path,Bytes{'X'});check(fs.read(child_path)==Bytes{'X'});
   fs.verify();old.verify();store.verify();if(!legacy)store.collect_garbage();}
  {Container store(path);Namespace fs(store),old(store,"before-trailing",true),work(store,"trailing-work");check(fs.stat("/dir/").directory);check(old.stat("/dir/").mode==0755);check(work.stat("/dir/").mode==0755);fs.verify();old.verify();work.verify();store.verify();}

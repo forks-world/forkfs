@@ -7,11 +7,11 @@
 #include <unistd.h>
 using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned char>;
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("hole punch check failed at "+std::to_string(line));}
-static std::string seq(const std::string& status){auto key=std::string("\"last_committed_seq\":");auto at=status.find(key);check(at!=status.npos);at+=key.size();auto end=status.find_first_not_of("0123456789",at);return status.substr(at,end-at);}
-static Bytes all(Namespace& fs,const std::string& path){Bytes out;for(uint64_t at=0;at<fs.stat(path).size;){auto part=fs.read_at(path,at,Namespace::maximum_io_size);check(!part.empty());out.insert(out.end(),part.begin(),part.end());at+=part.size();}return out;}
+static forkfs::String seq(const forkfs::String& status){auto key=forkfs::String("\"last_committed_seq\":");auto at=status.find(key);check(at!=status.npos);at+=key.size();auto end=status.find_first_not_of("0123456789",at);return status.substr(at,end-at);}
+static Bytes all(Namespace& fs,const forkfs::String& path){Bytes out;for(uint64_t at=0;at<fs.stat(path).size;){auto part=fs.read_at(path,at,Namespace::maximum_io_size);check(!part.empty());out.insert(out.end(),part.begin(),part.end());at+=part.size();}return out;}
 static int errcode(auto f){try{f();}catch(const std::system_error& e){return e.code().value();}return 0;}
 int main(){char pattern[]="/tmp/ff-hole-punch-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+try{for(bool legacy:{false,true}){auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
  {Container store(path);Namespace fs(store);fs.initialize();constexpr uint64_t C=64*1024;
   fs.write("/inline",Bytes(64,0x33));auto inline_alloc=fs.stat("/inline").allocated_size;fs.punch_hole("/inline",7,11);
   Bytes inline_expected(64,0x33);std::fill(inline_expected.begin()+7,inline_expected.begin()+18,0);

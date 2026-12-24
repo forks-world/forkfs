@@ -11,13 +11,13 @@ using Bytes=std::vector<unsigned char>;
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("FIFO check failed at line "+std::to_string(line));}
 template<class F> static void rejects(F f,int code){try{f();}catch(const std::system_error& e){check(e.code().value()==code);return;}throw std::runtime_error("expected FIFO errno "+std::to_string(code));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
-static std::string logical_state(const std::string& status){std::string result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){auto key="\""+std::string(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();auto end=status.find_first_not_of("0123456789",begin);check(end!=begin);result+=status.substr(begin,end-begin)+"/";}return result;}
+static forkfs::String logical_state(const forkfs::String& status){forkfs::String result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){auto key="\""+forkfs::String(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();auto end=status.find_first_not_of("0123456789",begin);check(end!=begin);result+=status.substr(begin,end-begin)+"/";}return result;}
 
 int main(){
     char pattern[]="/tmp/ff-fifo-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
     try{
         for(bool legacy:{false,true}){
-            auto path=std::string(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
+            auto path=forkfs::String(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
             {
                 Container store(path);Namespace fs(store);fs.initialize();fs.mkfifo("/pipe",0620);
                 auto pipe=fs.lstat("/pipe");check(pipe.fifo && !pipe.directory && !pipe.symlink && pipe.size==0 && !pipe.chunked && pipe.mode==0620);

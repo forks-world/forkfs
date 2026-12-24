@@ -149,13 +149,13 @@ void append(Bytes& a,const Bytes& b) { a.insert(a.end(),b.begin(),b.end()); }
 }
 
 Journal::~Journal()=default;
-Journal::Journal(const std::string& directory):leveldb_(std::make_unique<LevelStore>(directory)),repository_{} {}
-std::string Journal::repository() const {need(bool(leveldb_),"repository API requires LevelDB");return leveldb_->repository();}
+Journal::Journal(const forkfs::String& directory):leveldb_(std::make_unique<LevelStore>(directory)),repository_{} {}
+forkfs::String Journal::repository() const {need(bool(leveldb_),"repository API requires LevelDB");return leveldb_->repository();}
 uint64_t Journal::sequence() const {return leveldb_?leveldb_->sequence():seq_;}
 size_t Journal::objects() const {return leveldb_?leveldb_->objects():objects_.size();}
 size_t Journal::count() const {return leveldb_?leveldb_->roots():roots_.size();}
 void Journal::poison() {if(leveldb_)leveldb_->poison();poisoned_=true;}
-std::string Journal::metrics_json(bool detailed) const {return leveldb_?leveldb_->metrics_json(detailed):"null";}
+forkfs::String Journal::metrics_json(bool detailed) const {return leveldb_?leveldb_->metrics_json(detailed):"null";}
 void Journal::compact() {need(bool(leveldb_),"direct compaction requires LevelDB");leveldb_->compact();}
 Journal::Journal(int fd,const std::array<unsigned char,16>& repo,const Checkpoint& checkpoint):fd_(fd),repository_(repo) {
     struct stat st{}; if(fstat(fd_,&st)<0) io("stat journal");
@@ -171,7 +171,7 @@ Journal::Journal(int fd,const std::array<unsigned char,16>& repo,const Checkpoin
     int phase=0;
     Rec prep{};
     std::map<Hash,Location> pending_objects;
-    std::map<std::string,std::optional<Hash>> changes;
+    std::map<forkfs::String,std::optional<Hash>> changes;
     Bytes batch;
     while(at<size) {
         uint64_t in=(at-base)%span;
@@ -218,19 +218,19 @@ Journal::Journal(int fd,const std::array<unsigned char,16>& repo,const Checkpoin
                      "invalid legacy prepare");
                 Hash id{}; std::copy_n(r.payload.data()+36+n,32,id.begin());
                 need(pending_objects.contains(id),"prepare object mismatch");
-                changes.emplace(std::string(r.payload.begin()+36,r.payload.begin()+36+n),id);
+                changes.emplace(forkfs::String(r.payload.begin()+36,r.payload.begin()+36+n),id);
             } else {
                 need(r.payload.size()>=44 && load(r.payload.data()+32,8)==seq_,"batch sequence precondition mismatch");
                 auto count=load(r.payload.data()+40,4);
                 need(count>0 && count<=64,"invalid batch count");
                 size_t cursor=44;
-                std::string previous;
+                forkfs::String previous;
                 std::map<Hash,bool> referenced;
                 for(uint64_t i=0;i<count;++i) {
                     need(cursor<=r.payload.size() && r.payload.size()-cursor>=8,"truncated batch entry");
                     auto op=load(r.payload.data()+cursor,4),n=load(r.payload.data()+cursor+4,4); cursor+=8;
                     need((op==1 || op==2) && n>0 && n<=1024 && r.payload.size()-cursor>=n+32,"invalid batch entry");
-                    std::string key(r.payload.begin()+cursor,r.payload.begin()+cursor+n); cursor+=n;
+                    forkfs::String key(r.payload.begin()+cursor,r.payload.begin()+cursor+n); cursor+=n;
                     Hash id{}; std::copy_n(r.payload.data()+cursor,32,id.begin()); cursor+=32;
                     need(i==0 || previous<key,"batch keys must be unique and sorted"); previous=key;
                     if(op==1) {
@@ -265,7 +265,7 @@ Journal::Journal(int fd,const std::array<unsigned char,16>& repo,const Checkpoin
     tail_=size!=end_;
 }
 
-void Journal::put(const std::string& key,const Bytes& value) {
+void Journal::put(const forkfs::String& key,const Bytes& value) {
     if(leveldb_){leveldb_->transact(leveldb_->sequence(),{{key,value}});return;}
     need(!poisoned_,"journal requires reopen after write failure");
     need(!key.empty() && key.size()<=1024,"root name must be 1..1024 bytes");
@@ -329,7 +329,7 @@ void Journal::transact(uint64_t expected,const std::vector<Mutation>& mutations,
     need(expected==seq_,"transaction conflict: sequence changed");
     need(seq_!=UINT64_MAX,"transaction sequence exhausted");
     need(!mutations.empty() && mutations.size()<=64,"batch requires 1..64 mutations");
-    std::map<std::string,std::optional<Hash>> changes;
+    std::map<forkfs::String,std::optional<Hash>> changes;
     std::map<Hash,Bytes> values;
     uint64_t total=0;bool references=false;
     for(const auto& m:mutations) {
@@ -402,7 +402,7 @@ void Journal::transact(uint64_t expected,const std::vector<Mutation>& mutations,
 }
 
 std::array<unsigned char,32> Journal::object_id(const Bytes& value) { return object_hash(value); }
-std::array<unsigned char,32> Journal::root_object(const std::string& key) const {
+std::array<unsigned char,32> Journal::root_object(const forkfs::String& key) const {
     if(leveldb_)return leveldb_->root(key);
     need(!poisoned_,"journal requires reopen after write failure");
     auto it=roots_.find(key);need(it!=roots_.end(),"object root not found");return it->second;
@@ -472,14 +472,14 @@ void Journal::set_remote_source(std::shared_ptr<RemoteObjectSource> source) {
     remote_source_=std::move(source);
 }
 bool Journal::requires_reopen() const {return leveldb_?leveldb_->requires_reopen():poisoned_;}
-bool Journal::contains(const std::string& key) const {
+bool Journal::contains(const forkfs::String& key) const {
     if(leveldb_)return leveldb_->contains(key);
     need(!poisoned_,"journal requires reopen after write failure"); return roots_.contains(key);
 }
-std::vector<std::string> Journal::keys(const std::string& prefix) const {
+std::vector<forkfs::String> Journal::keys(const forkfs::String& prefix) const {
     if(leveldb_)return leveldb_->keys(prefix);
     need(!poisoned_,"journal requires reopen after write failure");
-    std::vector<std::string> result;
+    std::vector<forkfs::String> result;
     for(auto it=roots_.lower_bound(prefix);it!=roots_.end() && it->first.starts_with(prefix);++it)
         result.push_back(it->first);
     return result;
@@ -512,12 +512,12 @@ void Journal::restore_checkpoint(const Checkpoint& c,uint64_t size) {
         objects_.emplace(id,Location{off,static_cast<uint32_t>(len)});
         previous=id; at+=44;
     }
-    std::string previous_name;
+    forkfs::String previous_name;
     for(uint64_t i=0;i<nr;++i) {
         need(at<=p.size() && p.size()-at>=4,"truncated root index");
         size_t n=load(p.data()+at,4); at+=4;
         need(n>0 && n<=1024 && p.size()-at>=n+32,"invalid root index entry");
-        std::string key(p.begin()+at,p.begin()+at+n); at+=n;
+        forkfs::String key(p.begin()+at,p.begin()+at+n); at+=n;
         Hash id{}; std::copy_n(p.data()+at,32,id.begin()); at+=32;
         need((i==0 || previous_name<key) && objects_.contains(id),"invalid root reference");
         roots_.emplace(key,id); previous_name=key;
@@ -583,7 +583,7 @@ void Journal::verify() const {
     need(!poisoned_,"journal requires reopen after write failure");
     for(const auto& [id,loc]:objects_) { (void)loc; read_object(id); }
 }
-std::vector<unsigned char> Journal::get(const std::string& key) const {
+std::vector<unsigned char> Journal::get(const forkfs::String& key) const {
     if(leveldb_)return leveldb_->object(leveldb_->root(key));
     need(!poisoned_,"journal requires reopen after write failure");
     auto it=roots_.find(key); need(it!=roots_.end(),"object root not found");
@@ -598,7 +598,7 @@ LevelStore& Journal::level_store() {
 const LevelStore& Journal::level_store() const {
     need(bool(leveldb_),"operation requires LevelDB");return *leveldb_;
 }
-size_t Journal::collect(uint64_t expected,const std::set<std::array<unsigned char,32>>& live,const std::vector<std::string>& roots) {
+size_t Journal::collect(uint64_t expected,const std::set<std::array<unsigned char,32>>& live,const std::vector<forkfs::String>& roots) {
     need(bool(leveldb_),"physical GC requires LevelDB");return leveldb_->collect(expected,live,roots);
 }
 }

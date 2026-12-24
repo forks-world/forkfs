@@ -60,11 +60,11 @@ using Id=MetadataTree::Id;
 using Bytes=MetadataTree::Bytes;
 void need(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 uint32_t u32(const unsigned char* p) {uint32_t n=0;for(unsigned i=0;i<4;++i)n|=uint32_t(p[i])<<(8*i);return n;}
-bool valid_key(const std::string& key) {
-    return key.size()>=8 && key.size()<=1024 && key.starts_with(std::string("\0forkfs/",8));
+bool valid_key(const forkfs::String& key) {
+    return key.size()>=8 && key.size()<=1024 && key.starts_with(forkfs::String("\0forkfs/",8));
 }
-Id priority(const std::string& key) {
-    std::string input="forkfs.metadata.priority.v1"+key;return Journal::object_id(Bytes(input.begin(),input.end()));
+Id priority(const forkfs::String& key) {
+    forkfs::String input="forkfs.metadata.priority.v1"+key;return Journal::object_id(Bytes(input.begin(),input.end()));
 }
 }
 const MetadataTree::Node& MetadataTree::node(const Id& id) const {
@@ -132,7 +132,7 @@ Id MetadataTree::merge(Id left,Id right) {
     }
     return result;
 }
-Id MetadataTree::set(Id root,const std::string& key,const std::optional<Id>& value) {
+Id MetadataTree::set(Id root,const forkfs::String& key,const std::optional<Id>& value) {
     struct Step {Node node;bool went_left;};
     std::vector<Step> path;std::set<Id> visited;auto current=root;Id result{};
     while(current!=Id{}) {
@@ -163,7 +163,7 @@ Id MetadataTree::set(Id root,const std::string& key,const std::optional<Id>& val
     }
     return result;
 }
-std::pair<Id,Id> MetadataTree::split(Id root,const std::string& boundary) {
+std::pair<Id,Id> MetadataTree::split(Id root,const forkfs::String& boundary) {
     struct Step {Node node;bool below;};std::vector<Step> path;std::set<Id> visited;
     while(root!=Id{}) {
         need(visited.insert(root).second,"metadata tree cycle");auto n=node(root);bool below=n.key<boundary;
@@ -175,7 +175,7 @@ std::pair<Id,Id> MetadataTree::split(Id root,const std::string& boundary) {
     }
     return {left,right};
 }
-std::optional<Id> MetadataTree::lookup(const std::string& key) const {
+std::optional<Id> MetadataTree::lookup(const forkfs::String& key) const {
     Id current=root_;unsigned depth=0;
     while(current!=Id{}) {
         need(depth++<256,"metadata tree depth limit");const auto& n=node(current);
@@ -183,13 +183,13 @@ std::optional<Id> MetadataTree::lookup(const std::string& key) const {
     }
     return std::nullopt;
 }
-std::vector<std::string> MetadataTree::keys(const std::string& prefix) const {
-    std::string upper=prefix;bool bounded=false;
+std::vector<forkfs::String> MetadataTree::keys(const forkfs::String& prefix) const {
+    forkfs::String upper=prefix;bool bounded=false;
     for(size_t i=upper.size();i>0;--i) {
         auto c=static_cast<unsigned char>(upper[i-1]);
         if(c!=255){upper[i-1]=static_cast<char>(c+1);upper.resize(i);bounded=true;break;}
     }
-    std::vector<std::string> result;
+    std::vector<forkfs::String> result;
     std::function<void(Id,unsigned)> walk=[&](Id id,unsigned depth) {
         if(id==Id{})return;need(depth<256,"metadata tree depth limit");const auto& n=node(id);
         if(n.key>=prefix)walk(n.left,depth+1);
@@ -198,21 +198,21 @@ std::vector<std::string> MetadataTree::keys(const std::string& prefix) const {
     };
     walk(root_,0);return result;
 }
-std::vector<std::string> MetadataTree::page(const std::string& prefix,const std::string& after,size_t limit) const {
-    std::vector<std::string> result;
+std::vector<forkfs::String> MetadataTree::page(const forkfs::String& prefix,const forkfs::String& after,size_t limit) const {
+    std::vector<forkfs::String> result;
     visit_page(prefix,after,limit,[&](const Node& n){result.push_back(n.key);});
     return result;
 }
-std::vector<std::pair<std::string,MetadataTree::Id>> MetadataTree::page_references(
-    const std::string& prefix,const std::string& after,size_t limit) const {
-    std::vector<std::pair<std::string,Id>> result;
+std::vector<std::pair<forkfs::String,MetadataTree::Id>> MetadataTree::page_references(
+    const forkfs::String& prefix,const forkfs::String& after,size_t limit) const {
+    std::vector<std::pair<forkfs::String,Id>> result;
     visit_page(prefix,after,limit,[&](const Node& n){result.emplace_back(n.key,n.value);});
     return result;
 }
 template<class Collect>
-void MetadataTree::visit_page(const std::string& prefix,const std::string& after,size_t limit,Collect collect) const {
+void MetadataTree::visit_page(const forkfs::String& prefix,const forkfs::String& after,size_t limit,Collect collect) const {
     need(limit>0 && limit<=1025 && (after.empty() || after.starts_with(prefix)),"invalid metadata page request");
-    auto lower=after.empty()?prefix:after;std::string upper=prefix;bool bounded=false;
+    auto lower=after.empty()?prefix:after;forkfs::String upper=prefix;bool bounded=false;
     for(size_t i=upper.size();i>0;--i){auto c=static_cast<unsigned char>(upper[i-1]);if(c!=255){upper[i-1]=static_cast<char>(c+1);upper.resize(i);bounded=true;break;}}
     auto walk=[&](auto&& self,const Id& id,unsigned depth) -> void {
         if(id==Id{} || limit==0)return;
@@ -230,7 +230,7 @@ void MetadataTree::visit_page(const std::string& prefix,const std::string& after
 }
 MetadataTree::Map MetadataTree::entries() const {
     Map result;std::set<Id> visited;
-    std::function<void(Id,const std::string*,const std::string*,unsigned)> walk=[&](Id id,const std::string* lo,const std::string* hi,unsigned depth) {
+    std::function<void(Id,const forkfs::String*,const forkfs::String*,unsigned)> walk=[&](Id id,const forkfs::String* lo,const forkfs::String* hi,unsigned depth) {
         if(id==Id{})return;need(depth<256 && visited.insert(id).second,"metadata tree cycle/depth");const auto& n=node(id);
         need((!lo || *lo<n.key) && (!hi || n.key<*hi),"metadata tree ordering mismatch");
         if(n.left!=Id{})need(!higher(node(n.left),n),"metadata tree heap mismatch");
@@ -240,7 +240,7 @@ MetadataTree::Map MetadataTree::entries() const {
     walk(root_,nullptr,nullptr,0);return result;
 }
 MetadataTree::Plan MetadataTree::apply(const Changes& changes,const std::vector<Range>& erased,TreeHeightCache* shared) {
-    const std::string namespace_root("\0forkfs/root",12);
+    const forkfs::String namespace_root("\0forkfs/root",12);
     // Reject malformed batches before changing the editor, including absent
     // deletes and no-op updates that never reach make().
     for(const auto& [key,value]:changes) {
@@ -271,8 +271,8 @@ MetadataTree::Plan MetadataTree::apply(const Changes& changes,const std::vector<
     };
     collect(candidate);root_=candidate;return result;
 }
-uint64_t MetadataTree::allocated_bytes(const std::string& prefix,AllocationCache& cache) const {
-    std::string upper=prefix;bool bounded=false;
+uint64_t MetadataTree::allocated_bytes(const forkfs::String& prefix,AllocationCache& cache) const {
+    forkfs::String upper=prefix;bool bounded=false;
     for(size_t i=upper.size();i>0;--i)if(static_cast<unsigned char>(upper[i-1])!=255){
         upper[i-1]=static_cast<char>(static_cast<unsigned char>(upper[i-1])+1);upper.resize(i);bounded=true;break;}
     auto add=[](uint64_t a,uint64_t b){need(b<=UINT64_MAX-a,"allocation size overflow");return a+b;};
@@ -283,7 +283,7 @@ uint64_t MetadataTree::allocated_bytes(const std::string& prefix,AllocationCache
         const auto& n=node(id);auto left=total(n.left,depth+1),right=total(n.right,depth+1);
         result={add(add(left.bytes,right.bytes),weight(n.value)),1+std::max(left.height,right.height)};cache.put(id,result);return result;
     };
-    std::function<uint64_t(Id,const std::string*,const std::string*,unsigned)> range=[&](Id id,const std::string* lower_bound,const std::string* upper_bound,unsigned depth)->uint64_t {
+    std::function<uint64_t(Id,const forkfs::String*,const forkfs::String*,unsigned)> range=[&](Id id,const forkfs::String* lower_bound,const forkfs::String* upper_bound,unsigned depth)->uint64_t {
         if(id==Id{})return 0;need(depth<256,"metadata tree depth limit");
         if(lower_bound && *lower_bound>=prefix && (!bounded || (upper_bound && *upper_bound<=upper)))return total(id,depth).bytes;
         const auto& n=node(id);

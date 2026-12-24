@@ -10,7 +10,7 @@ static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_e
 template<class F> static void no_region(F f){try{f();}catch(const std::system_error& e){check(e.code().value()==ENXIO);return;}throw std::runtime_error("missing ENXIO");}
 int main(){char pattern[]="/tmp/ff-seek-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
  try{for(bool legacy:{false,true}){
-  auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+  auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
   {Container store(path);Namespace fs(store);fs.initialize();fs.write("/f",{});
    for(bool data:{false,true})no_region([&]{fs.seek_region("/f",0,data);});
    fs.write("/f",Bytes{'A',0});check(fs.seek_region("/f",1,true)==1 && fs.seek_region("/f",0,false)==2);

@@ -17,7 +17,7 @@ Requires macOS 26+ and its SDK. The macOS 26 Operations protocols are used for
 compatibility; a context-aware Handler frontend is not implemented yet.
 
 ```sh
-git submodule update --init third_party/leveldb
+git submodule update --init third_party/leveldb third_party/smallstring third_party/fmt
 FORKFS_SIGN_IDENTITY="Apple Development: YOUR NAME (CERTIFICATE ID)" \
 FORKFS_MODULE_PROFILE="/absolute/path/ForkFS.provisionprofile" \
   scripts/bundle-forkfs.sh build/forkfs

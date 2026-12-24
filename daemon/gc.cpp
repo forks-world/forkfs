@@ -11,8 +11,8 @@
 namespace forkfs {
 namespace {
 using Id = std::array<unsigned char, 32>;
-const std::string history_prefix("\0forkfs-history/", 16);
-const std::string registry_prefix("\0forkfs-history/object/", 23);
+const forkfs::String history_prefix("\0forkfs-history/", 16);
+const forkfs::String registry_prefix("\0forkfs-history/object/", 23);
 
 void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
@@ -31,9 +31,9 @@ Id extract_id(const std::vector<unsigned char>& b, size_t at) {
     return id;
 }
 
-std::string hex_id(const Id& id) {
+forkfs::String hex_id(const Id& id) {
     static constexpr char hex[] = "0123456789abcdef";
-    std::string out;
+    forkfs::String out;
     out.reserve(64);
     for (unsigned char c : id) {
         out += hex[c >> 4];
@@ -42,9 +42,9 @@ std::string hex_id(const Id& id) {
     return out;
 }
 
-std::string json_escape(const std::string& value) {
+forkfs::String json_escape(const forkfs::String& value) {
     static constexpr char hex[] = "0123456789abcdef";
-    std::string out = "\"";
+    forkfs::String out = "\"";
     for (unsigned char c : value) {
         if (c == '"' || c == '\\') {
             out += '\\';
@@ -61,7 +61,7 @@ std::string json_escape(const std::string& value) {
 }
 }
 
-std::string GcStatus::to_json() const {
+forkfs::String GcStatus::to_json() const {
     std::ostringstream out;
     out << "{\"phase\":" << json_escape(phase)
         << ",\"active\":" << (active ? "true" : "false")
@@ -141,7 +141,7 @@ void GcEngine::check_memory_budget() const {
     }
 }
 
-void GcEngine::enqueue_root(const std::string& key, const Id& id, const std::vector<unsigned char>& payload) {
+void GcEngine::enqueue_root(const forkfs::String& key, const Id& id, const std::vector<unsigned char>& payload) {
     if (key.starts_with(history_prefix + "world/")) {
         if (id != Id{}) pending_.emplace_back(id, 1);
     } else if (key.starts_with(history_prefix + "orphan/") && key.ends_with("/tree")) {
@@ -213,7 +213,7 @@ void GcEngine::trace_items(const LevelStore::Snapshot& snap, size_t budget) {
 }
 
 void GcEngine::drain_barrier_into_remark(LevelStore::Snapshot& remark_snap,
-                                         std::vector<std::string>& dirty_roots,
+                                         std::vector<forkfs::String>& dirty_roots,
                                          std::vector<Id>& dirty_manifests,
                                          std::vector<Id>& dirty_objects) {
     std::lock_guard lock(container_.mutex_);
@@ -263,7 +263,7 @@ void GcEngine::cleanup_round_locked() {
     phase_ = Phase::Idle;
 }
 
-void GcEngine::fail_round_locked(const std::string& error) {
+void GcEngine::fail_round_locked(const forkfs::String& error) {
     cleanup_round_locked();
     {
         std::lock_guard slock(state_mutex_);
@@ -327,7 +327,7 @@ GcStatus GcEngine::start(const GcOptions& options) {
         start_snap_ = store.gc_snapshot();
         remote_backed_ids_ = j.snapshot_remote_backed_ids();
         start_backing_revs_.clear();
-        const std::string hdr_pfx = history_prefix + "remote_backing/";
+        const forkfs::String hdr_pfx = history_prefix + "remote_backing/";
         for (const auto& k : j.keys(hdr_pfx)) {
             start_backing_revs_.insert(k.substr(hdr_pfx.size()));
         }
@@ -443,7 +443,7 @@ GcStatus GcEngine::step() {
                     }
                 }
             } else {
-                std::vector<std::string> dirty_roots;
+                std::vector<forkfs::String> dirty_roots;
                 std::vector<Id> dirty_manifests;
                 std::vector<Id> dirty_objects;
                 drain_barrier_into_remark(remark_snap_, dirty_roots, dirty_manifests, dirty_objects);
@@ -494,7 +494,7 @@ GcStatus GcEngine::step() {
                     if (!live_.contains(ref)) pending_sweep_roots_.emplace_back(std::move(key), ref);
                 }
             }
-            std::vector<std::pair<std::string, Id>> batch;
+            std::vector<std::pair<forkfs::String, Id>> batch;
             while (!pending_sweep_roots_.empty() && batch.size() < options_.sweep_batch_size) {
                 auto entry = std::move(pending_sweep_roots_.back());
                 pending_sweep_roots_.pop_back();
@@ -511,7 +511,7 @@ GcStatus GcEngine::step() {
                     for (auto& entry : batch) pending_sweep_roots_.push_back(std::move(entry));
                     phase_ = Phase::ReMarking;
                 } else {
-                    std::vector<std::string> keys;
+                    std::vector<forkfs::String> keys;
                     keys.reserve(batch.size());
                     for (const auto& [key, ref] : batch) {
                         (void)ref;
@@ -553,7 +553,7 @@ GcStatus GcEngine::step() {
                     phase_ = Phase::ReMarking;
                 } else {
                     // Co-delete any matching staging/dedup registry key atomically with O/<id>.
-                    std::vector<std::string> co_roots;
+                    std::vector<forkfs::String> co_roots;
                     co_roots.reserve(batch.size());
                     for (const auto& id : batch) co_roots.push_back(registry_prefix + hex_id(id));
                     auto res = store.sweep_batch(store.sequence(), batch, co_roots);

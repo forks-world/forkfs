@@ -10,14 +10,14 @@
 
 using Bytes=std::vector<unsigned char>;
 using Id=std::array<unsigned char,32>;
-const std::string prefix("\0forkfs/",8),history("\0forkfs-history/",16);
+const forkfs::String prefix("\0forkfs/",8),history("\0forkfs-history/",16);
 void check(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
 void u32(Bytes& b,size_t at,uint32_t n) {for(unsigned i=0;i<4;++i)b[at+i]=static_cast<unsigned char>(n>>(8*i));}
-std::string hex(const Id& id) {
-    std::string result;const char* chars="0123456789abcdef";
+forkfs::String hex(const Id& id) {
+    forkfs::String result;const char* chars="0123456789abcdef";
     for(auto c:id){result+=chars[c>>4];result+=chars[c&15];}return result;
 }
-void fixture(const std::string& path) {
+void fixture(const forkfs::String& path) {
     forkfs::Container::create(path);
     {forkfs::Container c(path);forkfs::Namespace(c).initialize();}
     int fd=open(path.c_str(),O_RDWR|O_CLOEXEC);check(fd>=0,"fixture open failed");
@@ -25,7 +25,7 @@ void fixture(const std::string& path) {
         check(flock(fd,LOCK_EX|LOCK_NB)==0,"fixture lock failed");
         Id empty=forkfs::Journal::object_id(Bytes{});
         std::array<unsigned char,16> repo{};check(pread(fd,repo.data(),16,16)==16,"fixture identity failed");
-        forkfs::Journal journal(fd,repo);std::map<std::string,Id> entries;
+        forkfs::Journal journal(fd,repo);std::map<forkfs::String,Id> entries;
         for(const auto& key:journal.keys(prefix))entries[key]=journal.root_object(key);
         for(unsigned i=1;i<=14000;++i) {
             Id bytes{};for(unsigned n=0;n<4;++n)bytes[12+n]=static_cast<unsigned char>(i>>(8*n));
@@ -51,10 +51,10 @@ void fixture(const std::string& path) {
 }
 int main(int argc,char** argv) {
     try {
-        if(argc==3 && std::string(argv[1])=="--generate") {fixture(argv[2]);return 0;}
+        if(argc==3 && forkfs::String(argv[1])=="--generate") {fixture(argv[2]);return 0;}
         char pattern[]="/tmp/ff-staged-XXXXXX";char* directory=mkdtemp(pattern);check(directory,"temporary directory failed");
         try {
-            auto path=std::string(directory)+"/large";fixture(path);
+            auto path=forkfs::String(directory)+"/large";fixture(path);
             {
                 forkfs::Container c(path);forkfs::Namespace main(c);
                 auto old=main.run_count();forkfs::Compaction task(c,"main");task.prepare();task.build();
@@ -68,15 +68,15 @@ int main(int argc,char** argv) {
                 forkfs::Container c(path);forkfs::Namespace main(c);main.verify();c.verify();
                 check(main.list("/").empty(),"large compaction changed namespace");
             }
-            auto raced=std::string(directory)+"/race";fixture(raced);
+            auto raced=forkfs::String(directory)+"/race";fixture(raced);
             {
                 forkfs::Container c(raced);forkfs::Namespace main(c);
                 forkfs::Compaction task(c,"main");task.prepare();task.build();auto old=main.run_count();
                 check(task.stage_next()==forkfs::Compaction::StageResult::Staged,"first output batch did not stage");
                 check(main.run_count()==old,"staging exposed a partial manifest");
-                main.write("/new",Bytes{42});auto before=std::filesystem::file_size(raced);
+                main.write("/new",Bytes{42});auto before=std::filesystem::file_size(raced.c_str());
                 check(!task.install(),"staged candidate overwrote a concurrent write");
-                check(std::filesystem::file_size(raced)==before,"stale staged job kept appending");
+                check(std::filesystem::file_size(raced.c_str())==before,"stale staged job kept appending");
                 check(main.read("/new")==Bytes{42},"concurrent value lost");
                 forkfs::Compaction retry(c,"main");retry.prepare();retry.build();check(retry.install(),"staged retry failed");
                 check(main.read("/new")==Bytes{42},"retry lost concurrent value");

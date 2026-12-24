@@ -11,7 +11,7 @@ void check(bool ok){if(!ok)throw std::runtime_error("file I/O check failed");}
 template<class F> void rejects(F f){bool bad=false;try{f();}catch(const std::exception&){bad=true;}check(bad);}
 int main(){
     char pattern[]="/tmp/ff-io-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-    auto path=std::string(tmp)+"/store";
+    auto path=forkfs::String(tmp)+"/store";
     try{
         forkfs::Container::create(path);
         {

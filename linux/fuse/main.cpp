@@ -41,7 +41,7 @@ struct JsonCursor {
         if (pos < s.size() && s[pos] == c) { ++pos; return true; }
         return false;
     }
-    bool parse_string(std::string &out) {
+    bool parse_string(forkfs::String &out) {
         skip_ws();
         if (pos >= s.size() || s[pos] != '"') return false;
         ++pos;
@@ -111,12 +111,12 @@ struct JsonCursor {
         skip_ws();
         if (pos >= s.size()) return false;
         char c = s[pos];
-        if (c == '"') { std::string tmp; return parse_string(tmp); }
+        if (c == '"') { forkfs::String tmp; return parse_string(tmp); }
         if (c == '{') {
             ++pos;
             if (consume('}')) return true;
             while (true) {
-                std::string k;
+                forkfs::String k;
                 if (!parse_string(k) || !consume(':') || !skip_value()) return false;
                 if (consume('}')) return true;
                 if (!consume(',')) return false;
@@ -144,7 +144,7 @@ struct JsonCursor {
 };
 
 struct ParsedInode {
-    std::string inode_id;
+    forkfs::String inode_id;
     bool directory = false;
     bool symlink = false;
     bool fifo = false;
@@ -163,7 +163,7 @@ bool parse_inode_obj(JsonCursor &c, ParsedInode &out) {
     if (!c.consume('{')) return false;
     if (c.consume('}')) return true;
     while (true) {
-        std::string key;
+        forkfs::String key;
         if (!c.parse_string(key) || !c.consume(':')) return false;
         if (key == "inode_id") { if (!c.parse_string(out.inode_id)) return false; }
         else if (key == "directory") { if (!c.parse_bool(out.directory)) return false; }
@@ -184,12 +184,12 @@ bool parse_inode_obj(JsonCursor &c, ParsedInode &out) {
     }
 }
 
-bool parse_string_field(std::string_view json, std::string_view field, std::string &out) {
+bool parse_string_field(std::string_view json, std::string_view field, forkfs::String &out) {
     JsonCursor c{json, 0};
     if (!c.consume('{')) return false;
     if (c.consume('}')) return false;
     while (true) {
-        std::string key;
+        forkfs::String key;
         if (!c.parse_string(key) || !c.consume(':')) return false;
         if (key == field) return c.parse_string(out);
         if (!c.skip_value()) return false;
@@ -203,7 +203,7 @@ bool parse_u64_field(std::string_view json, std::string_view field, uint64_t &ou
     if (!c.consume('{')) return false;
     if (c.consume('}')) return false;
     while (true) {
-        std::string key;
+        forkfs::String key;
         if (!c.parse_string(key) || !c.consume(':')) return false;
         if (key == field) return c.parse_u64(out);
         if (!c.skip_value()) return false;
@@ -212,19 +212,19 @@ bool parse_u64_field(std::string_view json, std::string_view field, uint64_t &ou
     }
 }
 
-bool parse_string_array_field(std::string_view json, std::string_view field, std::vector<std::string> &out) {
+bool parse_string_array_field(std::string_view json, std::string_view field, std::vector<forkfs::String> &out) {
     JsonCursor c{json, 0};
     if (!c.consume('{')) return false;
     if (c.consume('}')) return false;
     while (true) {
-        std::string key;
+        forkfs::String key;
         if (!c.parse_string(key) || !c.consume(':')) return false;
         if (key == field) {
             if (!c.consume('[')) return false;
             out.clear();
             if (c.consume(']')) return true;
             while (true) {
-                std::string s;
+                forkfs::String s;
                 if (!c.parse_string(s)) return false;
                 out.push_back(std::move(s));
                 if (c.consume(']')) return true;
@@ -238,7 +238,7 @@ bool parse_string_array_field(std::string_view json, std::string_view field, std
 }
 
 struct DirPage {
-    std::vector<std::pair<std::string, ParsedInode>> entries;
+    std::vector<std::pair<forkfs::String, ParsedInode>> entries;
     bool eof = true;
 };
 
@@ -247,18 +247,18 @@ bool parse_dir_page(std::string_view json, DirPage &out) {
     if (!c.consume('{')) return false;
     if (c.consume('}')) return true;
     while (true) {
-        std::string key;
+        forkfs::String key;
         if (!c.parse_string(key) || !c.consume(':')) return false;
         if (key == "entries") {
             if (!c.consume('[')) return false;
             if (!c.consume(']')) {
                 while (true) {
                     if (!c.consume('{')) return false;
-                    std::string name;
+                    forkfs::String name;
                     ParsedInode ino;
                     if (!c.consume('}')) {
                         while (true) {
-                            std::string ek;
+                            forkfs::String ek;
                             if (!c.parse_string(ek) || !c.consume(':')) return false;
                             if (ek == "name") { if (!c.parse_string(name)) return false; }
                             else if (ek == "inode") { if (!parse_inode_obj(c, ino)) return false; }
@@ -283,10 +283,10 @@ bool parse_dir_page(std::string_view json, DirPage &out) {
 }
 
 struct State {
-    std::string socket_path;
-    std::string view = "main";
+    forkfs::String socket_path;
+    forkfs::String view = "main";
     bool revision = false;
-    std::string session_token;
+    forkfs::String session_token;
     uint64_t lease_ms = 30000;
     double timeout = 1.0;
     bool writeback = false;
@@ -294,8 +294,8 @@ struct State {
     gid_t gid = 0;
 
     std::mutex ino_mu;
-    std::unordered_map<fuse_ino_t, std::string> fuse_to_id;
-    std::unordered_map<std::string, fuse_ino_t> id_to_fuse;
+    std::unordered_map<fuse_ino_t, forkfs::String> fuse_to_id;
+    std::unordered_map<forkfs::String, fuse_ino_t> id_to_fuse;
     fuse_ino_t next_ino = 2;
 
     std::mutex keepalive_mu;
@@ -305,7 +305,7 @@ struct State {
 
     static constexpr size_t max_io_chunk = 256 * 1024;
 
-    std::string rpc(std::vector<std::string> args, bool attach_session = true, bool attach_view = true) {
+    forkfs::String rpc(std::vector<forkfs::String> args, bool attach_session = true, bool attach_view = true) {
         if (attach_view) {
             args.push_back(revision ? "--revision" : "--world");
             args.push_back(view);
@@ -317,7 +317,7 @@ struct State {
         return request_rpc(socket_path, args);
     }
 
-    fuse_ino_t intern_id(const std::string &id) {
+    fuse_ino_t intern_id(const forkfs::String &id) {
         std::lock_guard<std::mutex> lk(ino_mu);
         auto it = id_to_fuse.find(id);
         if (it != id_to_fuse.end()) return it->second;
@@ -327,10 +327,10 @@ struct State {
         return fino;
     }
 
-    std::string id_for(fuse_ino_t fino) {
+    forkfs::String id_for(fuse_ino_t fino) {
         std::lock_guard<std::mutex> lk(ino_mu);
         auto it = fuse_to_id.find(fino);
-        return it == fuse_to_id.end() ? std::string() : it->second;
+        return it == fuse_to_id.end() ? forkfs::String() : it->second;
     }
 
     void fill_stat(fuse_ino_t fino, const ParsedInode &info, struct stat *sb) const {
@@ -394,12 +394,12 @@ int map_error(const std::exception &ex) {
 }
 
 struct OpenFile {
-    std::string handle;
-    std::string inode_id;
+    forkfs::String handle;
+    forkfs::String inode_id;
 };
 
 struct OpenDir {
-    std::vector<std::pair<std::string, struct stat>> entries;
+    std::vector<std::pair<forkfs::String, struct stat>> entries;
 };
 
 void ll_init(void *userdata, struct fuse_conn_info *conn) {
@@ -414,10 +414,10 @@ void ll_init(void *userdata, struct fuse_conn_info *conn) {
 
 void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
     auto *st = get_state(req);
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-lookup", pid, name});
+        forkfs::String reply = st->rpc({"inode-lookup", pid, name});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -436,12 +436,12 @@ void ll_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
 void ll_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     auto *st = get_state(req);
     try {
-        std::string reply;
+        forkfs::String reply;
         if (fi && fi->fh) {
             auto *of = reinterpret_cast<OpenFile *>(fi->fh);
             reply = st->rpc({"fs-hstat", of->handle});
         } else {
-            std::string id = st->id_for(ino);
+            forkfs::String id = st->id_for(ino);
             if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
             reply = st->rpc({"inode-stat", id});
         }
@@ -465,23 +465,23 @@ uint64_t now_ns() {
 void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid, struct fuse_file_info *fi) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string mode_s = (valid & FUSE_SET_ATTR_MODE) ? std::to_string(attr->st_mode & 07777) : "-";
-        std::string size_s = (valid & FUSE_SET_ATTR_SIZE) ? std::to_string((uint64_t)attr->st_size) : "-";
-        std::string mtime_s = "-";
-        if (valid & FUSE_SET_ATTR_MTIME_NOW) mtime_s = std::to_string(now_ns());
+        forkfs::String mode_s = (valid & FUSE_SET_ATTR_MODE) ? forkfs::to_string(attr->st_mode & 07777) : "-";
+        forkfs::String size_s = (valid & FUSE_SET_ATTR_SIZE) ? forkfs::to_string((uint64_t)attr->st_size) : "-";
+        forkfs::String mtime_s = "-";
+        if (valid & FUSE_SET_ATTR_MTIME_NOW) mtime_s = forkfs::to_string(now_ns());
         else if (valid & FUSE_SET_ATTR_MTIME) {
-            mtime_s = std::to_string((uint64_t)attr->st_mtim.tv_sec * 1000000000ULL + (uint64_t)attr->st_mtim.tv_nsec);
+            mtime_s = forkfs::to_string((uint64_t)attr->st_mtim.tv_sec * 1000000000ULL + (uint64_t)attr->st_mtim.tv_nsec);
         }
-        std::string atime_s = "-";
-        if (valid & FUSE_SET_ATTR_ATIME_NOW) atime_s = std::to_string(now_ns());
+        forkfs::String atime_s = "-";
+        if (valid & FUSE_SET_ATTR_ATIME_NOW) atime_s = forkfs::to_string(now_ns());
         else if (valid & FUSE_SET_ATTR_ATIME) {
-            atime_s = std::to_string((uint64_t)attr->st_atim.tv_sec * 1000000000ULL + (uint64_t)attr->st_atim.tv_nsec);
+            atime_s = forkfs::to_string((uint64_t)attr->st_atim.tv_sec * 1000000000ULL + (uint64_t)attr->st_atim.tv_nsec);
         }
-        std::string handle_s = (fi && fi->fh) ? reinterpret_cast<OpenFile *>(fi->fh)->handle : "-";
-        std::string reply = st->rpc({"inode-setattr-times", id, mode_s, size_s, mtime_s, atime_s, "-", handle_s});
+        forkfs::String handle_s = (fi && fi->fh) ? reinterpret_cast<OpenFile *>(fi->fh)->handle : "-";
+        forkfs::String reply = st->rpc({"inode-setattr-times", id, mode_s, size_s, mtime_s, atime_s, "-", handle_s});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -495,16 +495,16 @@ void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct stat *attr, int valid, st
 
 void ll_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     auto *st = get_state(req);
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     int acc = fi->flags & O_ACCMODE;
     if (st->revision && acc != O_RDONLY) { fuse_reply_err(req, EROFS); return; }
-    std::string mode = "r";
+    forkfs::String mode = "r";
     if (acc == O_WRONLY) mode = st->writeback ? "rw" : "w";
     else if (acc == O_RDWR) mode = "rw";
     try {
-        std::string reply = st->rpc({"inode-open", id, mode});
-        std::string handle;
+        forkfs::String reply = st->rpc({"inode-open", id, mode});
+        forkfs::String handle;
         if (!parse_string_field(reply, "handle", handle)) { fuse_reply_err(req, EIO); return; }
         if ((fi->flags & O_TRUNC) && acc != O_RDONLY) {
             try {
@@ -525,13 +525,13 @@ void ll_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
 void ll_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, struct fuse_file_info *fi) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-create", pid, name, std::to_string(mode & 07777)});
-        std::string handle;
+        forkfs::String reply = st->rpc({"inode-create", pid, name, forkfs::to_string(mode & 07777)});
+        forkfs::String handle;
         if (!parse_string_field(reply, "handle", handle)) { fuse_reply_err(req, EIO); return; }
-        std::string stat_reply = st->rpc({"fs-hstat", handle});
+        forkfs::String stat_reply = st->rpc({"fs-hstat", handle});
         ParsedInode info;
         JsonCursor c{stat_reply, 0};
         if (!parse_inode_obj(c, info)) {
@@ -558,13 +558,13 @@ void ll_read(fuse_req_t req, fuse_ino_t, size_t size, off_t off, struct fuse_fil
     auto *of = reinterpret_cast<OpenFile *>(fi->fh);
     if (!of) { fuse_reply_err(req, EBADF); return; }
     try {
-        std::string out;
+        forkfs::String out;
         out.reserve(size);
         uint64_t pos = (uint64_t)off;
         size_t rem = size;
         while (rem > 0) {
             size_t chunk = rem > State::max_io_chunk ? State::max_io_chunk : rem;
-            std::string part = st->rpc({"fs-hread", of->handle, std::to_string(pos), std::to_string(chunk)});
+            forkfs::String part = st->rpc({"fs-hread", of->handle, forkfs::to_string(pos), forkfs::to_string(chunk)});
             if (part.empty()) break;
             out.append(part);
             pos += part.size();
@@ -587,8 +587,8 @@ void ll_write(fuse_req_t req, fuse_ino_t, const char *buf, size_t size, off_t of
         size_t done = 0;
         while (done < size) {
             size_t chunk = (size - done) > State::max_io_chunk ? State::max_io_chunk : (size - done);
-            std::string data(buf + done, chunk);
-            (void)st->rpc({"fs-hwrite", of->handle, std::to_string(pos), std::move(data)});
+            forkfs::String data(buf + done, chunk);
+            (void)st->rpc({"fs-hwrite", of->handle, forkfs::to_string(pos), std::move(data)});
             pos += chunk;
             done += chunk;
         }
@@ -623,10 +623,10 @@ void ll_release(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
 void ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-mkdir", pid, name, std::to_string(mode & 07777)});
+        forkfs::String reply = st->rpc({"inode-mkdir", pid, name, forkfs::to_string(mode & 07777)});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -645,14 +645,14 @@ void ll_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode) 
 void ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, dev_t) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
-    std::string op;
+    forkfs::String op;
     if (S_ISFIFO(mode)) op = "inode-mkfifo";
     else if (S_ISSOCK(mode)) op = "inode-mksocket";
     else { fuse_reply_err(req, EOPNOTSUPP); return; }
     try {
-        std::string reply = st->rpc({op, pid, name, std::to_string(mode & 07777)});
+        forkfs::String reply = st->rpc({op, pid, name, forkfs::to_string(mode & 07777)});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -671,10 +671,10 @@ void ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t mode, 
 void remove_common(fuse_req_t req, fuse_ino_t parent, const char *name, const char *kind) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string lu = st->rpc({"inode-lookup", pid, name});
+        forkfs::String lu = st->rpc({"inode-lookup", pid, name});
         ParsedInode info;
         JsonCursor c{lu, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -695,17 +695,17 @@ void ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t n
         fuse_reply_err(req, EINVAL);
         return;
     }
-    std::string p1 = st->id_for(parent), p2 = st->id_for(newparent);
+    forkfs::String p1 = st->id_for(parent), p2 = st->id_for(newparent);
     if (p1.empty() || p2.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string lu1 = st->rpc({"inode-lookup", p1, name});
+        forkfs::String lu1 = st->rpc({"inode-lookup", p1, name});
         ParsedInode src_info;
         JsonCursor c1{lu1, 0};
         if (!parse_inode_obj(c1, src_info)) { fuse_reply_err(req, EIO); return; }
 
-        std::string dst_id = "-";
+        forkfs::String dst_id = "-";
         try {
-            std::string lu2 = st->rpc({"inode-lookup", p2, newname});
+            forkfs::String lu2 = st->rpc({"inode-lookup", p2, newname});
             ParsedInode dst_info;
             JsonCursor c2{lu2, 0};
             if (parse_inode_obj(c2, dst_info)) dst_id = dst_info.inode_id;
@@ -727,10 +727,10 @@ void ll_rename(fuse_req_t req, fuse_ino_t parent, const char *name, fuse_ino_t n
 void ll_symlink(fuse_req_t req, const char *link, fuse_ino_t parent, const char *name) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string pid = st->id_for(parent);
+    forkfs::String pid = st->id_for(parent);
     if (pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-symlink", pid, name, link});
+        forkfs::String reply = st->rpc({"inode-symlink", pid, name, link});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -748,10 +748,10 @@ void ll_symlink(fuse_req_t req, const char *link, fuse_ino_t parent, const char 
 
 void ll_readlink(fuse_req_t req, fuse_ino_t ino) {
     auto *st = get_state(req);
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string target = st->rpc({"inode-readlink", id});
+        forkfs::String target = st->rpc({"inode-readlink", id});
         fuse_reply_readlink(req, target.c_str());
     } catch (const std::exception &ex) {
         fuse_reply_err(req, map_error(ex));
@@ -761,10 +761,10 @@ void ll_readlink(fuse_req_t req, fuse_ino_t ino) {
 void ll_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *newname) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string id = st->id_for(ino), pid = st->id_for(newparent);
+    forkfs::String id = st->id_for(ino), pid = st->id_for(newparent);
     if (id.empty() || pid.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-link", id, pid, newname});
+        forkfs::String reply = st->rpc({"inode-link", id, pid, newname});
         ParsedInode info;
         JsonCursor c{reply, 0};
         if (!parse_inode_obj(c, info)) { fuse_reply_err(req, EIO); return; }
@@ -782,11 +782,11 @@ void ll_link(fuse_req_t req, fuse_ino_t ino, fuse_ino_t newparent, const char *n
 
 void ll_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
     auto *st = get_state(req);
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
-    std::string cursor;
+    forkfs::String cursor;
     try {
-        std::string open_reply = st->rpc({"inode-dir-open", id});
+        forkfs::String open_reply = st->rpc({"inode-dir-open", id});
         if (!parse_string_field(open_reply, "cursor", cursor)) { fuse_reply_err(req, EIO); return; }
         auto *od = new OpenDir();
         struct stat dot {};
@@ -794,7 +794,7 @@ void ll_opendir(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
         od->entries.emplace_back(".", dot);
         od->entries.emplace_back("..", dot);
         while (true) {
-            std::string page_reply = st->rpc({"fs-dir-entries", cursor, "256"});
+            forkfs::String page_reply = st->rpc({"fs-dir-entries", cursor, "256"});
             DirPage page;
             if (!parse_dir_page(page_reply, page)) {
                 delete od;
@@ -840,10 +840,10 @@ void ll_releasedir(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi) {
 
 void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size) {
     auto *st = get_state(req);
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string val = st->rpc({"inode-xattr-get", id, name});
+        forkfs::String val = st->rpc({"inode-xattr-get", id, name});
         if (size == 0) fuse_reply_xattr(req, val.size());
         else if (size < val.size()) fuse_reply_err(req, ERANGE);
         else fuse_reply_buf(req, val.data(), val.size());
@@ -854,13 +854,13 @@ void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size) 
 
 void ll_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size) {
     auto *st = get_state(req);
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
-        std::string reply = st->rpc({"inode-xattr-list", id});
-        std::vector<std::string> names;
+        forkfs::String reply = st->rpc({"inode-xattr-list", id});
+        std::vector<forkfs::String> names;
         if (!parse_string_array_field(reply, "names", names)) { fuse_reply_err(req, EIO); return; }
-        std::string packed;
+        forkfs::String packed;
         for (const auto &n : names) { packed.append(n); packed.push_back('\0'); }
         if (size == 0) fuse_reply_xattr(req, packed.size());
         else if (size < packed.size()) fuse_reply_err(req, ERANGE);
@@ -873,13 +873,13 @@ void ll_listxattr(fuse_req_t req, fuse_ino_t ino, size_t size) {
 void ll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *value, size_t size, int flags) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
-    std::string policy = "upsert";
+    forkfs::String policy = "upsert";
     if (flags & XATTR_CREATE) policy = "create";
     else if (flags & XATTR_REPLACE) policy = "replace";
     try {
-        (void)st->rpc({"inode-xattr-set", id, name, policy, std::string(value, size)});
+        (void)st->rpc({"inode-xattr-set", id, name, policy, forkfs::String(value, size)});
         fuse_reply_err(req, 0);
     } catch (const std::exception &ex) {
         fuse_reply_err(req, map_error(ex));
@@ -889,7 +889,7 @@ void ll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *v
 void ll_removexattr(fuse_req_t req, fuse_ino_t ino, const char *name) {
     auto *st = get_state(req);
     if (st->revision) { fuse_reply_err(req, EROFS); return; }
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
     try {
         (void)st->rpc({"inode-xattr-remove", id, name});
@@ -906,7 +906,7 @@ void ll_fallocate(fuse_req_t req, fuse_ino_t, int mode, off_t offset, off_t leng
     if (!of) { fuse_reply_err(req, EBADF); return; }
     if ((mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) {
         try {
-            (void)st->rpc({"fs-hpunch-hole", of->handle, std::to_string((uint64_t)offset), std::to_string((uint64_t)length)});
+            (void)st->rpc({"fs-hpunch-hole", of->handle, forkfs::to_string((uint64_t)offset), forkfs::to_string((uint64_t)length)});
             fuse_reply_err(req, 0);
         } catch (const std::exception &ex) {
             fuse_reply_err(req, map_error(ex));
@@ -920,11 +920,11 @@ void ll_lseek(fuse_req_t req, fuse_ino_t ino, off_t off, int whence, struct fuse
     auto *st = get_state(req);
     if (whence != SEEK_DATA && whence != SEEK_HOLE) { fuse_reply_err(req, EINVAL); return; }
     if (off < 0) { fuse_reply_err(req, EINVAL); return; }
-    std::string id = st->id_for(ino);
+    forkfs::String id = st->id_for(ino);
     if (id.empty()) { fuse_reply_err(req, ENOENT); return; }
-    std::string handle = (fi && fi->fh) ? reinterpret_cast<OpenFile *>(fi->fh)->handle : "-";
+    forkfs::String handle = (fi && fi->fh) ? reinterpret_cast<OpenFile *>(fi->fh)->handle : "-";
     try {
-        std::string reply = st->rpc({"inode-seek-region", id, std::to_string((uint64_t)off),
+        forkfs::String reply = st->rpc({"inode-seek-region", id, forkfs::to_string((uint64_t)off),
                                      whence == SEEK_DATA ? "data" : "hole", handle});
         uint64_t out_off = 0;
         if (!parse_u64_field(reply, "offset", out_off)) { fuse_reply_err(req, EIO); return; }
@@ -938,7 +938,7 @@ void ll_flock(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi, int op) {
     auto *st = get_state(req);
     auto *of = reinterpret_cast<OpenFile *>(fi->fh);
     if (!of) { fuse_reply_err(req, EBADF); return; }
-    std::string mode;
+    forkfs::String mode;
     int kind = op & (LOCK_SH | LOCK_EX | LOCK_UN);
     if (kind == LOCK_SH) mode = "shared";
     else if (kind == LOCK_EX) mode = "exclusive";
@@ -955,7 +955,7 @@ void ll_flock(fuse_req_t req, fuse_ino_t, struct fuse_file_info *fi, int op) {
 void ll_statfs(fuse_req_t req, fuse_ino_t) {
     auto *st = get_state(req);
     try {
-        std::string reply = st->rpc({"inode-space"});
+        forkfs::String reply = st->rpc({"inode-space"});
         struct statvfs sv {};
         uint64_t bs = 4096, blocks = 0, bfree = 0, bavail = 0, files = 0, ffree = 0;
         parse_u64_field(reply, "block_size", bs);
@@ -988,12 +988,12 @@ void usage(const char *prog) {
 
 int main(int argc, char **argv) {
     State st;
-    std::string mountpoint;
+    forkfs::String mountpoint;
     bool selected_view = false;
     int max_threads = 8;
 
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
+        forkfs::String a = argv[i];
         if (a == "--socket" && i + 1 < argc) st.socket_path = argv[++i];
         else if (a == "--mount" && i + 1 < argc) mountpoint = argv[++i];
         else if (a == "--world" && i + 1 < argc) {
@@ -1014,12 +1014,12 @@ int main(int argc, char **argv) {
     if (max_threads < 1) max_threads = 1;
 
     try {
-        std::string sess_reply = st.rpc({"session-open", std::to_string(st.lease_ms)}, false, false);
+        forkfs::String sess_reply = st.rpc({"session-open", forkfs::to_string(st.lease_ms)}, false, false);
         if (!parse_string_field(sess_reply, "session", st.session_token)) {
             std::fprintf(stderr, "forkfs-fuse: failed to parse session-open reply\n");
             return 1;
         }
-        std::string root_reply = st.rpc({"inode-root"});
+        forkfs::String root_reply = st.rpc({"inode-root"});
         uint64_t uid = (uint64_t)::geteuid(), gid = (uint64_t)::getegid();
         parse_u64_field(root_reply, "uid", uid);
         parse_u64_field(root_reply, "gid", gid);
@@ -1032,7 +1032,7 @@ int main(int argc, char **argv) {
         bool got_root = false;
         if (c.consume('{') && !c.consume('}')) {
             while (true) {
-                std::string k;
+                forkfs::String k;
                 if (!c.parse_string(k) || !c.consume(':')) break;
                 if (k == "inode") { got_root = parse_inode_obj(c, root_info); }
                 else { if (!c.skip_value()) break; }
@@ -1084,7 +1084,7 @@ int main(int argc, char **argv) {
     ops.flock = ll_flock;
     ops.statfs = ll_statfs;
 
-    std::string opts = "default_permissions,fsname=forkfs,subtype=forkfs";
+    forkfs::String opts = "default_permissions,fsname=forkfs,subtype=forkfs";
     if (st.revision) opts += ",ro";
     char *fuse_argv[] = {argv[0], (char *)"-o", const_cast<char *>(opts.c_str())};
     struct fuse_args args = FUSE_ARGS_INIT(3, fuse_argv);

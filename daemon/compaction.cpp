@@ -8,9 +8,9 @@
 
 namespace forkfs {
 namespace {
-const std::string history("\0forkfs-history/",16);
-std::string hex(const NamespaceView::ObjectId& id) {
-    std::string result;const char* chars="0123456789abcdef";
+const forkfs::String history("\0forkfs-history/",16);
+forkfs::String hex(const NamespaceView::ObjectId& id) {
+    forkfs::String result;const char* chars="0123456789abcdef";
     for(auto c:id){result+=chars[c>>4];result+=chars[c&15];}return result;
 }
 void need(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}

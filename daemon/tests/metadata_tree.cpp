@@ -13,22 +13,22 @@ MetadataTree::Id tree_root(const MetadataTree::Plan& plan) {
     MetadataTree::Id root{};check(plan.manifest.size()==40);
     memcpy(root.data(),plan.manifest.data()+8,32);return root;
 }
-void publish(Journal& journal,const std::string& name,const MetadataTree::Plan& plan) {
+void publish(Journal& journal,const forkfs::String& name,const MetadataTree::Plan& plan) {
     std::vector<Mutation> batch;size_t n=0;
-    for(const auto& object:plan.objects)batch.push_back({"node/"+std::to_string(journal.sequence())+"/"+std::to_string(n++),object});
+    for(const auto& object:plan.objects)batch.push_back({"node/"+forkfs::to_string(journal.sequence())+"/"+forkfs::to_string(n++),object});
     batch.push_back({name,plan.manifest});journal.transact(journal.sequence(),batch);
 }
 // Produce a valid depth-255 fixture with canonical deterministic priorities.
 // Bounded longest-decreasing-subsequence selection avoids a hand-maintained
 // list of hashes. The namespace-root leaf is left of the chain's head.
-std::pair<MetadataTree::Plan,std::string> deep_fixture(const Journal& journal,const MetadataTree::Id& value,bool branching=false) {
+std::pair<MetadataTree::Plan,forkfs::String> deep_fixture(const Journal& journal,const MetadataTree::Id& value,bool branching=false) {
     using Id=MetadataTree::Id;
-    auto key=[](const char* kind,unsigned index){char number[16];std::snprintf(number,sizeof(number),"%08u",index);return std::string("\0forkfs/",8)+kind+number;};
-    auto priority=[](const std::string& key){auto input="forkfs.metadata.priority.v1"+key;return Journal::object_id(MetadataTree::Bytes(input.begin(),input.end()));};
-    std::string head;Id highest{};
+    auto key=[](const char* kind,unsigned index){char number[16];std::snprintf(number,sizeof(number),"%08u",index);return forkfs::String("\0forkfs/",8)+kind+number;};
+    auto priority=[](const forkfs::String& key){auto input="forkfs.metadata.priority.v1"+key;return Journal::object_id(MetadataTree::Bytes(input.begin(),input.end()));};
+    forkfs::String head;Id highest{};
     for(unsigned i=0;i<4096;++i){auto candidate=key("s/",i);auto p=priority(candidate);if(p>highest){highest=p;head=candidate;}}
-    check(highest>priority(std::string("\0forkfs/root",12)));
-    struct Candidate {std::string key;Id priority;size_t previous=SIZE_MAX;};
+    check(highest>priority(forkfs::String("\0forkfs/root",12)));
+    struct Candidate {forkfs::String key;Id priority;size_t previous=SIZE_MAX;};
     std::vector<Candidate> candidates;std::vector<size_t> tails;
     for(unsigned i=0;i<60000 && tails.size()<255;++i) {
         auto name=key("z/",i);auto p=priority(name);if(p>=highest)continue;
@@ -37,15 +37,15 @@ std::pair<MetadataTree::Plan,std::string> deep_fixture(const Journal& journal,co
         candidates.push_back({std::move(name),p,previous});
         if(position==tails.end())tails.push_back(index);else *position=index;
     }
-    check(tails.size()==255);std::vector<std::string> chain;
+    check(tails.size()==255);std::vector<forkfs::String> chain;
     for(size_t index=tails.back();index!=SIZE_MAX;index=candidates[index].previous)chain.push_back(candidates[index].key);
     std::reverse(chain.begin(),chain.end());chain.insert(chain.begin(),head);
-    MetadataTree::Changes changes{{std::string("\0forkfs/root",12),value}};
+    MetadataTree::Changes changes{{forkfs::String("\0forkfs/root",12),value}};
     for(const auto& name:chain)changes[name]=value;
     if(branching) {
         const auto parent_priority=priority(chain[254]);bool found=false;
         for(unsigned i=0;i<200000;++i) {
-            auto left=chain[253]+"/left-"+std::to_string(i);
+            auto left=chain[253]+"/left-"+forkfs::to_string(i);
             if(priority(left)<parent_priority){changes[left]=value;found=true;break;}
         }
         check(found);
@@ -53,8 +53,8 @@ std::pair<MetadataTree::Plan,std::string> deep_fixture(const Journal& journal,co
     MetadataTree editor(journal);return {editor.apply(changes),branching?chain[254]:chain.back()};
 }
 void shared_height_cache(Journal& journal,const MetadataTree::Id& value,const MetadataTree::Id& changed) {
-    auto key=[](unsigned i){return std::string("\0forkfs/cache/",14)+std::to_string(i);};
-    MetadataTree::Changes changes{{std::string("\0forkfs/root",12),value}};
+    auto key=[](unsigned i){return forkfs::String("\0forkfs/cache/",14)+forkfs::to_string(i);};
+    MetadataTree::Changes changes{{forkfs::String("\0forkfs/root",12),value}};
     for(unsigned i=0;i<1000;++i)changes[key(i)]=value;
     MetadataTree initial(journal);auto plan=initial.apply(changes);publish(journal,"height-initial",plan);
     TreeHeightCache heights;
@@ -79,15 +79,15 @@ void shared_height_cache(Journal& journal,const MetadataTree::Id& value,const Me
 int main() {
     auto pattern=(std::filesystem::temp_directory_path()/"ff-tree-XXXXXX").string();auto directory=mkdtemp(pattern.data());if(!directory)return 1;
     try {
-        auto path=std::string(directory)+"/store";LevelStore::create(path);
-        auto key=[](const std::string& suffix){return std::string("\0forkfs/",8)+suffix;};
+        auto path=forkfs::String(directory)+"/store";LevelStore::create(path);
+        auto key=[](const forkfs::String& suffix){return forkfs::String("\0forkfs/",8)+suffix;};
         MetadataTree::Id old_root{},new_root{},deep_deleted_root{},branch_deleted_root{};
         auto id=Journal::object_id({42}),changed_id=Journal::object_id({43});
         MetadataTree::Map expected,expected_branching;
         {
             Journal journal(path);journal.put("value",{42});journal.put("changed-value",{43});shared_height_cache(journal,id,changed_id);
             MetadataTree::Changes changes{{key("root"),id}};expected[key("root")]=id;
-            for(int i=0;i<100;++i){changes[key("test/"+std::to_string(i))]=id;expected[key("test/"+std::to_string(i))]=id;}
+            for(int i=0;i<100;++i){changes[key("test/"+forkfs::to_string(i))]=id;expected[key("test/"+forkfs::to_string(i))]=id;}
             MetadataTree initial(journal);auto plan=initial.apply(changes);publish(journal,"snapshot",plan);old_root=tree_root(plan);
             MetadataTree tree(journal,old_root);check(tree.entries()==expected);
             auto unchanged=tree.apply(changes);
@@ -102,7 +102,7 @@ int main() {
                 check(rejected && editor.entries()==tree.entries());
                 auto after=editor.apply({});check(after.manifest==before.manifest && after.objects.empty());
             };
-            for(const auto& invalid:std::vector<std::string>{"",std::string("\0forkfs",7),"not-a-namespace",std::string("\0forkfsX",8),key(std::string(1017,'x'))}) {
+            for(const auto& invalid:std::vector<forkfs::String>{"",forkfs::String("\0forkfs",7),"not-a-namespace",forkfs::String("\0forkfsX",8),key(forkfs::String(1017,'x'))}) {
                 rejects_unchanged({{invalid,id}});
                 rejects_unchanged({{invalid,std::nullopt}});
                 rejects_unchanged({{key("root"),changed_id},{invalid,id}});
@@ -128,7 +128,7 @@ int main() {
             check(committed_noop.objects.empty() && committed_noop.manifest==composed.manifest);
             // The exact prefix and maximum-length valid key survive decoding
             // in a fresh editor and after reopening the store.
-            MetadataTree boundary(journal,old_root);auto maximum=key(std::string(1016,'x'));
+            MetadataTree boundary(journal,old_root);auto maximum=key(forkfs::String(1016,'x'));
             auto boundaries=boundary.apply({{key(""),id},{maximum,changed_id}});
             publish(journal,"boundary",boundaries);
             MetadataTree fresh_boundary(journal,tree_root(boundaries));
@@ -142,24 +142,24 @@ int main() {
             TreeHeightCache shared;
             MetadataTree prime(journal,deep_root);(void)prime.apply({{key("root"),changed_id}}, {},&shared);
             MetadataTree too_deep(journal,deep_root);bool depth_rejected=false;
-            try{too_deep.apply({{leaf+"x",id}}, {},&shared);}catch(const std::runtime_error& e){depth_rejected=std::string(e.what())=="metadata tree depth limit";}
+            try{too_deep.apply({{leaf+"x",id}}, {},&shared);}catch(const std::runtime_error& e){depth_rejected=forkfs::String(e.what())=="metadata tree depth limit";}
             check(depth_rejected && too_deep.entries().size()==257);
             // A higher-priority left insertion at depth 254 would demote the
             // existing right leaf to depth 256 without visiting that leaf.
             auto deep_entries=MetadataTree(journal,deep_root).entries();
             auto parent=std::prev(deep_entries.find(leaf))->first;
             auto predecessor=std::prev(deep_entries.find(parent))->first;
-            auto priority=[](const std::string& key){auto input="forkfs.metadata.priority.v1"+key;return Journal::object_id(MetadataTree::Bytes(input.begin(),input.end()));};
-            std::string rotation_key;
-            for(unsigned i=0;i<200000;++i){auto k=predecessor+"/rotate-"+std::to_string(i);auto p=priority(k);if(p>priority(parent) && p<priority(predecessor)){rotation_key=k;break;}}
+            auto priority=[](const forkfs::String& key){auto input="forkfs.metadata.priority.v1"+key;return Journal::object_id(MetadataTree::Bytes(input.begin(),input.end()));};
+            forkfs::String rotation_key;
+            for(unsigned i=0;i<200000;++i){auto k=predecessor+"/rotate-"+forkfs::to_string(i);auto p=priority(k);if(p>priority(parent) && p<priority(predecessor)){rotation_key=k;break;}}
             check(!rotation_key.empty());
             MetadataTree cached_rotate(journal,deep_root);bool cached_rejected=false;auto previous_hits=shared.hits();
-            try{cached_rotate.apply({{rotation_key,id}}, {},&shared);}catch(const std::runtime_error& e){cached_rejected=std::string(e.what())=="metadata tree depth limit";}
+            try{cached_rotate.apply({{rotation_key,id}}, {},&shared);}catch(const std::runtime_error& e){cached_rejected=forkfs::String(e.what())=="metadata tree depth limit";}
             check(cached_rejected && shared.hits()>previous_hits && cached_rotate.entries()==deep_entries);
             MetadataTree rotate(journal,deep_root);auto before_rotation=rotate.apply({{key("root"),changed_id}});
             deep_entries[key("root")]=changed_id;
             bool rotation_rejected=false;
-            try{rotate.apply({{key("root"),id},{rotation_key,id}});}catch(const std::runtime_error& e){rotation_rejected=std::string(e.what())=="metadata tree depth limit";}
+            try{rotate.apply({{key("root"),id},{rotation_key,id}});}catch(const std::runtime_error& e){rotation_rejected=forkfs::String(e.what())=="metadata tree depth limit";}
             check(rotation_rejected && rotate.entries()==deep_entries);
             auto after_rotation=rotate.apply({});
             check(after_rotation.manifest==before_rotation.manifest && after_rotation.objects==before_rotation.objects);
@@ -187,7 +187,7 @@ int main() {
             check(MetadataTree(journal,branch_deleted_root).entries()==expected_branching);
             check(MetadataTree(journal,branch_root).entries()==branch_before);
             // Compare bounded, ordered pagination with the full index.
-            std::vector<std::string> names;std::string after;
+            std::vector<forkfs::String> names;forkfs::String after;
             while(true){auto page=tree.page(key("test/"),after,7);if(page.empty())break;names.insert(names.end(),page.begin(),page.end());after=page.back();}
             check(names==tree.keys(key("test/")) && names.size()==100);
             MetadataNodeCache shared_nodes;
@@ -243,7 +243,7 @@ int main() {
             check(MetadataTree(journal,branch_deleted_root).entries()==expected_branching);
             MetadataTree::Plan boundary_plan;boundary_plan.manifest=journal.get("boundary");
             MetadataTree boundary(journal,tree_root(boundary_plan));
-            check(boundary.lookup(key(""))==id && boundary.lookup(key(std::string(1016,'x')))==changed_id);
+            check(boundary.lookup(key(""))==id && boundary.lookup(key(forkfs::String(1016,'x')))==changed_id);
             MetadataTree::Plan composed_plan;composed_plan.manifest=journal.get("composed");
             MetadataTree composed(journal,tree_root(composed_plan));
             check(composed.lookup(key("retry-a"))==changed_id && composed.lookup(key("retry-b"))==changed_id);

@@ -6,10 +6,10 @@
 #include <unistd.h>
 using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned char>;
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("immutable check at "+std::to_string(line));}
-static void flags(Namespace& fs,const std::string& path,uint32_t mask){Namespace::Attributes a;a.flags=mask;fs.set_link_attributes(path,a);}
-static std::string logical_state(const std::string& status){
- std::string result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){
-  auto key="\""+std::string(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
+static void flags(Namespace& fs,const forkfs::String& path,uint32_t mask){Namespace::Attributes a;a.flags=mask;fs.set_link_attributes(path,a);}
+static forkfs::String logical_state(const forkfs::String& status){
+ forkfs::String result;for(const auto* field:{"last_committed_seq","object_roots","indexed_objects"}){
+  auto key="\""+forkfs::String(field)+"\":";auto begin=status.find(key);check(begin!=status.npos);begin+=key.size();
   auto end=status.find_first_not_of("0123456789",begin);check(end!=begin);result+=status.substr(begin,end-begin)+"/";
  }return result;
 }
@@ -19,9 +19,9 @@ template<class F> static void denied(Container& store,F fn,int line=__builtin_LI
  check(logical_state(store.status())==before,line);
 }
 int main(){char pattern[]="/tmp/ff-immutable-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
- try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
+ try{for(bool legacy:{false,true}){auto path=forkfs::String(tmp)+(legacy?"/legacy":"/db");if(legacy)Container::create_legacy(path);else Container::create(path);
   {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/dir");fs.write("/f",{'D'});fs.link("/f","/alias");fs.write("/source",{'S'});fs.symlink("/f","/link");
-   fs.set_xattr("/f","user.a",{'X'});std::string fd;if(!legacy)fd=fs.open("/f",Namespace::Access::ReadWrite);
+   fs.set_xattr("/f","user.a",{'X'});forkfs::String fd;if(!legacy)fd=fs.open("/f",Namespace::Access::ReadWrite);
    flags(fs,"/f",2);check(fs.read("/alias")==Bytes{'D'} && fs.stat("/f").flags==2);
    denied(store,[&]{fs.write("/alias",{'X'});});denied(store,[&]{fs.write_at("/f",0,{'X'});});denied(store,[&]{fs.append("/f",{'X'});});denied(store,[&]{fs.truncate("/f",0);});
    denied(store,[&]{fs.link("/f","/newlink");});denied(store,[&]{fs.remove("/alias",false);});denied(store,[&]{fs.rename("/f","/moved");});denied(store,[&]{fs.rename("/source","/f");});denied(store,[&]{fs.replace_file("/f",{'R'});});

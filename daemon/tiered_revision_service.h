@@ -20,15 +20,15 @@ namespace forkfs {
 
 struct LazyPullResult {
     ObjectId revision_id{};
-    std::string local_revision;
-    std::string forked_world;
+    forkfs::String local_revision;
+    forkfs::String forked_world;
     uint64_t metadata_objects_imported = 0;
     uint64_t metadata_bytes_imported = 0;
     uint64_t deferred_chunk_objects = 0;
     uint64_t deferred_chunk_bytes = 0;
     bool offline_complete = false;
 
-    std::string to_json() const;
+    forkfs::String to_json() const;
 };
 
 // Unified tiered RevisionService combining:
@@ -47,7 +47,7 @@ class TieredRevisionService final : public RemoteObjectSource,
 public:
     static std::shared_ptr<TieredRevisionService> create(Container& container,
                                                          RemoteServiceConfig remote_cfg,
-                                                         std::string remote_name = "");
+                                                         forkfs::String remote_name = "");
     ~TieredRevisionService() override;
 
     TieredRevisionService(const TieredRevisionService&) = delete;
@@ -68,15 +68,15 @@ public:
 
     // Hydrates all deferred objects (and full ancestry) of a lazy-backed revision into
     // authoritative local storage and removes its remote backing, making it 100% offline-complete.
-    PullResult hydrate_revision(const std::string& revision_id_or_name,
-                                const std::string& local_revision_name,
-                                const std::string& fork_world_name = "");
+    PullResult hydrate_revision(const forkfs::String& revision_id_or_name,
+                                const forkfs::String& local_revision_name,
+                                const forkfs::String& fork_world_name = "");
 
     // RemoteObjectSource interface (invoked by Journal::get_object on local miss).
     std::optional<Bytes> fetch_object(const ObjectId& id) override;
     RemoteTierStats stats() const override;
     void refresh_backings() override;
-    bool serves_remote(const std::string& endpoint, const std::string& repository_id) const override;
+    bool serves_remote(const forkfs::String& endpoint, const forkfs::String& repository_id) const override;
 
     RemoteRevisionProvider& remote() { return remote_; }
     const RemoteRevisionProvider& remote() const { return remote_; }
@@ -84,10 +84,10 @@ public:
 private:
     TieredRevisionService(Container& container,
                           RemoteServiceConfig remote_cfg,
-                          std::string remote_name);
+                          forkfs::String remote_name);
 
     struct PinEntry {
-        std::string pin_id;
+        forkfs::String pin_id;
         std::vector<ObjectId> revisions;
         std::chrono::steady_clock::time_point next_renew{};
         uint32_t renew_failures = 0;
@@ -102,18 +102,18 @@ private:
 
     BackingSnapshot read_backing_snapshot_unlocked() const;
     void acquire_pin_unlocked(const std::vector<ObjectId>& revs,
-                              const std::string& reason,
+                              const forkfs::String& reason,
                               PinEntry& out);
     void install_pin_entry(const ObjectId& rev_id, PinEntry pe, bool require_existing);
     void schedule_pin_backoff(const ObjectId& rev_id,
-                              const std::string& expected_pin_id,
-                              const std::string& err);
+                              const forkfs::String& expected_pin_id,
+                              const forkfs::String& err);
     void renewal_loop();
     void release_all_pins_best_effort();
 
     Container& container_;
     RemoteRevisionProvider remote_;
-    std::string remote_name_;
+    forkfs::String remote_name_;
 
     // Serializes backing snapshot capture+application (strict lock order: refresh_mu_ -> Container::mutex_ -> mu_).
     std::mutex refresh_mu_;
@@ -135,7 +135,7 @@ private:
     std::atomic<uint64_t> cache_misses_{0};
     std::atomic<uint64_t> remote_fetches_{0};
     std::atomic<uint64_t> remote_errors_{0};
-    std::string last_error_;
+    forkfs::String last_error_;
 };
 
 } // namespace forkfs

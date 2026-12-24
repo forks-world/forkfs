@@ -45,18 +45,18 @@ struct ScopedFd {
     explicit ScopedFd(int f) : fd(f) {}
 };
 
-std::string to_lower(std::string_view s) {
-    std::string out(s);
+forkfs::String to_lower(std::string_view s) {
+    forkfs::String out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
 }
 
-std::string trim(std::string_view s) {
+forkfs::String trim(std::string_view s) {
     size_t b = 0;
     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
     size_t e = s.size();
     while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
-    return std::string(s.substr(b, e - b));
+    return forkfs::String(s.substr(b, e - b));
 }
 
 bool has_ctl_or_space(std::string_view s) {
@@ -87,7 +87,7 @@ bool is_valid_header_value(std::string_view s) {
     return true;
 }
 
-bool is_ip_literal(const std::string& host) {
+bool is_ip_literal(const forkfs::String& host) {
     struct in_addr v4{};
     struct in6_addr v6{};
     return ::inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
@@ -101,7 +101,7 @@ int remaining_ms(std::chrono::steady_clock::time_point deadline) {
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
 }
 
-bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline, std::string& err) {
+bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadline, forkfs::String& err) {
     while (true) {
         int timeout = remaining_ms(deadline);
         if (timeout <= 0) {
@@ -114,7 +114,7 @@ bool wait_fd(int fd, short events, std::chrono::steady_clock::time_point deadlin
         int r = ::poll(&pfd, 1, timeout);
         if (r < 0) {
             if (errno == EINTR) continue;
-            err = std::string("poll failed: ") + std::strerror(errno);
+            err = forkfs::String("poll failed: ") + std::strerror(errno);
             return false;
         }
         if (r == 0) {
@@ -135,35 +135,35 @@ public:
     virtual bool send_all(const void* data,
                           size_t len,
                           std::chrono::steady_clock::time_point deadline,
-                          std::string& err) = 0;
-    virtual bool recv_chunk(std::string& buf,
+                          forkfs::String& err) = 0;
+    virtual bool recv_chunk(forkfs::String& buf,
                             size_t max_total_bytes,
                             std::chrono::steady_clock::time_point deadline,
                             bool& eof_out,
-                            std::string& err) = 0;
+                            forkfs::String& err) = 0;
 };
 
-bool connect_tcp_socket(const std::string& host,
+bool connect_tcp_socket(const forkfs::String& host,
                         uint16_t port,
                         std::chrono::steady_clock::time_point deadline,
                         ScopedFd& out_sock,
-                        std::string& err) {
+                        forkfs::String& err) {
     struct addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
-    std::string port_str = std::to_string(port);
+    forkfs::String port_str = forkfs::to_string(port);
     int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
     if (gai != 0 || !res) {
-        err = std::string("DNS resolution failed for ") + host + ": " + gai_strerror(gai);
+        err = forkfs::String("DNS resolution failed for ") + host + ": " + gai_strerror(gai);
         return false;
     }
 
-    std::string last_err = "connect failed";
+    forkfs::String last_err = "connect failed";
     for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
         int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) {
-            last_err = std::string("socket failed: ") + std::strerror(errno);
+            last_err = forkfs::String("socket failed: ") + std::strerror(errno);
             continue;
         }
         ScopedFd cand(fd);
@@ -174,7 +174,7 @@ bool connect_tcp_socket(const std::string& host,
 #endif
         int fl = ::fcntl(fd, F_GETFL, 0);
         if (fl < 0 || ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-            last_err = std::string("fcntl failed: ") + std::strerror(errno);
+            last_err = forkfs::String("fcntl failed: ") + std::strerror(errno);
             continue;
         }
         int cr = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
@@ -192,9 +192,9 @@ bool connect_tcp_socket(const std::string& host,
                 cand.fd = -1;
                 break;
             }
-            last_err = std::string("connect error: ") + std::strerror(so_err ? so_err : errno);
+            last_err = forkfs::String("connect error: ") + std::strerror(so_err ? so_err : errno);
         } else {
-            last_err = std::string("connect failed: ") + std::strerror(errno);
+            last_err = forkfs::String("connect failed: ") + std::strerror(errno);
         }
     }
     ::freeaddrinfo(res);
@@ -212,7 +212,7 @@ public:
     bool send_all(const void* data,
                   size_t len,
                   std::chrono::steady_clock::time_point deadline,
-                  std::string& err) override {
+                  forkfs::String& err) override {
         const auto* p = static_cast<const unsigned char*>(data);
         size_t sent = 0;
         int flags = 0;
@@ -225,7 +225,7 @@ public:
             if (n < 0) {
                 if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                err = std::string("send failed: ") + std::strerror(errno);
+                err = forkfs::String("send failed: ") + std::strerror(errno);
                 return false;
             }
             if (n == 0) {
@@ -237,18 +237,18 @@ public:
         return true;
     }
 
-    bool recv_chunk(std::string& buf,
+    bool recv_chunk(forkfs::String& buf,
                     size_t max_total_bytes,
                     std::chrono::steady_clock::time_point deadline,
                     bool& eof_out,
-                    std::string& err) override {
+                    forkfs::String& err) override {
         eof_out = false;
         if (!wait_fd(sock_.fd, POLLIN, deadline, err)) return false;
         char tmp[16384];
         ssize_t n = ::recv(sock_.fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return true;
-            err = std::string("recv failed: ") + std::strerror(errno);
+            err = forkfs::String("recv failed: ") + std::strerror(errno);
             return false;
         }
         if (n == 0) {
@@ -312,7 +312,7 @@ bool decode_base64_pem_body(std::string_view b64, std::vector<unsigned char>& ou
 }
 
 // Loads one or more PEM X.509 certificates directly into CFArrayRef without touching any keychain.
-CFArrayRef load_pem_ca_anchors(const std::string& path, std::string& err) {
+CFArrayRef load_pem_ca_anchors(const forkfs::String& path, forkfs::String& err) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         err = "failed to open CA certificate file: " + path;
@@ -325,7 +325,7 @@ CFArrayRef load_pem_ca_anchors(const std::string& path, std::string& err) {
         return nullptr;
     }
     in.seekg(0, std::ios::beg);
-    std::string pem(static_cast<size_t>(sz), '\0');
+    forkfs::String pem(static_cast<size_t>(sz), '\0');
     if (!in.read(pem.data(), sz)) {
         err = "failed to read CA certificate file: " + path;
         return nullptr;
@@ -343,10 +343,10 @@ CFArrayRef load_pem_ca_anchors(const std::string& path, std::string& err) {
     std::vector<unsigned char> der;
     while (true) {
         size_t b = pem.find(kBegin, pos);
-        if (b == std::string::npos) break;
+        if (b == forkfs::String::npos) break;
         b += kBegin.size();
         size_t e = pem.find(kEnd, b);
-        if (e == std::string::npos) {
+        if (e == forkfs::String::npos) {
             CFRelease(anchors);
             err = "unterminated PEM certificate block in CA file: " + path;
             return nullptr;
@@ -382,11 +382,11 @@ CFArrayRef load_pem_ca_anchors(const std::string& path, std::string& err) {
     return anchors;
 }
 
-std::string cf_string_to_std(CFStringRef s) {
+forkfs::String cf_string_to_std(CFStringRef s) {
     if (!s) return {};
     CFIndex len = CFStringGetLength(s);
     CFIndex max_size = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
-    std::string out(static_cast<size_t>(max_size), '\0');
+    forkfs::String out(static_cast<size_t>(max_size), '\0');
     if (CFStringGetCString(s, out.data(), max_size, kCFStringEncodingUTF8)) {
         out.resize(std::strlen(out.c_str()));
         return out;
@@ -402,7 +402,7 @@ public:
         bool ready = false;
         bool failed = false;
         bool tls_verify_failed = false;
-        std::string error_msg;
+        forkfs::String error_msg;
         CFArrayRef custom_anchors = nullptr;
         ~State() {
             if (custom_anchors) CFRelease(custom_anchors);
@@ -425,7 +425,7 @@ public:
     static std::unique_ptr<AppleTlsStream> connect(const RevHttpEndpoint& ep,
                                                    const RevHttpClient::Options& opts,
                                                    std::chrono::steady_clock::time_point deadline,
-                                                   std::string& err,
+                                                   forkfs::String& err,
                                                    bool& client_err_out) {
         if (!opts.client_cert_path.empty() || !opts.client_key_path.empty()) {
             err = "PEM mTLS client certificates are not supported via macOS Network.framework; use Linux/OpenSSL or a local TLS proxy";
@@ -451,7 +451,7 @@ public:
 
         auto state = std::make_shared<State>();
         state->custom_anchors = custom_anchors;
-        const std::string host_copy = ep.host;
+        const forkfs::String host_copy = ep.host;
         const bool host_is_ip = is_ip_literal(ep.host);
 
         nw_parameters_t params = nw_parameters_create_secure_tcp(
@@ -496,10 +496,10 @@ public:
                             CFErrorRef cf_err = nullptr;
                             bool ok = SecTrustEvaluateWithError(trust, &cf_err);
                             if (!ok) {
-                                std::string detail = "TLS certificate verification failed";
+                                forkfs::String detail = "TLS certificate verification failed";
                                 if (cf_err) {
                                     CFStringRef desc = CFErrorCopyDescription(cf_err);
-                                    std::string s = cf_string_to_std(desc);
+                                    forkfs::String s = cf_string_to_std(desc);
                                     if (desc) CFRelease(desc);
                                     if (!s.empty()) detail += ": " + s;
                                     CFRelease(cf_err);
@@ -527,7 +527,7 @@ public:
             return nullptr;
         }
 
-        std::string port_str = std::to_string(ep.port);
+        forkfs::String port_str = forkfs::to_string(ep.port);
         nw_endpoint_t endpoint = nw_endpoint_create_host(ep.host.c_str(), port_str.c_str());
         if (!endpoint) {
             nw_release(params);
@@ -559,7 +559,7 @@ public:
                     state->failed = true;
                     if (state->error_msg.empty()) {
                         state->error_msg = "TLS handshake/certificate verification failed (status " +
-                                           std::to_string(code) + ")";
+                                           forkfs::to_string(code) + ")";
                     }
                     state->cv.notify_all();
                 } else if (nw_state == nw_connection_state_failed ||
@@ -568,11 +568,11 @@ public:
                     state->failed = true;
                     if (state->error_msg.empty()) {
                         if (dom == nw_error_domain_posix) {
-                            state->error_msg = std::string("connect failed: ") + std::strerror(code);
+                            state->error_msg = forkfs::String("connect failed: ") + std::strerror(code);
                         } else if (dom == nw_error_domain_dns) {
-                            state->error_msg = "DNS resolution failed (code " + std::to_string(code) + ")";
+                            state->error_msg = "DNS resolution failed (code " + forkfs::to_string(code) + ")";
                         } else {
-                            state->error_msg = "TLS connection failed (code " + std::to_string(code) + ")";
+                            state->error_msg = "TLS connection failed (code " + forkfs::to_string(code) + ")";
                         }
                     }
                     state->cv.notify_all();
@@ -602,13 +602,13 @@ public:
     bool send_all(const void* data,
                   size_t len,
                   std::chrono::steady_clock::time_point deadline,
-                  std::string& err) override {
+                  forkfs::String& err) override {
         if (len == 0) return true;
         struct SendWait {
             std::mutex mu;
             std::condition_variable cv;
             bool done = false;
-            std::string error_msg;
+            forkfs::String error_msg;
         };
         auto sw = std::make_shared<SendWait>();
         dispatch_data_t payload = dispatch_data_create(data, len, queue_, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
@@ -616,7 +616,7 @@ public:
             std::lock_guard lock(sw->mu);
             sw->done = true;
             if (nw_err) {
-                sw->error_msg = "TLS send failed (code " + std::to_string(nw_error_get_error_code(nw_err)) + ")";
+                sw->error_msg = "TLS send failed (code " + forkfs::to_string(nw_error_get_error_code(nw_err)) + ")";
             }
             sw->cv.notify_all();
         });
@@ -634,11 +634,11 @@ public:
         return true;
     }
 
-    bool recv_chunk(std::string& buf,
+    bool recv_chunk(forkfs::String& buf,
                     size_t max_total_bytes,
                     std::chrono::steady_clock::time_point deadline,
                     bool& eof_out,
-                    std::string& err) override {
+                    forkfs::String& err) override {
         eof_out = false;
         if (eof_) {
             eof_out = true;
@@ -649,8 +649,8 @@ public:
             std::condition_variable cv;
             bool done = false;
             bool eof = false;
-            std::string chunk;
-            std::string error_msg;
+            forkfs::String chunk;
+            forkfs::String error_msg;
         };
         auto rw = std::make_shared<RecvWait>();
         nw_connection_receive(conn_, 1, 16384,
@@ -677,7 +677,7 @@ public:
                                       } else if (dom == nw_error_domain_posix && code == ECONNRESET && is_complete) {
                                           rw->eof = true;
                                       } else {
-                                          rw->error_msg = "TLS receive failed (code " + std::to_string(code) + ")";
+                                          rw->error_msg = "TLS receive failed (code " + forkfs::to_string(code) + ")";
                                       }
                                   } else if (is_complete) {
                                       rw->eof = true;
@@ -756,12 +756,12 @@ struct ScopedSigpipeSuppress {
     ScopedSigpipeSuppress& operator=(const ScopedSigpipeSuppress&) = delete;
 };
 
-std::string openssl_last_error(const std::string& fallback) {
+forkfs::String openssl_last_error(const forkfs::String& fallback) {
     unsigned long code = ERR_get_error();
     if (code == 0) return fallback;
     char buf[256];
     ERR_error_string_n(code, buf, sizeof(buf));
-    return std::string(buf);
+    return forkfs::String(buf);
 }
 
 class OpenSslStream final : public HttpStream {
@@ -782,7 +782,7 @@ public:
     static std::unique_ptr<OpenSslStream> connect(const RevHttpEndpoint& ep,
                                                   const RevHttpClient::Options& opts,
                                                   std::chrono::steady_clock::time_point deadline,
-                                                  std::string& err,
+                                                  forkfs::String& err,
                                                   bool& client_err_out) {
         SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) {
@@ -912,7 +912,7 @@ public:
             }
             long verify_res = SSL_get_verify_result(ssl);
             if (verify_res != X509_V_OK) {
-                err = std::string("TLS certificate verification failed: ") +
+                err = forkfs::String("TLS certificate verification failed: ") +
                       X509_verify_cert_error_string(verify_res);
                 client_err_out = true;
             } else {
@@ -928,7 +928,7 @@ public:
     bool send_all(const void* data,
                   size_t len,
                   std::chrono::steady_clock::time_point deadline,
-                  std::string& err) override {
+                  forkfs::String& err) override {
         const auto* p = static_cast<const unsigned char*>(data);
         size_t sent = 0;
         while (sent < len) {
@@ -958,11 +958,11 @@ public:
         return true;
     }
 
-    bool recv_chunk(std::string& buf,
+    bool recv_chunk(forkfs::String& buf,
                     size_t max_total_bytes,
                     std::chrono::steady_clock::time_point deadline,
                     bool& eof_out,
-                    std::string& err) override {
+                    forkfs::String& err) override {
         eof_out = false;
         char tmp[16384];
         while (true) {
@@ -1011,12 +1011,12 @@ private:
 #endif
 
 bool decode_chunked_body(HttpStream& stream,
-                         std::string& raw_buf,
+                         forkfs::String& raw_buf,
                          size_t& pos,
                          size_t max_body_bytes,
                          std::chrono::steady_clock::time_point deadline,
                          Bytes& body_out,
-                         std::string& err) {
+                         forkfs::String& err) {
     body_out.clear();
     const size_t max_wire = max_body_bytes + 65536;
     constexpr size_t kMaxChunkLineBytes = 4096;
@@ -1034,10 +1034,10 @@ bool decode_chunked_body(HttpStream& stream,
         return true;
     };
 
-    auto ensure_line = [&](std::string& line_out) -> bool {
+    auto ensure_line = [&](forkfs::String& line_out) -> bool {
         while (true) {
             size_t crlf = raw_buf.find("\r\n", pos);
-            if (crlf != std::string::npos) {
+            if (crlf != forkfs::String::npos) {
                 if (crlf - pos > kMaxChunkLineBytes) {
                     err = "chunked HTTP line exceeds 4 KiB limit";
                     return false;
@@ -1072,10 +1072,10 @@ bool decode_chunked_body(HttpStream& stream,
     };
 
     while (true) {
-        std::string size_line;
+        forkfs::String size_line;
         if (!ensure_line(size_line)) return false;
         size_t semi = size_line.find(';');
-        std::string hex_part = trim(semi == std::string::npos ? std::string_view(size_line)
+        forkfs::String hex_part = trim(semi == forkfs::String::npos ? std::string_view(size_line)
                                                               : std::string_view(size_line).substr(0, semi));
         if (hex_part.empty()) {
             err = "empty chunk size in chunked HTTP response";
@@ -1090,7 +1090,7 @@ bool decode_chunked_body(HttpStream& stream,
         if (chunk_len == 0) {
             // Drain optional trailer headers until empty CRLF line.
             while (true) {
-                std::string trailer;
+                forkfs::String trailer;
                 if (!ensure_line(trailer)) return false;
                 if (trailer.empty()) break;
             }
@@ -1155,7 +1155,7 @@ RevHttpEndpoint rev_parse_http_endpoint(std::string_view url) {
         if (close == std::string_view::npos) {
             throw std::runtime_error("unterminated IPv6 literal in endpoint URL");
         }
-        ep.host = std::string(authority.substr(1, close - 1));
+        ep.host = forkfs::String(authority.substr(1, close - 1));
         std::string_view tail = authority.substr(close + 1);
         if (!tail.empty()) {
             if (tail.front() != ':') throw std::runtime_error("invalid port in endpoint URL");
@@ -1166,12 +1166,12 @@ RevHttpEndpoint rev_parse_http_endpoint(std::string_view url) {
     } else {
         size_t colon = authority.rfind(':');
         if (colon != std::string_view::npos) {
-            ep.host = std::string(authority.substr(0, colon));
+            ep.host = forkfs::String(authority.substr(0, colon));
             auto p = rev_parse_u64_string(authority.substr(colon + 1));
             if (!p || *p == 0 || *p > 65535) throw std::runtime_error("port out of range in endpoint URL");
             ep.port = static_cast<uint16_t>(*p);
         } else {
-            ep.host = std::string(authority);
+            ep.host = forkfs::String(authority);
         }
     }
 
@@ -1179,23 +1179,23 @@ RevHttpEndpoint rev_parse_http_endpoint(std::string_view url) {
         throw std::runtime_error("empty host in revision service endpoint URL");
     }
     while (!path.empty() && path.back() == '/') path.remove_suffix(1);
-    ep.base_path = std::string(path);
+    ep.base_path = forkfs::String(path);
     return ep;
 }
 
-RevHttpClient::RevHttpClient(const std::string& endpoint_url)
+RevHttpClient::RevHttpClient(const forkfs::String& endpoint_url)
     : RevHttpClient(endpoint_url, Options{}) {}
 
-RevHttpClient::RevHttpClient(const std::string& endpoint_url, const Options& options)
+RevHttpClient::RevHttpClient(const forkfs::String& endpoint_url, const Options& options)
     : ep_(rev_parse_http_endpoint(endpoint_url)), opts_(options) {}
 
-RevHttpResponse RevHttpClient::request(const std::string& method,
-                                       const std::string& path_and_query,
-                                       const std::map<std::string, std::string>& headers,
+RevHttpResponse RevHttpClient::request(const forkfs::String& method,
+                                       const forkfs::String& path_and_query,
+                                       const std::map<forkfs::String, forkfs::String>& headers,
                                        const Bytes& body) const {
     RevHttpResponse resp;
     if (!is_valid_http_token(method) || has_ctl_or_space(path_and_query) ||
-        path_and_query.find('#') != std::string::npos) {
+        path_and_query.find('#') != forkfs::String::npos) {
         resp.transport_error = "invalid HTTP method or request target";
         resp.client_error = true;
         return resp;
@@ -1231,21 +1231,21 @@ RevHttpResponse RevHttpClient::request(const std::string& method,
         stream = std::make_unique<PlainTcpStream>(std::move(sock));
     }
 
-    std::string port_str = std::to_string(ep_.port);
-    std::string full_target = ep_.base_path;
+    forkfs::String port_str = forkfs::to_string(ep_.port);
+    forkfs::String full_target = ep_.base_path;
     if (path_and_query.empty() || path_and_query.front() != '/') full_target.push_back('/');
     full_target += path_and_query;
 
-    std::string host_hdr = (ep_.host.find(':') != std::string::npos)
+    forkfs::String host_hdr = (ep_.host.find(':') != forkfs::String::npos)
                                ? ("[" + ep_.host + "]:" + port_str)
                                : (ep_.host + ":" + port_str);
 
-    std::string req_head = method + " " + full_target + " HTTP/1.1\r\n";
+    forkfs::String req_head = method + " " + full_target + " HTTP/1.1\r\n";
     req_head += "Host: " + host_hdr + "\r\n";
     req_head += "Connection: close\r\n";
-    req_head += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    req_head += "Content-Length: " + forkfs::to_string(body.size()) + "\r\n";
     for (const auto& [k, v] : headers) {
-        std::string lk = to_lower(k);
+        forkfs::String lk = to_lower(k);
         if (lk == "host" || lk == "connection" || lk == "content-length") continue;
         req_head += k + ": " + v + "\r\n";
     }
@@ -1260,22 +1260,22 @@ RevHttpResponse RevHttpClient::request(const std::string& method,
         return resp;
     }
 
-    std::string raw;
-    size_t hdr_end = std::string::npos;
+    forkfs::String raw;
+    size_t hdr_end = forkfs::String::npos;
     constexpr size_t kMaxHeaderBytes = 65536;
-    while (hdr_end == std::string::npos) {
+    while (hdr_end == forkfs::String::npos) {
         bool eof = false;
         if (!stream->recv_chunk(raw, opts_.max_response_bytes + kMaxHeaderBytes,
                                 io_deadline, eof, resp.transport_error)) {
             return resp;
         }
         hdr_end = raw.find("\r\n\r\n");
-        if ((hdr_end == std::string::npos && raw.size() > kMaxHeaderBytes) ||
-            (hdr_end != std::string::npos && hdr_end > kMaxHeaderBytes)) {
+        if ((hdr_end == forkfs::String::npos && raw.size() > kMaxHeaderBytes) ||
+            (hdr_end != forkfs::String::npos && hdr_end > kMaxHeaderBytes)) {
             resp.transport_error = "HTTP response headers exceed 64 KiB";
             return resp;
         }
-        if (hdr_end == std::string::npos && eof) {
+        if (hdr_end == forkfs::String::npos && eof) {
             resp.transport_error = "unexpected EOF before HTTP response headers completed";
             return resp;
         }
@@ -1322,7 +1322,7 @@ RevHttpResponse RevHttpClient::request(const std::string& method,
     }
 
     if (auto te = resp.headers.find("transfer-encoding");
-        te != resp.headers.end() && to_lower(te->second).find("chunked") != std::string::npos) {
+        te != resp.headers.end() && to_lower(te->second).find("chunked") != forkfs::String::npos) {
         raw.erase(0, body_pos);
         body_pos = 0;
         if (!decode_chunked_body(*stream, raw, body_pos, opts_.max_response_bytes,

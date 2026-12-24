@@ -4,7 +4,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
-#include <string>
+#include "forkfs_string.h"
 #include <string_view>
 #include <vector>
 
@@ -18,7 +18,7 @@ enum class Role {
 };
 
 struct Principal {
-    std::string id;
+    forkfs::String id;
     std::set<Role> roles;
 
     bool has_role(Role r) const { return roles.contains(r); }
@@ -34,16 +34,16 @@ struct Principal {
     }
     bool is_admin() const { return has_role(Role::Admin); }
 
-    std::vector<std::string> role_names() const;
+    std::vector<forkfs::String> role_names() const;
 };
 
 class AuthManager {
 public:
-    void add_token(std::string principal_id, std::set<Role> roles, std::string secret);
+    void add_token(forkfs::String principal_id, std::set<Role> roles, forkfs::String secret);
     // Parses "principal:role1,role2:secret"
     void add_token_spec(std::string_view spec);
     // Reads lines of "principal:role1,role2:secret" (# comments and blank lines ignored)
-    void load_tokens_file(const std::string& path);
+    void load_tokens_file(const forkfs::String& path);
 
     void set_allow_anonymous_admin(bool allow) { allow_anonymous_admin_ = allow; }
     bool has_tokens() const { return !entries_.empty(); }
@@ -54,7 +54,7 @@ public:
 private:
     struct TokenEntry {
         Principal principal;
-        std::string secret;
+        forkfs::String secret;
     };
     std::vector<TokenEntry> entries_;
     bool allow_anonymous_admin_ = false;
@@ -62,7 +62,7 @@ private:
 
 class AuditLogger {
 public:
-    explicit AuditLogger(const std::string& path = {});
+    explicit AuditLogger(const forkfs::String& path = {});
 
     // Logs structured JSON audit record (never logs bearer tokens or payload bytes).
     void log(std::string_view request_id,

@@ -14,7 +14,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <string>
+#include "forkfs_string.h"
 #include <utility>
 #include <vector>
 
@@ -23,11 +23,11 @@ namespace forkfs {
 class RevisionServiceError : public std::runtime_error {
 public:
     int http_status = 0;
-    std::string code;
+    forkfs::String code;
     bool retryable = false;
 
-    RevisionServiceError(int status, std::string err_code, const std::string& msg, bool is_retryable = false)
-        : std::runtime_error(msg),
+    RevisionServiceError(int status, forkfs::String err_code, const forkfs::String& msg, bool is_retryable = false)
+        : std::runtime_error(msg.c_str()),
           http_status(status),
           code(std::move(err_code)),
           retryable(is_retryable) {}
@@ -41,31 +41,31 @@ struct RevisionMeta {
     ObjectId inventory_root{};
     uint64_t object_count = 0;
     uint64_t payload_bytes = 0;
-    std::vector<std::string> codecs_used;
-    std::string verified_at;
+    std::vector<forkfs::String> codecs_used;
+    forkfs::String verified_at;
 };
 
 struct RefHead {
-    std::string name;
+    forkfs::String name;
     ObjectId revision_id{};
     ObjectId manifest_id{};
     uint64_t generation = 0;
-    std::string updated_at;
-    std::string publisher;
-    std::string durability;
+    forkfs::String updated_at;
+    forkfs::String publisher;
+    forkfs::String durability;
 };
 
 struct PublishReceipt {
-    std::string receipt_id;
-    std::string request_id;
-    std::string repository_id;
-    std::string ref;
+    forkfs::String receipt_id;
+    forkfs::String request_id;
+    forkfs::String repository_id;
+    forkfs::String ref;
     ObjectId revision_id{};
     ObjectId manifest_id{};
     ObjectId inventory_root{};
     uint64_t generation = 0;
-    std::string durability;
-    std::string committed_at;
+    forkfs::String durability;
+    forkfs::String committed_at;
 };
 
 struct ClosureSummary {
@@ -81,8 +81,8 @@ class RevisionProvider {
 public:
     virtual ~RevisionProvider() = default;
     virtual bool is_remote() const = 0;
-    virtual std::optional<RefHead> resolve_ref(const std::string& ref_name) = 0;
-    virtual std::vector<RefHead> list_refs(const std::string& prefix = "") = 0;
+    virtual std::optional<RefHead> resolve_ref(const forkfs::String& ref_name) = 0;
+    virtual std::vector<RefHead> list_refs(const forkfs::String& prefix = "") = 0;
     virtual std::optional<RevisionMeta> get_revision_meta(const ObjectId& revision_id) = 0;
     virtual Bytes get_object(const ObjectId& id) = 0;
 };
@@ -94,7 +94,7 @@ class PublishPinGuard {
 public:
     PublishPinGuard() = default;
     PublishPinGuard(Container& container, const ObjectId& revision_id);
-    static PublishPinGuard adopt(Container& container, std::string existing_pin_id);
+    static PublishPinGuard adopt(Container& container, forkfs::String existing_pin_id);
     ~PublishPinGuard();
 
     PublishPinGuard(const PublishPinGuard&) = delete;
@@ -102,12 +102,12 @@ public:
     PublishPinGuard(PublishPinGuard&& other) noexcept;
     PublishPinGuard& operator=(PublishPinGuard&& other) noexcept;
 
-    const std::string& pin_id() const { return pin_id_; }
+    const forkfs::String& pin_id() const { return pin_id_; }
     void release();
 
 private:
     Container* container_ = nullptr;
-    std::string pin_id_;
+    forkfs::String pin_id_;
 };
 
 // RAII guard protecting staged object IDs imported across bounded streaming batches
@@ -138,13 +138,13 @@ public:
     explicit LocalRevisionProvider(Container& container) : container_(container) {}
 
     bool is_remote() const override { return false; }
-    std::optional<RefHead> resolve_ref(const std::string& ref_name) override;
-    std::vector<RefHead> list_refs(const std::string& prefix = "") override;
+    std::optional<RefHead> resolve_ref(const forkfs::String& ref_name) override;
+    std::vector<RefHead> list_refs(const forkfs::String& prefix = "") override;
     std::optional<RevisionMeta> get_revision_meta(const ObjectId& revision_id) override;
     Bytes get_object(const ObjectId& id) override;
 
     // Resolves either a named local revision (`\0forkfs-history/revision/<name>`) or a 64-hex revision ID.
-    ObjectId resolve_revision_selector(const std::string& name_or_hex) const;
+    ObjectId resolve_revision_selector(const forkfs::String& name_or_hex) const;
 
     // Returns [oldest_ancestor, ..., target_revision] in parent-first order.
     std::vector<ObjectId> ancestor_chain_parent_first(const ObjectId& target_revision) const;
@@ -188,10 +188,10 @@ public:
 
     // Atomically binds `\0forkfs-history/revision/<local_name>` to an already-imported FFREV001 revision.
     // Returns true if newly bound, false if already bound to the identical revision_id.
-    bool bind_local_revision(const std::string& local_name, const ObjectId& revision_id);
+    bool bind_local_revision(const forkfs::String& local_name, const ObjectId& revision_id);
 
     // Removes `\0forkfs-history/revision/<local_name>` if it currently points to `expected_revision_id`.
-    void unbind_local_revision(const std::string& local_name, const ObjectId& expected_revision_id);
+    void unbind_local_revision(const forkfs::String& local_name, const ObjectId& expected_revision_id);
 
     Container& container() { return container_; }
     const Container& container() const { return container_; }

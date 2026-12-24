@@ -65,7 +65,7 @@ void test_wire_json_and_hex() {
     auto ctrl = rev_parse_json_strict("{\"a\":\"\x01\"}");
     check(!ctrl.ok, "unescaped control char rejected");
 
-    std::string deep(100, '[');
+    forkfs::String deep(100, '[');
     deep.append(100, ']');
     check(!rev_parse_json_strict(deep).ok, "excessive nesting rejected");
 }
@@ -118,7 +118,7 @@ void test_pack_and_inventory_wire() {
     auto append_le64 = [](Bytes& out, uint64_t v) {
         for (int i = 0; i < 8; ++i) out.push_back(static_cast<unsigned char>((v >> (8 * i)) & 0xFF));
     };
-    auto build_leaf = [&](const std::string& prefix, const std::vector<RevInventoryEntry>& entries) -> Bytes {
+    auto build_leaf = [&](const forkfs::String& prefix, const std::vector<RevInventoryEntry>& entries) -> Bytes {
         Bytes raw;
         raw.insert(raw.end(), {'F', 'F', 'I', 'N', '0', '0', '0', '1'});
         raw.push_back(0); // leaf
@@ -198,25 +198,25 @@ void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::pa
     ObjectId rev3_id{};
     ObjectId pin_rev1_id{};
     ObjectId pin_rev2_id{};
-    std::string persisted_pin_id;
+    forkfs::String persisted_pin_id;
 
     {
         Container c(dir_a.string());
         Namespace fs(c);
         fs.initialize();
         fs.write("/alpha.txt", to_bytes("alpha-v1-content-12345"));
-        std::string r1_hex = fs.snapshot("v1");
+        forkfs::String r1_hex = fs.snapshot("v1");
         rev1_id = *rev_hex_decode_32(r1_hex);
 
         fs.write("/beta.txt", to_bytes("beta-v2-content-67890"));
         fs.set_xattr("/beta.txt", "user.tag", to_bytes("v2tag"), Namespace::XattrPolicy::Upsert);
-        std::string r2_hex = fs.snapshot("v2");
+        forkfs::String r2_hex = fs.snapshot("v2");
         rev2_id = *rev_hex_decode_32(r2_hex);
 
         // Large-ish multi-chunk file in v3
         Bytes big(140 * 1024, 0x5A);
         fs.write("/big.bin", big);
-        std::string r3_hex = fs.snapshot("v3");
+        forkfs::String r3_hex = fs.snapshot("v3");
         rev3_id = *rev_hex_decode_32(r3_hex);
 
         // LocalRevisionProvider ancestry & closure checks
@@ -268,7 +268,7 @@ void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::pa
         fs.mkdir("/z_subtree");
         fs.write("/z_subtree/deep1.txt", to_bytes("deep-payload-one"));
         fs.write("/z_subtree/deep2.txt", to_bytes("deep-payload-two"));
-        std::string r_base_hex = fs.snapshot("overlap-base");
+        forkfs::String r_base_hex = fs.snapshot("overlap-base");
         ObjectId r_base_id = *rev_hex_decode_32(r_base_hex);
         auto base_closure = local.collect_closure(r_base_id);
 
@@ -279,11 +279,11 @@ void test_publish_pin_gc_protection_and_local_provider(const std::filesystem::pa
         for (const auto& [oid, _] : base_closure.objects) {
             Bytes raw = local.get_object(oid);
             if (raw.size() >= 108 && std::memcmp(raw.data(), "FFTRNO01", 8) == 0) {
-                fs.write("/0_mirror/node_" + std::to_string(mirror_idx++), raw);
+                fs.write("/0_mirror/node_" + forkfs::to_string(mirror_idx++), raw);
             }
         }
         check(mirror_idx > 0, "found FFTRNO01 metadata nodes to mirror into file payloads");
-        std::string r_ov_hex = fs.snapshot("overlap-tip");
+        forkfs::String r_ov_hex = fs.snapshot("overlap-tip");
         ObjectId r_ov_id = *rev_hex_decode_32(r_ov_hex);
         auto ov_closure = local.collect_closure(r_ov_id);
 
@@ -447,14 +447,14 @@ void test_http_client_loopback() {
             int cli = ::accept(srv, nullptr, nullptr);
             if (cli < 0) break;
             char buf[4096];
-            std::string req;
-            while (req.find("\r\n\r\n") == std::string::npos) {
+            forkfs::String req;
+            while (req.find("\r\n\r\n") == forkfs::String::npos) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            std::string reply;
-            if (req.find("GET /fixed ") != std::string::npos) {
+            forkfs::String reply;
+            if (req.find("GET /fixed ") != forkfs::String::npos) {
                 reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Test: yes\r\nConnection: close\r\n\r\nhello";
             } else {
                 reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
@@ -471,7 +471,7 @@ void test_http_client_loopback() {
         ::close(srv);
     });
 
-    RevHttpClient client("http://127.0.0.1:" + std::to_string(port));
+    RevHttpClient client("http://127.0.0.1:" + forkfs::to_string(port));
     auto r1 = client.request("GET", "/fixed");
     check(r1.transport_error.empty() && r1.status == 200, "fixed HTTP GET succeeded");
     check(r1.body == to_bytes("hello"), "fixed body matches");
@@ -531,14 +531,14 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
     Namespace ns(c);
     ns.initialize();
     ns.write("/a.txt", to_bytes("async-verify-test"));
-    std::string rev_hex = ns.snapshot("s1");
+    forkfs::String rev_hex = ns.snapshot("s1");
     auto rev_id_opt = rev_hex_decode_32(rev_hex);
     check(rev_id_opt.has_value(), "decode snapshot revision_id");
     LocalRevisionProvider local(c);
     ClosureSummary closure = local.collect_closure(*rev_id_opt);
     RevDescriptor desc = *rev_decode_descriptor(local.get_object(*rev_id_opt));
-    std::string man_hex = rev_hex_encode(desc.manifest_id);
-    std::string repo_id = c.repository_id();
+    forkfs::String man_hex = rev_hex_encode(desc.manifest_id);
+    forkfs::String repo_id = c.repository_id();
 
     int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     check(srv >= 0, "create caps/async test socket");
@@ -562,11 +562,11 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
     std::mutex ready_mu;
 
     std::thread server([&]() {
-        auto send_http = [](int cli, int status, const std::string& body) {
-            std::string status_text = (status == 200) ? "OK" : (status == 201 ? "Created" : (status == 202 ? "Accepted" : "Error"));
-            std::string reply = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+        auto send_http = [](int cli, int status, const forkfs::String& body) {
+            forkfs::String status_text = (status == 200) ? "OK" : (status == 201 ? "Created" : (status == 202 ? "Accepted" : "Error"));
+            forkfs::String reply = "HTTP/1.1 " + forkfs::to_string(status) + " " + status_text +
                                 "\r\nContent-Type: application/json\r\nContent-Length: " +
-                                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+                                forkfs::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
             size_t off = 0;
             while (off < reply.size()) {
                 ssize_t n = ::send(cli, reply.data() + off, reply.size() - off, 0);
@@ -582,31 +582,31 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                 break;
             }
             char buf[4096];
-            std::string req;
-            size_t hdr_end = std::string::npos;
-            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+            forkfs::String req;
+            size_t hdr_end = forkfs::String::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == forkfs::String::npos) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            if (hdr_end == std::string::npos) {
+            if (hdr_end == forkfs::String::npos) {
                 ::close(cli);
                 continue;
             }
             // Drain Content-Length body if present
             size_t cl = 0;
-            std::string hdrs = req.substr(0, hdr_end);
+            forkfs::String hdrs = req.substr(0, hdr_end);
             for (size_t p = 0; p < hdrs.size(); ) {
                 size_t nl = hdrs.find("\r\n", p);
-                std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                forkfs::String line = (nl == forkfs::String::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
                 if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
                     cl = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
                 }
-                if (nl == std::string::npos) break;
+                if (nl == forkfs::String::npos) break;
                 p = nl + 2;
             }
             size_t body_have = req.size() - (hdr_end + 4);
-            std::string req_body = req.substr(hdr_end + 4);
+            forkfs::String req_body = req.substr(hdr_end + 4);
             while (body_have < cl) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
@@ -614,9 +614,9 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                 body_have += static_cast<size_t>(n);
             }
 
-            std::string first_line = hdrs.substr(0, hdrs.find("\r\n"));
+            forkfs::String first_line = hdrs.substr(0, hdrs.find("\r\n"));
             if (first_line.find("GET /v1/repositories/" + repo_id + "/capabilities ") == 0) {
-                std::string packs_arr = drop_codec.load() ? "[]" : "[\"FFPK0001\"]";
+                forkfs::String packs_arr = drop_codec.load() ? "[]" : "[\"FFPK0001\"]";
                 send_http(cli, 200,
                           "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
                               "\",\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
@@ -640,7 +640,7 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                 }
                 send_http(cli, 202, "{\"upload_id\":\"upl_async\",\"state\":\"verifying\"}");
             } else if (first_line.find("POST /v1/repositories/" + repo_id + "/uploads/upl_async/renew ") == 0) {
-                if (req_body.find("\"lease_seconds\":\"1\"") == std::string::npos) {
+                if (req_body.find("\"lease_seconds\":\"1\"") == forkfs::String::npos) {
                     send_http(cli, 400, "{\"error\":{\"code\":\"INVALID_ARGUMENT\",\"message\":\"missing lease_seconds\",\"retryable\":false}}");
                     ::close(cli);
                     continue;
@@ -665,7 +665,7 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
                     send_http(cli, 200, "{\"upload_id\":\"upl_async\",\"state\":\"committed\"}");
                 }
             } else if (first_line.find("POST /v1/repositories/" + repo_id + "/refs/async-ref:cas ") == 0) {
-                std::string zero64(64, '0');
+                forkfs::String zero64(64, '0');
                 send_http(cli, 200,
                           "{\"ref\":{\"name\":\"async-ref\",\"revision_id\":\"" + rev_hex +
                               "\",\"manifest_id\":\"" + man_hex + "\",\"generation\":\"1\"},"
@@ -684,7 +684,7 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
     drop_codec.store(true);
     {
         RemoteServiceConfig bad_cfg;
-        bad_cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+        bad_cfg.endpoint = "http://127.0.0.1:" + forkfs::to_string(port);
         bad_cfg.repository_id = repo_id;
         RemoteRevisionProvider bad_remote(bad_cfg);
         bool codec_rejected = false;
@@ -699,7 +699,7 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
     // 2. Verify negotiated limits clamp oversize values & preserve smaller server limits
     drop_codec.store(false);
     RemoteServiceConfig cfg;
-    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.endpoint = "http://127.0.0.1:" + forkfs::to_string(port);
     cfg.repository_id = repo_id;
     cfg.io_timeout_ms = 250;     // intentionally shorter than the 600ms async verification!
     cfg.verify_timeout_ms = 0;   // default: poll until terminal state up to server upload lifetime
@@ -750,7 +750,7 @@ void test_capabilities_and_async_verify_deadline(const std::filesystem::path& tm
 void test_named_remotes_persistence_and_gc(const std::filesystem::path& tmp) {
     auto cpath = tmp / "named_remotes_container";
     Container::create(cpath.string());
-    std::string repo_id;
+    forkfs::String repo_id;
     {
         Container c(cpath.string());
         repo_id = c.repository_id();
@@ -824,9 +824,9 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
     ns.write_at("/dir/sparse.bin", 65536, chunk_b);
     ns.write_at("/dir/sparse.bin", 131072, chunk_c);
     ns.punch_hole("/dir/sparse.bin", 65536, 65536);
-    std::string rev_hex = ns.snapshot("v1");
+    forkfs::String rev_hex = ns.snapshot("v1");
     ObjectId rev_id = *rev_hex_decode_32(rev_hex);
-    std::string repo_id = c.repository_id();
+    forkfs::String repo_id = c.repository_id();
     RepoIdBytes repo_bytes = *rev_hex_decode_16(repo_id);
 
     // Extract the complete closure into an in-memory map served over loopback HTTP.
@@ -856,11 +856,11 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
     std::atomic<bool> fail_next_batch{false};
 
     std::thread server([&]() {
-        auto send_raw = [](int cli, int status, const std::string& ctype, const Bytes& body) {
-            std::string st = (status == 200) ? "OK" : (status == 201 ? "Created" : "Error");
-            std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + st +
+        auto send_raw = [](int cli, int status, const forkfs::String& ctype, const Bytes& body) {
+            forkfs::String st = (status == 200) ? "OK" : (status == 201 ? "Created" : "Error");
+            forkfs::String hdr = "HTTP/1.1 " + forkfs::to_string(status) + " " + st +
                               "\r\nContent-Type: " + ctype +
-                              "\r\nContent-Length: " + std::to_string(body.size()) +
+                              "\r\nContent-Length: " + forkfs::to_string(body.size()) +
                               "\r\nConnection: close\r\n\r\n";
             Bytes wire(hdr.begin(), hdr.end());
             wire.insert(wire.end(), body.begin(), body.end());
@@ -876,34 +876,34 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
             if (cli < 0) break;
             if (stop.load()) { ::close(cli); break; }
             char buf[4096];
-            std::string req;
-            size_t hdr_end = std::string::npos;
-            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+            forkfs::String req;
+            size_t hdr_end = forkfs::String::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == forkfs::String::npos) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            if (hdr_end == std::string::npos) { ::close(cli); continue; }
+            if (hdr_end == forkfs::String::npos) { ::close(cli); continue; }
             size_t cl = 0;
-            std::string hdrs = req.substr(0, hdr_end);
+            forkfs::String hdrs = req.substr(0, hdr_end);
             for (size_t p = 0; p < hdrs.size();) {
                 size_t nl = hdrs.find("\r\n", p);
-                std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                forkfs::String line = (nl == forkfs::String::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
                 if (line.rfind("Content-Length:", 0) == 0 || line.rfind("content-length:", 0) == 0) {
                     cl = static_cast<size_t>(std::strtoull(line.c_str() + 15, nullptr, 10));
                 }
-                if (nl == std::string::npos) break;
+                if (nl == forkfs::String::npos) break;
                 p = nl + 2;
             }
-            std::string req_body = req.substr(hdr_end + 4);
+            forkfs::String req_body = req.substr(hdr_end + 4);
             while (req_body.size() < cl) {
                 ssize_t n = ::recv(cli, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req_body.append(buf, static_cast<size_t>(n));
             }
-            std::string first_line = hdrs.substr(0, hdrs.find("\r\n"));
+            forkfs::String first_line = hdrs.substr(0, hdrs.find("\r\n"));
             if (first_line.find("GET /v1/repositories/" + repo_id + "/capabilities ") == 0) {
-                std::string body = "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
+                forkfs::String body = "{\"protocol\":\"forkfs.revision-service/1\",\"repository_id\":\"" + repo_id +
                     "\",\"codecs\":{\"revisions\":[\"FFREV001\"],\"manifests\":[\"FFTREE01\"],"
                     "\"tree_nodes\":[\"FFTRNO01\"],\"packs\":[\"FFPK0001\"],\"inventory\":[\"FFIN0001\"]},"
                     "\"limits\":{\"max_object_bytes\":\"262144\",\"max_pack_records\":\"1024\","
@@ -923,8 +923,8 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
                     auto parsed = rev_parse_json_strict(req_body);
                     const auto& o = parsed.value.as_object();
                     const auto& scope = o.at("scope").as_object();
-                    std::string skind = scope.count("pin_id") ? "pin" : "revision";
-                    std::string sid = scope.count("pin_id") ? scope.at("pin_id").as_string()
+                    forkfs::String skind = scope.count("pin_id") ? "pin" : "revision";
+                    forkfs::String sid = scope.count("pin_id") ? scope.at("pin_id").as_string()
                                                             : scope.at("revision_id").as_string();
                     std::vector<RevPackRecord> recs;
                     for (const auto& item : o.at("object_ids").as_array()) {
@@ -943,7 +943,7 @@ void test_remote_tree_reader_cache_sparse_and_offline(const std::filesystem::pat
     });
 
     RemoteServiceConfig cfg;
-    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.endpoint = "http://127.0.0.1:" + forkfs::to_string(port);
     cfg.repository_id = repo_id;
     cfg.max_retries = 0;
     RemoteRevisionProvider remote(cfg);
@@ -1011,7 +1011,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     ObjectId rev_reconcile{};
     ObjectId rev_cancel{};
     ObjectId rev_conflict{};
-    std::string repo_id;
+    forkfs::String repo_id;
 
     // 1. Container persistence + JSON roundtrip + survive reopen & offline GC
     Container::create(dir.string());
@@ -1055,8 +1055,8 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         c.put_publish_receipt("rcpt_shared", R"({"receipt_id":"rcpt_shared","ref":"dest2"})", "dest2-scope");
         auto r_d1 = c.get_publish_receipt("rcpt_shared", "dest1-scope");
         auto r_d2 = c.get_publish_receipt("rcpt_shared", "dest2-scope");
-        check(r_d1.has_value() && r_d1->find("dest1") != std::string::npos &&
-                  r_d2.has_value() && r_d2->find("dest2") != std::string::npos,
+        check(r_d1.has_value() && r_d1->find("dest1") != forkfs::String::npos &&
+                  r_d2.has_value() && r_d2->find("dest2") != forkfs::String::npos,
               "destination-scoped receipts with identical receipt_id stay isolated");
         check(c.get_publish_job("job_sample_01").has_value(), "get_publish_job finds saved job");
         check(c.get_publish_receipt("rcpt_sample_01").has_value(), "get_publish_receipt finds saved receipt");
@@ -1115,9 +1115,9 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     std::atomic<bool> delete_upload_entered{false};
     std::atomic<int> uploads_created{0};
     std::atomic<int> uploads_aborted{0};
-    std::string committed_receipt_json;
-    std::string committed_ikey;
-    std::string committed_rev_hex;
+    forkfs::String committed_receipt_json;
+    forkfs::String committed_ikey;
+    forkfs::String committed_rev_hex;
     std::mutex srv_mu;
     std::mutex delete_hold_mu;
     std::condition_variable delete_hold_cv;
@@ -1126,26 +1126,26 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         while (!stop.load()) {
             int cfd = ::accept(srv, nullptr, nullptr);
             if (cfd < 0) continue;
-            std::string req;
+            forkfs::String req;
             char buf[4096];
-            size_t hdr_end = std::string::npos;
-            while ((hdr_end = req.find("\r\n\r\n")) == std::string::npos) {
+            size_t hdr_end = forkfs::String::npos;
+            while ((hdr_end = req.find("\r\n\r\n")) == forkfs::String::npos) {
                 ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            if (hdr_end == std::string::npos) {
+            if (hdr_end == forkfs::String::npos) {
                 ::close(cfd);
                 continue;
             }
             size_t cl = 0;
             {
-                std::string hdrs = req.substr(0, hdr_end);
+                forkfs::String hdrs = req.substr(0, hdr_end);
                 size_t pos = hdrs.find("Content-Length:");
-                if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                if (pos != std::string::npos) {
+                if (pos == forkfs::String::npos) pos = hdrs.find("content-length:");
+                if (pos != forkfs::String::npos) {
                     size_t eol = hdrs.find("\r\n", pos);
-                    cl = static_cast<size_t>(std::stoull(hdrs.substr(pos + 15, eol - pos - 15)));
+                    cl = static_cast<size_t>(std::stoull(std::string(hdrs.substr(pos + 15, eol - pos - 15))));
                 }
             }
             while (req.size() < hdr_end + 4 + cl) {
@@ -1153,27 +1153,27 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                 if (n <= 0) break;
                 req.append(buf, static_cast<size_t>(n));
             }
-            std::string line = req.substr(0, req.find("\r\n"));
+            forkfs::String line = req.substr(0, req.find("\r\n"));
             size_t sp1 = line.find(' ');
             size_t sp2 = line.find(' ', sp1 + 1);
-            std::string method = line.substr(0, sp1);
-            std::string target = line.substr(sp1 + 1, sp2 - sp1 - 1);
-            std::string body = req.substr(hdr_end + 4, cl);
+            forkfs::String method = line.substr(0, sp1);
+            forkfs::String target = line.substr(sp1 + 1, sp2 - sp1 - 1);
+            forkfs::String body = req.substr(hdr_end + 4, cl);
 
-            auto get_hdr = [&](const std::string& name) -> std::string {
-                std::string hdrs = req.substr(0, hdr_end);
+            auto get_hdr = [&](const forkfs::String& name) -> forkfs::String {
+                forkfs::String hdrs = req.substr(0, hdr_end);
                 size_t p = hdrs.find(name + ":");
-                if (p == std::string::npos) return {};
+                if (p == forkfs::String::npos) return {};
                 size_t v0 = p + name.size() + 1;
                 while (v0 < hdrs.size() && hdrs[v0] == ' ') ++v0;
                 size_t v1 = hdrs.find("\r\n", v0);
                 return hdrs.substr(v0, v1 - v0);
             };
 
-            auto send_json = [&](int status, const std::string& j) {
-                std::string resp = "HTTP/1.1 " + std::to_string(status) + " OK\r\n"
+            auto send_json = [&](int status, const forkfs::String& j) {
+                forkfs::String resp = "HTTP/1.1 " + forkfs::to_string(status) + " OK\r\n"
                                    "Content-Type: application/json\r\n"
-                                   "Content-Length: " + std::to_string(j.size()) + "\r\n"
+                                   "Content-Length: " + forkfs::to_string(j.size()) + "\r\n"
                                    "Connection: close\r\n\r\n" + j;
                 (void)::send(cfd, resp.data(), resp.size(), 0);
             };
@@ -1204,38 +1204,38 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                                   "\"storage\":{\"state\":\"ready\",\"mode\":\"read_write\","
                                   "\"mount_generation\":\"1\",\"server_incarnation\":\"1\"}}");
                 }
-            } else if (method == "GET" && target.find("/receipts?") != std::string::npos) {
-                if (!committed_receipt_json.empty() && target.find(committed_ikey) != std::string::npos) {
+            } else if (method == "GET" && target.find("/receipts?") != forkfs::String::npos) {
+                if (!committed_receipt_json.empty() && target.find(committed_ikey) != forkfs::String::npos) {
                     send_json(200, committed_receipt_json);
                 } else {
                     send_json(404, R"({"error":{"code":"NOT_FOUND","message":"no receipt","retryable":false}})");
                 }
-            } else if (method == "GET" && target.find("/refs/") != std::string::npos) {
+            } else if (method == "GET" && target.find("/refs/") != forkfs::String::npos) {
                 if (!committed_rev_hex.empty()) {
                     send_json(200,
                               "{\"name\":\"main\",\"revision_id\":\"" + committed_rev_hex +
-                                  "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                                  "\",\"manifest_id\":\"" + forkfs::String(64, 'a') +
                                   "\",\"generation\":\"1\",\"updated_at\":\"2026-12-20T00:00:05Z\","
                                   "\"publisher\":\"test\",\"durability\":\"service-committed\"}");
                 } else {
                     send_json(404, R"({"error":{"code":"NOT_FOUND","message":"no ref","retryable":false}})");
                 }
-            } else if (method == "GET" && target.find("/revisions/") != std::string::npos) {
+            } else if (method == "GET" && target.find("/revisions/") != forkfs::String::npos) {
                 send_json(404, R"({"error":{"code":"NOT_FOUND","message":"not yet uploaded","retryable":false}})");
             } else if (method == "POST" && target.ends_with("/uploads")) {
                 int id = ++uploads_created;
                 if (expired_upload_once.exchange(false)) {
-                    send_json(201, "{\"upload_id\":\"upl_expired_" + std::to_string(id) +
+                    send_json(201, "{\"upload_id\":\"upl_expired_" + forkfs::to_string(id) +
                                        "\",\"state\":\"expired\",\"expires_at\":\"2020-01-01T00:00:00Z\"}");
                 } else {
-                    send_json(201, "{\"upload_id\":\"upl_" + std::to_string(id) +
+                    send_json(201, "{\"upload_id\":\"upl_" + forkfs::to_string(id) +
                                        "\",\"state\":\"open\",\"expires_at\":\"2099-01-01T00:00:00Z\"}");
                 }
             } else if (method == "POST" && target.ends_with("/renew")) {
                 send_json(200, R"({"expires_at":"2099-01-01T00:00:00Z"})");
             } else if (method == "POST" && target.ends_with("/objects:missing")) {
                 auto jp = rev_parse_json_strict(body);
-                std::string ids = jp.ok ? rev_serialize_json(jp.value.as_object().at("object_ids")) : "[]";
+                forkfs::String ids = jp.ok ? rev_serialize_json(jp.value.as_object().at("object_ids")) : "[]";
                 send_json(200, "{\"missing_object_ids\":" + ids + "}");
             } else if (method == "POST" && target.ends_with("/packs")) {
                 if (fail_pack_once.exchange(false)) {
@@ -1246,10 +1246,10 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
             } else if (method == "POST" && target.ends_with(":commit")) {
                 send_json(200,
                           "{\"revision_id\":\"" + rev_hex_encode(rev_reconcile) +
-                              "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                              "\",\"manifest_id\":\"" + forkfs::String(64, 'a') +
                               "\",\"parent_revision_id\":null,\"source_sequence\":\"1\","
                               "\"object_count\":\"1\",\"payload_bytes\":\"1\","
-                              "\"inventory_root\":\"" + std::string(64, 'b') +
+                              "\"inventory_root\":\"" + forkfs::String(64, 'b') +
                               "\",\"verified_at\":\"2026-12-20T00:00:05Z\"}");
             } else if (method == "POST" && target.ends_with(":cas")) {
                 if (timeout_cas_before_commit_once.exchange(false)) {
@@ -1259,14 +1259,14 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                     send_json(409, R"({"error":{"code":"REF_CONFLICT","message":"gen mismatch","retryable":false}})");
                 } else {
                     auto jp = rev_parse_json_strict(body);
-                    std::string rhex = jp.value.as_object().at("revision_id").as_string();
-                    std::string ikey = get_hdr("Idempotency-Key");
-                    std::string rcpt =
+                    forkfs::String rhex = jp.value.as_object().at("revision_id").as_string();
+                    forkfs::String ikey = get_hdr("Idempotency-Key");
+                    forkfs::String rcpt =
                         "{\"receipt_id\":\"rcpt_001\",\"request_id\":\"" + ikey +
                         "\",\"repository_id\":\"" + repo_id +
                         "\",\"ref\":\"main\",\"revision_id\":\"" + rhex +
-                        "\",\"manifest_id\":\"" + std::string(64, 'a') +
-                        "\",\"inventory_root\":\"" + std::string(64, 'b') +
+                        "\",\"manifest_id\":\"" + forkfs::String(64, 'a') +
+                        "\",\"inventory_root\":\"" + forkfs::String(64, 'b') +
                         "\",\"generation\":\"1\",\"durability\":\"service-committed\","
                         "\"committed_at\":\"2026-12-20T00:00:05Z\"}";
                     committed_receipt_json = rcpt;
@@ -1280,13 +1280,13 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                     } else {
                         send_json(200,
                                   "{\"ref\":{\"name\":\"main\",\"revision_id\":\"" + rhex +
-                                      "\",\"manifest_id\":\"" + std::string(64, 'a') +
+                                      "\",\"manifest_id\":\"" + forkfs::String(64, 'a') +
                                       "\",\"generation\":\"1\",\"updated_at\":\"2026-12-20T00:00:05Z\","
                                       "\"publisher\":\"test\",\"durability\":\"service-committed\"},"
                                       "\"receipt\":" + rcpt + "}");
                     }
                 }
-            } else if (method == "DELETE" && target.find("/uploads/") != std::string::npos) {
+            } else if (method == "DELETE" && target.find("/uploads/") != forkfs::String::npos) {
                 ++uploads_aborted;
                 if (hold_delete_upload.load()) {
                     delete_upload_entered.store(true);
@@ -1294,7 +1294,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
                     std::unique_lock<std::mutex> hlk(delete_hold_mu);
                     delete_hold_cv.wait(hlk, [&] { return !hold_delete_upload.load() || stop.load(); });
                 }
-                std::string resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                forkfs::String resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 (void)::send(cfd, resp.data(), resp.size(), 0);
             } else {
                 send_json(404, R"({"error":{"code":"NOT_FOUND","message":"unhandled","retryable":false}})");
@@ -1304,14 +1304,14 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     });
 
     RemoteServiceConfig cfg;
-    cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
+    cfg.endpoint = "http://127.0.0.1:" + forkfs::to_string(port);
     cfg.repository_id = repo_id;
     cfg.max_retries = 0;
     RemoteRevisionProvider remote(cfg);
 
     // (a) CAS response lost after server commit -> pin survives forget + GC -> resume reconciles receipt!
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         PublishOptions opts;
         opts.revision_selector = "r_reconcile";
@@ -1358,9 +1358,9 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         check(uploads_created.load() == uploads_before_resume,
               "reconciled resume performed zero redundant uploads");
         check(c.list_publish_pins().empty(), "successful resume releases publish_pin");
-        std::string status_json = run_remote_revision_command(c, {"fs-publish-status", job.job_id});
-        check(status_json.find("\"receipt_id\":\"rcpt_001\"") != std::string::npos &&
-                  status_json.find("\"receipt\":{") != std::string::npos,
+        forkfs::String status_json = run_remote_revision_command(c, {"fs-publish-status", job.job_id});
+        check(status_json.find("\"receipt_id\":\"rcpt_001\"") != forkfs::String::npos &&
+                  status_json.find("\"receipt\":{") != forkfs::String::npos,
               "reconciled destination-scoped receipt persisted and returned by fs-publish-status");
         auto done_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(job.job_id)).value);
         check(done_job.state == "REMOTE_PUBLISHED" && done_job.receipt_id == "rcpt_001",
@@ -1369,7 +1369,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (a1b) Non-retryable parse/502 error AFTER CAS commits MUST retain publish_pin and still reconcile!
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         corrupt_cas_json_once.store(true);
         PublishOptions opts;
@@ -1383,7 +1383,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
             got_proto_err = (!e.retryable && e.code == "PROTOCOL_ERROR");
         }
         check(got_proto_err, "corrupt CAS response produces non-retryable PROTOCOL_ERROR");
-        std::string jid;
+        forkfs::String jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-corrupt-cas-json") {
@@ -1400,7 +1400,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (a2) Cancelling a job whose CAS committed remotely reconciles REMOTE_PUBLISHED & refuses CANCELLED!
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         drop_cas_once.store(true);
         PublishOptions opts;
@@ -1415,7 +1415,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "simulated CAS drop for cancel reconciliation");
 
-        std::string uncertain_jid;
+        forkfs::String uncertain_jid;
         for (const auto& [jid, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-cancel-reconcile-test") uncertain_jid = jid;
@@ -1426,7 +1426,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)RemoteRevisionProvider::cancel_publish_job(c, uncertain_jid, &remote);
         } catch (const std::runtime_error& e) {
-            cancel_reconciled_rejected = std::string(e.what()).find("already published") != std::string::npos;
+            cancel_reconciled_rejected = forkfs::String(e.what()).find("already published") != forkfs::String::npos;
         }
         check(cancel_reconciled_rejected, "cancel_publish_job refuses to cancel reconciled committed CAS");
         auto rec_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(uncertain_jid)).value);
@@ -1438,7 +1438,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (a3) Preserves persisted destination on fs-publish-resume even if named remote profile changes!
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         c.set_remote("origin", cfg.endpoint, repo_id);
         fail_pack_once.store(true);
@@ -1455,7 +1455,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "initial named-remote publish failed on pack drop");
 
-        std::string jid;
+        forkfs::String jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-dest-preserve") jid = id;
@@ -1470,7 +1470,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--remote", "origin"});
         } catch (const std::runtime_error& e) {
-            mismatched_remote_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+            mismatched_remote_rejected = forkfs::String(e.what()).find("persisted destination") != forkfs::String::npos;
         }
         check(mismatched_remote_rejected, "explicit --remote matching changed profile is rejected");
 
@@ -1479,7 +1479,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)run_remote_revision_command(c, {"fs-publish-resume", jid, "--endpoint", "http://127.0.0.1:1"});
         } catch (const std::runtime_error& e) {
-            mismatched_ep_rejected = std::string(e.what()).find("persisted destination") != std::string::npos;
+            mismatched_ep_rejected = forkfs::String(e.what()).find("persisted destination") != forkfs::String::npos;
         }
         check(mismatched_ep_rejected, "explicit --endpoint override is rejected for existing publish job");
 
@@ -1488,12 +1488,12 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
             (void)run_remote_revision_command(
                 c, {"fs-publish-resume", jid, "--repo-id", "ffffffffffffffffffffffffffffffff"});
         } catch (const std::runtime_error& e) {
-            mismatched_repo_rejected = std::string(e.what()).find("persisted repository_id") != std::string::npos;
+            mismatched_repo_rejected = forkfs::String(e.what()).find("persisted repository_id") != forkfs::String::npos;
         }
         check(mismatched_repo_rejected, "explicit --repo-id override is rejected for existing publish job");
 
         // Resuming without destination flags uses the job's persisted endpoint & repository_id and succeeds!
-        std::string resumed_json = run_remote_revision_command(c, {"fs-publish-resume", jid});
+        forkfs::String resumed_json = run_remote_revision_command(c, {"fs-publish-resume", jid});
         auto rj = rev_parse_json_strict(resumed_json);
         check(rj.ok && rj.value.as_object().at("job_id").as_string() == jid,
               "fs-publish-resume without flags uses persisted job destination even after named remote changed");
@@ -1516,13 +1516,13 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
             slash_failed = (e.code == "TRANSIENT_IO");
         }
         check(slash_failed, "trailing-slash endpoint publish failed on pack drop");
-        std::string slash_jid;
+        forkfs::String slash_jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-slash-endpoint-norm") slash_jid = id;
         }
         check(!slash_jid.empty(), "found trailing-slash endpoint job");
-        std::string slash_resumed =
+        forkfs::String slash_resumed =
             run_remote_revision_command(c, {"fs-publish-resume", slash_jid, "--endpoint", slash_cfg.endpoint});
         auto srj = rev_parse_json_strict(slash_resumed);
         check(srj.ok && srj.value.as_object().at("job_id").as_string() == slash_jid,
@@ -1532,7 +1532,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (b) Pack failure -> cancel_publish_job aborts remote upload + releases local pin
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         fail_pack_once.store(true);
         PublishOptions opts;
@@ -1547,7 +1547,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "simulated pack failure throws retryable error");
 
-        std::string cancel_job_id;
+        forkfs::String cancel_job_id;
         for (const auto& [jid, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-cancel-test") {
@@ -1569,7 +1569,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (c) Non-retryable 409 REF_CONFLICT marks FAILED and immediately releases publish_pin
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         conflict_cas_once.store(true);
         PublishOptions opts;
@@ -1588,7 +1588,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (d) Expired upload tombstone on resume triggers fresh upload attempt while preserving original CAS key
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         expired_upload_once.store(true);
         PublishOptions opts;
@@ -1607,7 +1607,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (e) Concurrent resume_publish_job during cancel_publish_job is rejected while cancel owns slot
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         fail_pack_once.store(true);
         PublishOptions opts;
@@ -1622,7 +1622,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "setup failed job for concurrent cancel/resume slot test");
 
-        std::string race_jid;
+        forkfs::String race_jid;
         for (const auto& [jid, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-cancel-slot-race") race_jid = jid;
@@ -1632,7 +1632,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         delete_upload_entered.store(false);
         hold_delete_upload.store(true);
         PublishJobRecord cancel_res;
-        std::string cancel_err;
+        forkfs::String cancel_err;
         std::thread cancel_thr([&]() {
             try {
                 cancel_res = RemoteRevisionProvider::cancel_publish_job(c, race_jid, &remote);
@@ -1653,7 +1653,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)remote.resume_publish_job(local, race_jid);
         } catch (const std::runtime_error& e) {
-            resume_rejected = std::string(e.what()).find("already active or cancelling") != std::string::npos;
+            resume_rejected = forkfs::String(e.what()).find("already active or cancelling") != forkfs::String::npos;
         }
         check(resume_rejected, "concurrent resume_publish_job rejected while cancel owns coordinator slot");
 
@@ -1671,7 +1671,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
 
     // (f) Pre-CAS non-retryable 401 while resuming an uncertain-CAS job preserves cas_attempted & pin
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         drop_cas_once.store(true);
         PublishOptions opts;
@@ -1686,7 +1686,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "setup uncertain-CAS job for pre-CAS 401 test");
 
-        std::string jid;
+        forkfs::String jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-uncertain-401-resume") jid = id;
@@ -1727,7 +1727,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     // (g) Cancelling an active resume of an uncertain-CAS job MUST NOT finalize CANCELLED in the worker;
     // the worker exits preserving cas_attempted & pin, and cancel_publish_job reconciles the committed receipt!
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         drop_cas_once.store(true);
         PublishOptions opts;
@@ -1742,7 +1742,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(failed, "setup uncertain-CAS job for active resume cancel test");
 
-        std::string jid;
+        forkfs::String jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-active-cancel-uncertain-cas") jid = id;
@@ -1753,7 +1753,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         RemoteRevisionProvider fresh_remote(cfg);
         caps_entered.store(false);
         hold_caps.store(true);
-        std::string resume_err;
+        forkfs::String resume_err;
         std::thread resume_thr([&]() {
             try {
                 (void)fresh_remote.resume_publish_job(local, jid);
@@ -1770,7 +1770,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
 
         // Start offline cancel_publish_job(c, jid, nullptr): it signals cancel_requested and waits for the worker.
-        std::string offline_cancel_err;
+        forkfs::String offline_cancel_err;
         std::thread cancel_thr([&]() {
             try {
                 (void)RemoteRevisionProvider::cancel_publish_job(c, jid, nullptr);
@@ -1789,9 +1789,9 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         resume_thr.join();
         cancel_thr.join();
 
-        check(resume_err.find("cancelled") != std::string::npos,
+        check(resume_err.find("cancelled") != forkfs::String::npos,
               "active resume stopped on cancel signal");
-        check(offline_cancel_err.find("CAS outcome is uncertain") != std::string::npos,
+        check(offline_cancel_err.find("CAS outcome is uncertain") != forkfs::String::npos,
               "offline cancel still saw uncertain CAS instead of worker finalizing CANCELLED");
         auto after_cancel = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
         check(after_cancel.state == "FAILED" && after_cancel.cas_attempted && !after_cancel.publish_pin_id.empty(),
@@ -1802,7 +1802,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
         } catch (const std::runtime_error& e) {
-            reconciled_refused = std::string(e.what()).find("already published") != std::string::npos;
+            reconciled_refused = forkfs::String(e.what()).find("already published") != forkfs::String::npos;
         }
         check(reconciled_refused, "online cancel after drained uncertain-CAS resume reconciled REMOTE_PUBLISHED");
         auto final_job = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);
@@ -1815,7 +1815,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
     // refuse cancel (in-flight CAS could still commit); once ref moves past expected_generation with
     // no receipt for this key, cancel is fenced and allowed to mark CANCELLED.
     {
-        Container c(dir);
+        Container c(dir.string());
         LocalRevisionProvider local(c);
         {
             std::lock_guard<std::mutex> lk(srv_mu);
@@ -1836,7 +1836,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         }
         check(timed_out, "simulated in-flight CAS timeout throws retryable 504");
 
-        std::string jid;
+        forkfs::String jid;
         for (const auto& [id, raw] : c.list_publish_jobs()) {
             auto j = PublishJobRecord::from_json(rev_parse_json_strict(raw).value);
             if (j.idempotency_key == "ikey-inflight-cas-404") jid = id;
@@ -1848,7 +1848,7 @@ void test_publish_jobs_and_receipts_persistence_gc_and_recovery(const std::files
         try {
             (void)RemoteRevisionProvider::cancel_publish_job(c, jid, &remote);
         } catch (const std::runtime_error& e) {
-            inflight_cancel_refused = std::string(e.what()).find("still be in flight") != std::string::npos;
+            inflight_cancel_refused = forkfs::String(e.what()).find("still be in flight") != forkfs::String::npos;
         }
         check(inflight_cancel_refused, "cancel refuses when receipt is 404 and ref has not fenced expected_generation");
         auto still_uncertain = PublishJobRecord::from_json(rev_parse_json_strict(*c.get_publish_job(jid)).value);

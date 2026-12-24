@@ -9,12 +9,12 @@ using forkfs::Namespace;
 using Bytes=std::vector<unsigned char>;
 static void check(bool ok){if(!ok)throw std::runtime_error("chunked file check failed");}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
-static Bytes read_all(Namespace& fs,const std::string& path){
+static Bytes read_all(Namespace& fs,const forkfs::String& path){
     Bytes result;for(uint64_t offset=0;;){auto part=fs.read_at(path,offset,Namespace::maximum_io_size);if(part.empty())return result;result.insert(result.end(),part.begin(),part.end());offset+=part.size();}
 }
 int main(){
     char pattern[]="/tmp/ff-io-chunks-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-    auto path=std::string(tmp)+"/db";std::mt19937 random(1729);Bytes retained;
+    auto path=forkfs::String(tmp)+"/db";std::mt19937 random(1729);Bytes retained;
     try {
         Container::create(path);
         {

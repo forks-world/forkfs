@@ -1,4 +1,5 @@
 #pragma once
+#include "forkfs_string.h"
 #include "container.h"
 #include "metadata_view.h"
 
@@ -7,7 +8,7 @@ namespace forkfs {
 // bytes without the lock, and publishes only if the selected head still matches.
 class Compaction {
 public:
-    Compaction(Container& container,std::string world):container_(container),world_(std::move(world)) {}
+    Compaction(Container& container,forkfs::String world):container_(container),world_(std::move(world)) {}
     void prepare();
     void build();
     enum class StageResult {Staged,Ready,Stale};
@@ -17,12 +18,12 @@ public:
     size_t output_runs() const {return plan_.run_count;}
 private:
     Container& container_;
-    std::string world_;
+    forkfs::String world_;
     std::optional<NamespaceView::ObjectId> head_;
     uint64_t sequence_=0;
     NamespaceView::Frozen input_;
     NamespaceView::Plan plan_;
-    std::vector<std::pair<std::string,NamespaceView::Bytes>> output_;
+    std::vector<std::pair<forkfs::String,NamespaceView::Bytes>> output_;
     std::vector<NamespaceView::ObjectId> output_ids_;
     NamespaceView::ObjectId output_head_{};
     size_t stage_cursor_=0;

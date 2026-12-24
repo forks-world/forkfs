@@ -18,18 +18,18 @@ namespace {
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxRequestBodyBytes = 20 * 1024 * 1024; // 20 MiB (covers 16 MiB FFPK0001 + framing)
 
-std::string to_lower_ascii(std::string_view s) {
-    std::string out(s);
+forkfs::String to_lower_ascii(std::string_view s) {
+    forkfs::String out(s);
     for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
 }
 
-std::string trim_ascii(std::string_view s) {
+forkfs::String trim_ascii(std::string_view s) {
     size_t a = 0;
     while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-    return std::string(s.substr(a, b - a));
+    return forkfs::String(s.substr(a, b - a));
 }
 
 Bytes str_to_bytes(std::string_view s) {
@@ -37,8 +37,8 @@ Bytes str_to_bytes(std::string_view s) {
                  reinterpret_cast<const unsigned char*>(s.data() + s.size()));
 }
 
-std::string bytes_to_str(const Bytes& b) {
-    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+forkfs::String bytes_to_str(const Bytes& b) {
+    return forkfs::String(reinterpret_cast<const char*>(b.data()), b.size());
 }
 
 const char* http_reason(int status) {
@@ -66,15 +66,15 @@ const char* http_reason(int status) {
 }
 
 struct HttpRequest {
-    std::string method;
-    std::string raw_path;
-    std::string query;
-    std::map<std::string, std::string> headers;
+    forkfs::String method;
+    forkfs::String raw_path;
+    forkfs::String query;
+    std::map<forkfs::String, forkfs::String> headers;
     Bytes body;
 };
 
-std::map<std::string, std::string> parse_query(std::string_view q) {
-    std::map<std::string, std::string> out;
+std::map<forkfs::String, forkfs::String> parse_query(std::string_view q) {
+    std::map<forkfs::String, forkfs::String> out;
     size_t pos = 0;
     while (pos < q.size()) {
         size_t amp = q.find('&', pos);
@@ -128,12 +128,12 @@ bool send_all(int fd, const unsigned char* data, size_t len, int timeout_ms) {
 
 void write_http_response(int fd,
                          int status,
-                         const std::string& content_type,
+                         const forkfs::String& content_type,
                          const Bytes& body,
-                         const std::string& request_id,
-                         const std::map<std::string, std::string>& extra_headers,
+                         const forkfs::String& request_id,
+                         const std::map<forkfs::String, forkfs::String>& extra_headers,
                          int timeout_ms) {
-    std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + http_reason(status) + "\r\n";
+    forkfs::String hdr = "HTTP/1.1 " + forkfs::to_string(status) + " " + http_reason(status) + "\r\n";
     hdr += "X-ForkFS-Protocol: forkfs.revision-service/1\r\n";
     hdr += "X-Request-Id: " + request_id + "\r\n";
     if (!content_type.empty()) {
@@ -142,7 +142,7 @@ void write_http_response(int fd,
     for (const auto& [k, v] : extra_headers) {
         hdr += k + ": " + v + "\r\n";
     }
-    hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    hdr += "Content-Length: " + forkfs::to_string(body.size()) + "\r\n";
     hdr += "Connection: close\r\n\r\n";
     if (!send_all(fd, reinterpret_cast<const unsigned char*>(hdr.data()), hdr.size(), timeout_ms)) return;
     if (!body.empty()) {
@@ -150,10 +150,10 @@ void write_http_response(int fd,
     }
 }
 
-Bytes make_error_body(const std::string& code,
-                      const std::string& message,
+Bytes make_error_body(const forkfs::String& code,
+                      const forkfs::String& message,
                       bool retryable,
-                      const std::string& request_id,
+                      const forkfs::String& request_id,
                       const std::optional<RevJson>& details = std::nullopt) {
     RevJson::Object e;
     e["code"] = code;
@@ -166,11 +166,11 @@ Bytes make_error_body(const std::string& code,
     return str_to_bytes(rev_serialize_json(RevJson(std::move(root))));
 }
 
-bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_status, std::string& fail_code, std::string& fail_msg) {
-    std::string raw;
+bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_status, forkfs::String& fail_code, forkfs::String& fail_msg) {
+    forkfs::String raw;
     char buf[8192];
-    size_t hdr_end = std::string::npos;
-    while ((hdr_end = raw.find("\r\n\r\n")) == std::string::npos) {
+    size_t hdr_end = forkfs::String::npos;
+    while ((hdr_end = raw.find("\r\n\r\n")) == forkfs::String::npos) {
         if (raw.size() > kMaxHeaderBytes) {
             fail_status = 400;
             fail_code = "INVALID_ARGUMENT";
@@ -185,19 +185,19 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
     }
 
     size_t line_end = raw.find("\r\n");
-    std::string req_line = raw.substr(0, line_end);
+    forkfs::String req_line = raw.substr(0, line_end);
     size_t sp1 = req_line.find(' ');
-    size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req_line.find(' ', sp1 + 1);
-    if (sp1 == std::string::npos || sp2 == std::string::npos) {
+    size_t sp2 = (sp1 == forkfs::String::npos) ? forkfs::String::npos : req_line.find(' ', sp1 + 1);
+    if (sp1 == forkfs::String::npos || sp2 == forkfs::String::npos) {
         fail_status = 400;
         fail_code = "INVALID_ARGUMENT";
         fail_msg = "malformed HTTP request line";
         return false;
     }
     out.method = req_line.substr(0, sp1);
-    std::string target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    forkfs::String target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qpos = target.find('?');
-    if (qpos == std::string::npos) {
+    if (qpos == forkfs::String::npos) {
         out.raw_path = target;
     } else {
         out.raw_path = target.substr(0, qpos);
@@ -207,7 +207,7 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
     size_t pos = line_end + 2;
     while (pos < hdr_end) {
         size_t next = raw.find("\r\n", pos);
-        if (next == std::string::npos || next > hdr_end) next = hdr_end;
+        if (next == forkfs::String::npos || next > hdr_end) next = hdr_end;
         std::string_view hline(raw.data() + pos, next - pos);
         size_t colon = hline.find(':');
         if (colon == std::string_view::npos) {
@@ -216,18 +216,18 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
             fail_msg = "malformed HTTP header";
             return false;
         }
-        std::string k = to_lower_ascii(trim_ascii(hline.substr(0, colon)));
-        std::string v = trim_ascii(hline.substr(colon + 1));
+        forkfs::String k = to_lower_ascii(trim_ascii(hline.substr(0, colon)));
+        forkfs::String v = trim_ascii(hline.substr(colon + 1));
         out.headers[std::move(k)] = std::move(v);
         pos = next + 2;
     }
 
-    std::string leftover = raw.substr(hdr_end + 4);
+    forkfs::String leftover = raw.substr(hdr_end + 4);
     auto te_it = out.headers.find("transfer-encoding");
-    bool is_chunked = (te_it != out.headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos);
+    bool is_chunked = (te_it != out.headers.end() && to_lower_ascii(te_it->second).find("chunked") != forkfs::String::npos);
 
     if (is_chunked) {
-        std::string buf_str = std::move(leftover);
+        forkfs::String buf_str = std::move(leftover);
         auto ensure_bytes = [&](size_t need) -> bool {
             while (buf_str.size() < need) {
                 if (!wait_fd(fd, POLLIN, timeout_ms)) return false;
@@ -239,8 +239,8 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
             return true;
         };
         while (true) {
-            size_t crlf = std::string::npos;
-            while ((crlf = buf_str.find("\r\n")) == std::string::npos) {
+            size_t crlf = forkfs::String::npos;
+            while ((crlf = buf_str.find("\r\n")) == forkfs::String::npos) {
                 if (buf_str.size() > 64) {
                     fail_status = 400;
                     fail_code = "INVALID_ARGUMENT";
@@ -253,11 +253,11 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
                 if (n <= 0) return false;
                 buf_str.append(buf, static_cast<size_t>(n));
             }
-            std::string sz_line = buf_str.substr(0, crlf);
-            if (size_t semi = sz_line.find(';'); semi != std::string::npos) sz_line.resize(semi);
+            forkfs::String sz_line = buf_str.substr(0, crlf);
+            if (size_t semi = sz_line.find(';'); semi != forkfs::String::npos) sz_line.resize(semi);
             size_t chunk_sz = 0;
             try {
-                chunk_sz = std::stoull(sz_line, nullptr, 16);
+                chunk_sz = std::stoull(std::string(sz_line), nullptr, 16);
             } catch (...) {
                 fail_status = 400;
                 fail_code = "INVALID_ARGUMENT";
@@ -317,7 +317,7 @@ bool read_http_request(int fd, HttpRequest& out, int timeout_ms, int& fail_statu
     return true;
 }
 
-RevJson parse_json_body(const Bytes& body, const std::string& ctx) {
+RevJson parse_json_body(const Bytes& body, const forkfs::String& ctx) {
     if (body.empty()) {
         throw ApiError(400, "INVALID_ARGUMENT", ctx + ": empty JSON request body");
     }
@@ -328,12 +328,12 @@ RevJson parse_json_body(const Bytes& body, const std::string& ctx) {
     return std::move(p.value);
 }
 
-std::string get_header(const std::map<std::string, std::string>& hdrs, const std::string& key) {
+forkfs::String get_header(const std::map<forkfs::String, forkfs::String>& hdrs, const forkfs::String& key) {
     auto it = hdrs.find(key);
-    return (it == hdrs.end()) ? std::string{} : it->second;
+    return (it == hdrs.end()) ? forkfs::String{} : it->second;
 }
 
-size_t parse_limit_param(const std::map<std::string, std::string>& qs, size_t default_val) {
+size_t parse_limit_param(const std::map<forkfs::String, forkfs::String>& qs, size_t default_val) {
     auto it = qs.find("limit");
     if (it == qs.end() || it->second.empty()) return default_val;
     auto v = rev_parse_u64_string(it->second);
@@ -350,10 +350,10 @@ RevSvcServer::~RevSvcServer() {
     stop();
 }
 
-std::string RevSvcServer::listen_url() const {
-    bool is_v6 = (cfg_.bind_host.find(':') != std::string::npos);
-    if (is_v6) return "http://[" + cfg_.bind_host + "]:" + std::to_string(bound_port_);
-    return "http://" + cfg_.bind_host + ":" + std::to_string(bound_port_);
+forkfs::String RevSvcServer::listen_url() const {
+    bool is_v6 = (cfg_.bind_host.find(':') != forkfs::String::npos);
+    if (is_v6) return "http://[" + cfg_.bind_host + "]:" + forkfs::to_string(bound_port_);
+    return "http://" + cfg_.bind_host + ":" + forkfs::to_string(bound_port_);
 }
 
 void RevSvcServer::start() {
@@ -364,11 +364,11 @@ void RevSvcServer::start() {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
 
-    std::string port_str = std::to_string(cfg_.bind_port);
+    forkfs::String port_str = forkfs::to_string(cfg_.bind_port);
     addrinfo* res = nullptr;
     int gai = ::getaddrinfo(cfg_.bind_host.c_str(), port_str.c_str(), &hints, &res);
     if (gai != 0 || !res) {
-        throw std::runtime_error("failed resolving bind address " + cfg_.bind_host + ": " + gai_strerror(gai));
+        throw std::runtime_error(("failed resolving bind address " + cfg_.bind_host + ": " + gai_strerror(gai)).c_str());
     }
 
     int fd = -1;
@@ -399,8 +399,8 @@ void RevSvcServer::start() {
     }
     ::freeaddrinfo(res);
     if (fd < 0) {
-        throw std::runtime_error("failed binding/listening on " + cfg_.bind_host + ":" + port_str +
-                                 ": " + std::strerror(last_err));
+        throw std::runtime_error(("failed binding/listening on " + cfg_.bind_host + ":" + port_str +
+                                 ": " + std::strerror(last_err)).c_str());
     }
 
     listen_fd_ = fd;
@@ -482,24 +482,24 @@ void RevSvcServer::worker_loop() {
 void RevSvcServer::handle_connection(int fd) {
     HttpRequest req;
     int fail_status = 0;
-    std::string fail_code;
-    std::string fail_msg;
+    forkfs::String fail_code;
+    forkfs::String fail_msg;
     if (!read_http_request(fd, req, cfg_.io_timeout_ms, fail_status, fail_code, fail_msg)) {
         if (fail_status != 0) {
-            std::string rid = "req_" + rev_random_hex(8);
+            forkfs::String rid = "req_" + rev_random_hex(8);
             write_http_response(fd, fail_status, "application/json",
                                 make_error_body(fail_code, fail_msg, false, rid), rid, {}, cfg_.io_timeout_ms);
         }
         return;
     }
 
-    std::string req_id = get_header(req.headers, "x-request-id");
+    forkfs::String req_id = get_header(req.headers, "x-request-id");
     if (req_id.empty() || req_id.size() > 128) req_id = "req_" + rev_random_hex(8);
 
-    std::string principal_id = "anonymous";
-    std::string repo_id;
-    std::string action = req.method + " " + req.raw_path;
-    std::string target;
+    forkfs::String principal_id = "anonymous";
+    forkfs::String repo_id;
+    forkfs::String action = req.method + " " + req.raw_path;
+    forkfs::String target;
 
     try {
         if (req.method == "GET" && req.raw_path == "/healthz") {
@@ -534,10 +534,10 @@ void RevSvcServer::handle_connection(int fd) {
         if (slash == std::string_view::npos || slash == 0) {
             throw ApiError(404, "NOT_FOUND", "missing repository route");
         }
-        repo_id = std::string(tail.substr(0, slash));
+        repo_id = forkfs::String(tail.substr(0, slash));
         std::string_view rest = tail.substr(slash + 1);
         auto qs = parse_query(req.query);
-        std::string ikey = get_header(req.headers, "idempotency-key");
+        forkfs::String ikey = get_header(req.headers, "idempotency-key");
 
         auto require_read = [&]() {
             if (!princ->can_read()) throw ApiError(403, "FORBIDDEN", "reader role required");
@@ -547,7 +547,7 @@ void RevSvcServer::handle_connection(int fd) {
         };
 
         auto send_json = [&](int status, const RevJson& j,
-                             const std::map<std::string, std::string>& extra = {}) {
+                             const std::map<forkfs::String, forkfs::String>& extra = {}) {
             write_http_response(fd, status, "application/json",
                                 str_to_bytes(rev_serialize_json(j)), req_id, extra, cfg_.io_timeout_ms);
             audit_.log(req_id, principal_id, repo_id, action, target, status, "OK");
@@ -570,11 +570,11 @@ void RevSvcServer::handle_connection(int fd) {
         if (req.method == "GET" && rest == "refs") {
             require_read();
             action = "refs.list";
-            std::string prefix = qs.contains("prefix") ? qs.at("prefix") : "";
-            std::string cursor = qs.contains("cursor") ? qs.at("cursor") : "";
+            forkfs::String prefix = qs.contains("prefix") ? qs.at("prefix") : "";
+            forkfs::String cursor = qs.contains("cursor") ? qs.at("cursor") : "";
             size_t limit = parse_limit_param(qs, 100);
             RevJson res = store_.list_refs(repo_id, prefix, cursor, limit);
-            std::string etag = "\"" + rev_hex_encode(rev_sha256(rev_serialize_json(res))).substr(0, 16) + "\"";
+            forkfs::String etag = "\"" + rev_hex_encode(rev_sha256(rev_serialize_json(res))).substr(0, 16) + "\"";
             send_json(200, res, {{"ETag", etag}});
             return;
         }
@@ -586,9 +586,9 @@ void RevSvcServer::handle_connection(int fd) {
                 if (!decoded) throw ApiError(400, "INVALID_ARGUMENT", "bad ref encoding");
                 target = *decoded;
                 action = "refs.log";
-                std::string since_ts = qs.contains("since") ? qs.at("since") : "";
-                std::string until_ts = qs.contains("until") ? qs.at("until") : "";
-                std::string cursor = qs.contains("cursor") ? qs.at("cursor") : "";
+                forkfs::String since_ts = qs.contains("since") ? qs.at("since") : "";
+                forkfs::String until_ts = qs.contains("until") ? qs.at("until") : "";
+                forkfs::String cursor = qs.contains("cursor") ? qs.at("cursor") : "";
                 size_t limit = parse_limit_param(qs, 64);
                 send_json(200, store_.get_reflog(repo_id, *decoded, since_ts, until_ts, cursor, limit));
                 return;
@@ -608,7 +608,7 @@ void RevSvcServer::handle_connection(int fd) {
                 if (!decoded) throw ApiError(400, "INVALID_ARGUMENT", "bad ref encoding");
                 target = *decoded;
                 action = "refs.get";
-                std::string at_ts = qs.contains("at") ? qs.at("at") : "";
+                forkfs::String at_ts = qs.contains("at") ? qs.at("at") : "";
                 send_json(200, store_.get_ref(repo_id, *decoded, at_ts));
                 return;
             }
@@ -618,8 +618,8 @@ void RevSvcServer::handle_connection(int fd) {
         if (req.method == "GET" && rest == "receipts") {
             require_publish();
             action = "receipts.query";
-            std::string ref_q = qs.contains("ref") ? qs.at("ref") : "";
-            std::string req_q = qs.contains("request_id") ? qs.at("request_id") : "";
+            forkfs::String ref_q = qs.contains("ref") ? qs.at("ref") : "";
+            forkfs::String req_q = qs.contains("request_id") ? qs.at("request_id") : "";
             if (ref_q.empty() || req_q.empty()) {
                 throw ApiError(400, "INVALID_ARGUMENT", "GET receipts requires both ref and request_id query params");
             }
@@ -660,7 +660,7 @@ void RevSvcServer::handle_connection(int fd) {
                 if (!uid) throw ApiError(400, "INVALID_ARGUMENT", "bad upload_id encoding");
                 target = *uid;
                 action = "uploads.packs";
-                std::string ctype = to_lower_ascii(get_header(req.headers, "content-type"));
+                forkfs::String ctype = to_lower_ascii(get_header(req.headers, "content-type"));
                 if (!ctype.starts_with("application/vnd.forkfs.pack.v1")) {
                     throw ApiError(415, "INVALID_ARGUMENT",
                                    "Content-Type must be application/vnd.forkfs.pack.v1");
@@ -708,26 +708,26 @@ void RevSvcServer::handle_connection(int fd) {
             std::string_view sub = rest.substr(10);
             size_t s1 = sub.find('/');
             if (s1 == std::string_view::npos) {
-                target = std::string(sub);
+                target = forkfs::String(sub);
                 action = "revisions.get";
                 send_json(200, store_.get_revision_meta(repo_id, target));
                 return;
             }
-            std::string rev_hex(sub.substr(0, s1));
+            forkfs::String rev_hex(sub.substr(0, s1));
             std::string_view rem = sub.substr(s1 + 1);
             target = rev_hex;
             if (rem == "ancestry") {
                 action = "revisions.ancestry";
-                std::string cursor = qs.contains("cursor") ? qs.at("cursor") : "";
+                forkfs::String cursor = qs.contains("cursor") ? qs.at("cursor") : "";
                 size_t limit = parse_limit_param(qs, 100);
                 send_json(200, store_.get_revision_ancestry(repo_id, rev_hex, cursor, limit));
                 return;
             }
             if (rem.starts_with("inventory/")) {
                 action = "revisions.inventory";
-                std::string node_hex(rem.substr(10));
+                forkfs::String node_hex(rem.substr(10));
                 Bytes node_bytes = store_.get_inventory_node(repo_id, rev_hex, node_hex);
-                std::map<std::string, std::string> hdrs = {
+                std::map<forkfs::String, forkfs::String> hdrs = {
                     {"Cache-Control", "private, max-age=31536000, immutable"},
                     {"Vary", "Authorization"},
                 };
@@ -786,9 +786,9 @@ void RevSvcServer::handle_connection(int fd) {
 
         throw ApiError(404, "NOT_FOUND", "unknown route: " + req.method + " " + req.raw_path);
     } catch (const ApiError& e) {
-        std::map<std::string, std::string> extra;
+        std::map<forkfs::String, forkfs::String> extra;
         if (e.retry_after_seconds > 0) {
-            extra["Retry-After"] = std::to_string(e.retry_after_seconds);
+            extra["Retry-After"] = forkfs::to_string(e.retry_after_seconds);
         }
         write_http_response(fd, e.http_status, "application/json",
                             make_error_body(e.code, e.what(), e.retryable, req_id, e.details),

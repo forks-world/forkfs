@@ -26,10 +26,10 @@ Role parse_role(std::string_view r) {
     if (r == "publisher") return Role::Publisher;
     if (r == "maintainer") return Role::Maintainer;
     if (r == "admin") return Role::Admin;
-    throw std::invalid_argument("unknown role: " + std::string(r));
+    throw std::invalid_argument(("unknown role: " + forkfs::String(r)).c_str());
 }
 
-std::string utc_now_rfc3339() {
+forkfs::String utc_now_rfc3339() {
     std::time_t now = std::time(nullptr);
     struct tm tm_utc{};
     gmtime_r(&now, &tm_utc);
@@ -37,13 +37,13 @@ std::string utc_now_rfc3339() {
     std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
                   tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
                   tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
-    return std::string(buf);
+    return forkfs::String(buf);
 }
 
 } // namespace
 
-std::vector<std::string> Principal::role_names() const {
-    std::vector<std::string> out;
+std::vector<forkfs::String> Principal::role_names() const {
+    std::vector<forkfs::String> out;
     if (has_role(Role::Reader)) out.emplace_back("reader");
     if (has_role(Role::Publisher)) out.emplace_back("publisher");
     if (has_role(Role::Maintainer)) out.emplace_back("maintainer");
@@ -51,7 +51,7 @@ std::vector<std::string> Principal::role_names() const {
     return out;
 }
 
-void AuthManager::add_token(std::string principal_id, std::set<Role> roles, std::string secret) {
+void AuthManager::add_token(forkfs::String principal_id, std::set<Role> roles, forkfs::String secret) {
     if (principal_id.empty() || roles.empty() || secret.empty()) {
         throw std::invalid_argument("token entry requires non-empty principal, roles, and secret");
     }
@@ -67,9 +67,9 @@ void AuthManager::add_token_spec(std::string_view spec) {
     if (c2 == std::string_view::npos) {
         throw std::invalid_argument("invalid token spec (expected principal:role1,role2:secret)");
     }
-    std::string principal(spec.substr(0, c1));
+    forkfs::String principal(spec.substr(0, c1));
     std::string_view roles_sv = spec.substr(c1 + 1, c2 - c1 - 1);
-    std::string secret(spec.substr(c2 + 1));
+    forkfs::String secret(spec.substr(c2 + 1));
 
     std::set<Role> roles;
     size_t start = 0;
@@ -84,9 +84,9 @@ void AuthManager::add_token_spec(std::string_view spec) {
     add_token(std::move(principal), std::move(roles), std::move(secret));
 }
 
-void AuthManager::load_tokens_file(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open tokens file: " + path);
+void AuthManager::load_tokens_file(const forkfs::String& path) {
+    std::ifstream in(path.c_str());
+    if (!in) throw std::runtime_error(("cannot open tokens file: " + path).c_str());
     std::string line;
     while (std::getline(in, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
@@ -117,10 +117,10 @@ std::optional<Principal> AuthManager::authenticate_bearer(std::string_view auth_
     return matched;
 }
 
-AuditLogger::AuditLogger(const std::string& path) {
+AuditLogger::AuditLogger(const forkfs::String& path) {
     if (!path.empty()) {
-        file_.open(path, std::ios::out | std::ios::app);
-        if (!file_) throw std::runtime_error("cannot open audit log file: " + path);
+        file_.open(path.c_str(), std::ios::out | std::ios::app);
+        if (!file_) throw std::runtime_error(("cannot open audit log file: " + path).c_str());
         enabled_ = true;
     }
 }
@@ -135,14 +135,14 @@ void AuditLogger::log(std::string_view request_id,
     if (!enabled_) return;
     RevJson::Object rec;
     rec["timestamp"] = utc_now_rfc3339();
-    rec["request_id"] = std::string(request_id);
-    rec["principal_id"] = std::string(principal_id);
-    rec["repository_id"] = std::string(repo_id);
-    rec["action"] = std::string(action);
-    rec["target_ref_or_revision"] = std::string(target);
+    rec["request_id"] = forkfs::String(request_id);
+    rec["principal_id"] = forkfs::String(principal_id);
+    rec["repository_id"] = forkfs::String(repo_id);
+    rec["action"] = forkfs::String(action);
+    rec["target_ref_or_revision"] = forkfs::String(target);
     rec["http_status"] = static_cast<int64_t>(http_status);
-    rec["result_code"] = std::string(result_code);
-    std::string line = rev_serialize_json(RevJson(std::move(rec))) + "\n";
+    rec["result_code"] = forkfs::String(result_code);
+    forkfs::String line = rev_serialize_json(RevJson(std::move(rec))) + "\n";
 
     std::lock_guard lock(mu_);
     file_.write(line.data(), static_cast<std::streamsize>(line.size()));

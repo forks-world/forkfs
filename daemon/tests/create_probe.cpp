@@ -5,7 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 int main(int argc,char** argv){if(argc!=3)return 2;
- try{size_t used=0;auto count=std::stoul(argv[2],&used);if(used!=std::string(argv[2]).size() || !count || count>100000)throw std::runtime_error("count must be 1..100000");
+ try{size_t used=0;auto count=std::stoul(argv[2],&used);if(used!=forkfs::String(argv[2]).size() || !count || count>100000)throw std::runtime_error("count must be 1..100000");
   forkfs::Container::create(argv[1]);double seconds=0,last=0;
   {forkfs::Container store(argv[1]);forkfs::Namespace fs(store);fs.initialize();fs.mkdir("/created");
    auto begin=std::chrono::steady_clock::now(),window=begin;

@@ -30,7 +30,7 @@ leveldb::Status injected_io_error(const char* operation) {
 #ifdef FORKFS_TEST_FAULTS
     const char* request=std::getenv("FORKFS_TEST_IO_ERROR");const char* armed=std::getenv("FORKFS_TEST_IO_ERROR_FILE");
     if(request && (!armed || access(armed,F_OK)==0))for(int code:{ENOSPC,EDQUOT,EIO}) {
-        auto selection=std::string(operation)+":"+std::to_string(code);
+        auto selection=forkfs::String(operation)+":"+forkfs::to_string(code);
         if(selection==request)return leveldb::Status::IOError("injected storage error",std::strerror(code));
     }
 #else
@@ -64,6 +64,7 @@ public:
     leveldb::Status NewWritableFile(const std::string& name,leveldb::WritableFile** out) override{return wrap(name,out,false);}
     leveldb::Status NewAppendableFile(const std::string& name,leveldb::WritableFile** out) override{return wrap(name,out,true);}
 };
+leveldb::Slice slice(std::string_view value) {return {value.data(),value.size()};}
 using Bytes=std::vector<unsigned char>;
 using Id=std::array<unsigned char,32>;
 void need(bool ok,const char* message) {if(!ok)throw std::runtime_error(message);}
@@ -79,13 +80,13 @@ void status(const leveldb::Status& s,const char* operation) {
         throw std::runtime_error(message);
     }
 }
-std::string integer(uint64_t n) {std::string b(8,0);for(unsigned i=0;i<8;++i)b[i]=static_cast<char>(n>>(8*i));return b;}
-uint64_t number(const std::string& b) {
+forkfs::String integer(uint64_t n) {forkfs::String b(8,'\0');for(unsigned i=0;i<8;++i)b[i]=static_cast<char>(n>>(8*i));return b;}
+uint64_t number(std::string_view b) {
     need(b.size()==8,"invalid LevelDB counter");uint64_t n=0;
     for(unsigned i=0;i<8;++i)n|=uint64_t(static_cast<unsigned char>(b[i]))<<(8*i);return n;
 }
-std::string bytes(const Id& id) {return std::string(reinterpret_cast<const char*>(id.data()),id.size());}
-Id id(const std::string& value) {need(value.size()==32,"invalid object reference");Id result{};memcpy(result.data(),value.data(),32);return result;}
+forkfs::String bytes(const Id& id) {return forkfs::String(reinterpret_cast<const char*>(id.data()),id.size());}
+Id id(std::string_view value) {need(value.size()==32,"invalid object reference");Id result{};memcpy(result.data(),value.data(),32);return result;}
 void fault(const char* stage) {
 #ifdef FORKFS_TEST_FAULTS
     const char* requested=std::getenv("FORKFS_TEST_CRASH");if(requested && !strcmp(requested,stage))_exit(86);
@@ -94,29 +95,29 @@ void fault(const char* stage) {
 #endif
 }
 }
-void LevelStore::create(const std::string& path) {
+void LevelStore::create(const forkfs::String& path) {
     if(mkdir(path.c_str(),0700)<0)throw std::system_error(errno,std::generic_category(),"create LevelDB repository");
     SegmentStore::create(path);
     {LevelStore store(path,true,default_object_cache_bytes);}
     // Persist the new repository name as well as LevelDB's own file namespace.
-    auto parent=std::filesystem::path(path).parent_path();if(parent.empty())parent=".";
-    for(const auto& dir:{std::filesystem::path(path),parent}) {
+    auto parent=std::filesystem::path(std::string_view(path)).parent_path();if(parent.empty())parent=".";
+    for(const auto& dir:{std::filesystem::path(std::string_view(path)),parent}) {
         int fd=open(dir.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
         if(fd<0)throw std::system_error(errno,std::generic_category(),"open repository directory");
         int rc=fsync(fd),saved=errno;close(fd);if(rc<0)throw std::system_error(saved,std::generic_category(),"sync repository directory");
     }
 }
-LevelStore::LevelStore(const std::string& path,size_t object_cache_bytes,uint64_t segment_limit):LevelStore(path,false,object_cache_bytes,segment_limit) {}
-LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cache_bytes,uint64_t segment_limit):object_cache_bytes_(object_cache_bytes) {
+LevelStore::LevelStore(const forkfs::String& path,size_t object_cache_bytes,uint64_t segment_limit):LevelStore(path,false,object_cache_bytes,segment_limit) {}
+LevelStore::LevelStore(const forkfs::String& path,bool initialize,size_t object_cache_bytes,uint64_t segment_limit):object_cache_bytes_(object_cache_bytes) {
     leveldb::Options options;options.create_if_missing=initialize;options.error_if_exists=initialize;
     metrics_=std::make_unique<StoreIoMetrics>();env_=std::make_unique<TimedEnv>(*metrics_);options.env=env_.get();
     options.paranoid_checks=true;options.compression=leveldb::kNoCompression;
     cache_.reset(leveldb::NewLRUCache(16*1024*1024));filter_.reset(leveldb::NewBloomFilterPolicy(10));
     object_cache_.reset(leveldb::NewLRUCache(object_cache_bytes));
     options.block_cache=cache_.get();options.filter_policy=filter_.get();
-    leveldb::DB* raw=nullptr;status(leveldb::DB::Open(options,path,&raw),"open LevelDB");db_.reset(raw);
+    leveldb::DB* raw=nullptr;status(leveldb::DB::Open(options,std::string(path),&raw),"open LevelDB");db_.reset(raw);
     if(initialize) {
-        std::string repository(16,0);int fd=open("/dev/urandom",O_RDONLY|O_CLOEXEC);
+        forkfs::String repository(16,'\0');int fd=open("/dev/urandom",O_RDONLY|O_CLOEXEC);
         if(fd<0)throw std::system_error(errno,std::generic_category(),"repository entropy");
         size_t done=0;
         while(done<repository.size()) {
@@ -124,11 +125,11 @@ LevelStore::LevelStore(const std::string& path,bool initialize,size_t object_cac
             if(n<0 && errno==EINTR)continue;
             if(n<=0){int saved=n<0?errno:EIO;close(fd);throw std::system_error(saved,std::generic_category(),"repository entropy");}done+=n;
         }
-        close(fd);leveldb::WriteBatch batch;batch.Put("M/format","FFLDB003");batch.Put("M/repository",repository);
-        batch.Put("M/sequence",integer(0));batch.Put("M/objects",integer(0));batch.Put("M/roots",integer(0));
+        close(fd);leveldb::WriteBatch batch;batch.Put("M/format","FFLDB003");batch.Put("M/repository",slice(repository));
+        batch.Put("M/sequence",slice(integer(0)));batch.Put("M/objects",slice(integer(0)));batch.Put("M/roots",slice(integer(0)));
         leveldb::WriteOptions write;write.sync=true;status(db_->Write(write,&batch),"initialize LevelDB repository");
     }
-    std::string value;need(read("M/format",value) && (value=="FFLDB001" || value=="FFLDB002" || value=="FFLDB003"),"unsupported LevelDB repository format");
+    forkfs::String value;need(read("M/format",value) && (value=="FFLDB001" || value=="FFLDB002" || value=="FFLDB003"),"unsupported LevelDB repository format");
     format_=value;
     indexed_sizes_=(value=="FFLDB002" || value=="FFLDB003");
     segmented_=(value=="FFLDB003");
@@ -168,7 +169,7 @@ void LevelStore::sync_locked() {
         }
         if (wal_dirty_) {
             leveldb::WriteBatch batch;
-            batch.Put("M/sequence", integer(sequence_));
+            batch.Put("M/sequence", slice(integer(sequence_)));
             leveldb::WriteOptions options;
             options.sync = true;
             auto write_begin = Clock::now();
@@ -189,7 +190,7 @@ void LevelStore::sync_locked() {
 void LevelStore::healthy() const {
     if(poisoned_)throw std::system_error(EIO,std::generic_category(),"LevelDB store requires reopen after write failure");
 }
-bool LevelStore::read(const std::string& key,std::string& value) const {
+bool LevelStore::read(const forkfs::String& key,forkfs::String& value) const {
     healthy();uint64_t epoch=0;
     if(key.starts_with("R/")) {
         std::lock_guard lock(root_cache_mutex_);epoch=sequence_.load();
@@ -198,25 +199,27 @@ bool LevelStore::read(const std::string& key,std::string& value) const {
         if(it!=root_cache_.end()){++metrics_->root_cache_hits;value=it->second.value;return it->second.found;}
     }
     leveldb::ReadOptions options;options.verify_checksums=true;
-    auto begin=Clock::now();auto s=db_->Get(options,key,&value);auto ns=elapsed(begin);
+    std::string stored;
+    auto begin=Clock::now();auto s=db_->Get(options,slice(key),&stored);auto ns=elapsed(begin);
     if(key.starts_with("R/")){++metrics_->root_get_calls;metrics_->root_get_ns+=ns;if(s.IsNotFound())++metrics_->root_misses;}
     else if(key.starts_with("O/")){++metrics_->object_get_calls;metrics_->object_get_ns+=ns;if(s.IsNotFound())++metrics_->object_misses;}
     else {++metrics_->meta_get_calls;metrics_->meta_get_ns+=ns;}
     if(!s.ok() && !s.IsNotFound())status(s,"read LevelDB");
+    if(s.ok())value.assign(stored);
     if(key.starts_with("R/") && key.size()<=1026 && (!s.ok() || value.size()==32)) {
         std::lock_guard lock(root_cache_mutex_);
         // A read crossing a successful commit may return its snapshot, but must
         // never install it as a fact in the next commit's epoch.
         if(sequence_.load()==epoch && root_cache_sequence_==epoch) {
             if(root_cache_.size()>=4096)root_cache_.clear();
-            root_cache_[key]={s.ok(),s.ok()?value:std::string{}};
+            root_cache_[key]={s.ok(),s.ok()?value:forkfs::String{}};
         }
     }
     return s.ok();
 }
-Id LevelStore::root(const std::string& key) const {std::string value;need(read("R/"+key,value),"object root not found");return id(value);}
-bool LevelStore::contains(const std::string& key) const {std::string value;return read("R/"+key,value);}
-Bytes LevelStore::decode_object_value(const Id& object_id,const std::string& value) const {
+Id LevelStore::root(const forkfs::String& key) const {forkfs::String value;need(read("R/"+key,value),"object root not found");return id(value);}
+bool LevelStore::contains(const forkfs::String& key) const {forkfs::String value;return read("R/"+key,value);}
+Bytes LevelStore::decode_object_value(const Id& object_id,std::string_view value) const {
     if(segmented_) {
         auto loc=SegmentStore::decode_location(value);
         return segments_->read(object_id,loc);
@@ -236,7 +239,7 @@ std::optional<Bytes> LevelStore::try_object(const Id& object_id) const {
     // RAII releases the pin even if copying the payload throws.
     auto release=[this](leveldb::Cache::Handle* h){object_cache_->Release(h);};
     using Pin=std::unique_ptr<leveldb::Cache::Handle,decltype(release)>;
-    if(auto* handle=object_cache_->Lookup(key)) {
+    if(auto* handle=object_cache_->Lookup(slice(key))) {
         Pin pin(handle,release);++cache_hits_;
         return *static_cast<const Bytes*>(object_cache_->Value(handle));
     }
@@ -244,7 +247,7 @@ std::optional<Bytes> LevelStore::try_object(const Id& object_id) const {
     Bytes result;
     {
         std::shared_lock seg_lock(segment_read_mutex_);
-        std::string value;
+        forkfs::String value;
         if(!read("O/"+bytes(object_id),value))return std::nullopt;
         result=decode_object_value(object_id,value);
     }
@@ -253,7 +256,7 @@ std::optional<Bytes> LevelStore::try_object(const Id& object_id) const {
     // one shard; a large file must not consume an entire shard by itself.
     if(charge<=object_cache_bytes_/16) {
         auto copy=std::make_unique<Bytes>(result);
-        Pin pin(object_cache_->Insert(key,copy.get(),charge,
+        Pin pin(object_cache_->Insert(slice(key),copy.get(),charge,
             [](const leveldb::Slice&,void* p){delete static_cast<Bytes*>(p);}),release);
         copy.release();
     }
@@ -261,14 +264,14 @@ std::optional<Bytes> LevelStore::try_object(const Id& object_id) const {
 }
 bool LevelStore::has_object(const Id& object_id) const {
     healthy();
-    std::string value;
+    forkfs::String value;
     return read("O/"+bytes(object_id),value);
 }
 LevelStore::CacheStats LevelStore::cache_stats() const {
     return {cache_hits_.load(),cache_misses_.load(),object_cache_->TotalCharge()};
 }
 std::optional<uint64_t> LevelStore::try_object_size(const Id& object_id) const {
-    healthy();std::string value;
+    healthy();forkfs::String value;
     if(indexed_sizes_ && read("S/"+bytes(object_id),value)) {
         auto length=number(value);need(length<=256*1024,"invalid object size index");return length;
     }
@@ -282,11 +285,11 @@ uint64_t LevelStore::object_size(const Id& object_id) const {
     need(sz.has_value(),"object not indexed");
     return *sz;
 }
-std::vector<std::string> LevelStore::keys(const std::string& prefix) const {
-    healthy();std::vector<std::string> result;auto search="R/"+prefix;
+std::vector<forkfs::String> LevelStore::keys(const forkfs::String& prefix) const {
+    healthy();std::vector<forkfs::String> result;auto search="R/"+prefix;
     leveldb::ReadOptions options;options.verify_checksums=true;
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
-    for(it->Seek(search);it->Valid();it->Next()) {
+    for(it->Seek(slice(search));it->Valid();it->Next()) {
         auto key=it->key().ToString();if(!key.starts_with(search))break;result.push_back(key.substr(2));
     }
     status(it->status(),"scan LevelDB roots");return result;
@@ -296,7 +299,7 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
     need(sequence_!=UINT64_MAX,"transaction sequence exhausted");need(!changes.empty() && changes.size()<=4096,"LevelDB batch requires 1..4096 mutations");
     // transact is synchronous: payload references remain valid until DB::Write
     // has copied the batch. Async queues must own their mutation buffers.
-    std::set<std::string> seen;std::map<Id,const Bytes*> values;std::map<std::string,std::optional<Id>> updates;
+    std::set<forkfs::String> seen;std::map<Id,const Bytes*> values;std::map<forkfs::String,std::optional<Id>> updates;
     size_t total=0;uint64_t roots=roots_,objects=objects_;
     for(const auto& m:changes) {
         need(!m.key.empty() && m.key.size()<=1024 && seen.insert(m.key).second,"invalid or duplicate root key");
@@ -317,7 +320,7 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
     bool wrote_segments=false;
     try {
         for(const auto& [hash,value]:values) {
-            std::string previous;
+            forkfs::String previous;
             if(read("O/"+bytes(hash),previous)) {
                 if(segmented_) {
                     auto existing=decode_object_value(hash,previous);
@@ -328,14 +331,14 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
             } else {
                 if(segmented_) {
                     auto loc=segments_->append(hash,*value);
-                    batch.Put("O/"+bytes(hash),SegmentStore::encode_location(loc));
+                    batch.Put(slice("O/"+bytes(hash)),slice(SegmentStore::encode_location(loc)));
                     wrote_segments=true;
                 } else {
-                    batch.Put("O/"+bytes(hash),leveldb::Slice(reinterpret_cast<const char*>(value->data()),value->size()));
+                    batch.Put(slice("O/"+bytes(hash)),leveldb::Slice(reinterpret_cast<const char*>(value->data()),value->size()));
                 }
                 ++objects;
             }
-            batch.Put("S/"+bytes(hash),integer(value->size()));
+            batch.Put(slice("S/"+bytes(hash)),slice(integer(value->size())));
         }
         if(wrote_segments || (do_sync && segments_dirty_)) {
             if(do_sync) {
@@ -354,8 +357,8 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
         throw;
     }
     healthy();
-    for(const auto& [key,hash]:updates){if(hash)batch.Put("R/"+key,bytes(*hash));else batch.Delete("R/"+key);}
-    batch.Put("M/sequence",integer(sequence_+1));batch.Put("M/objects",integer(objects));batch.Put("M/roots",integer(roots));
+    for(const auto& [key,hash]:updates){if(hash)batch.Put(slice("R/"+key),slice(bytes(*hash)));else batch.Delete(slice("R/"+key));}
+    batch.Put("M/sequence",slice(integer(sequence_+1)));batch.Put("M/objects",slice(integer(objects)));batch.Put("M/roots",slice(integer(roots)));
     if(!segmented_)batch.Put("M/format","FFLDB002");
     fault("leveldb_before_write");leveldb::WriteOptions options;options.sync=do_sync;
     metrics_->prepare_ns+=elapsed(begin);auto write_begin=Clock::now();
@@ -371,39 +374,39 @@ void LevelStore::transact(uint64_t expected,const std::vector<Mutation>& changes
     if(!segmented_)format_="FFLDB002";
     last_foreground_tx_ns_=static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
     if(gc_barrier_active_) {
-        const std::string registry("\0forkfs-history/object/",23);
+        const forkfs::String registry("\0forkfs-history/object/",23);
         for(const auto& [key,hash]:updates) {
             if(hash && !key.starts_with(registry))gc_dirty_roots_.insert(key);
         }
     }
     fault("leveldb_after_write");
 }
-std::string LevelStore::metrics_json(bool detailed) const {
-    auto& m=*metrics_;std::string result="{\"transactions\":"+std::to_string(m.transactions.load())+
-        ",\"prepare_ns\":"+std::to_string(m.prepare_ns.load())+",\"write_ns\":"+std::to_string(m.write_ns.load())+
-        ",\"wal_sync_calls\":"+std::to_string(m.wal_sync_calls.load())+",\"wal_sync_ns\":"+std::to_string(m.wal_sync_ns.load())+
-        ",\"other_sync_calls\":"+std::to_string(m.other_sync_calls.load())+",\"other_sync_ns\":"+std::to_string(m.other_sync_ns.load())+
-        ",\"wal_append_bytes\":"+std::to_string(m.wal_append_bytes.load())+",\"wal_append_ns\":"+std::to_string(m.wal_append_ns.load())+
-        ",\"wal_flush_ns\":"+std::to_string(m.wal_flush_ns.load())+
-        ",\"durability\":\""+std::string(durability_.load(std::memory_order_acquire)==DurabilityMode::Buffered?"buffered":"strict")+"\""+
-        ",\"buffered_commits\":"+std::to_string(m.buffered_commits.load())+
-        ",\"group_sync_calls\":"+std::to_string(m.group_sync_calls.load());
+forkfs::String LevelStore::metrics_json(bool detailed) const {
+    auto& m=*metrics_;forkfs::String result="{\"transactions\":"+forkfs::to_string(m.transactions.load())+
+        ",\"prepare_ns\":"+forkfs::to_string(m.prepare_ns.load())+",\"write_ns\":"+forkfs::to_string(m.write_ns.load())+
+        ",\"wal_sync_calls\":"+forkfs::to_string(m.wal_sync_calls.load())+",\"wal_sync_ns\":"+forkfs::to_string(m.wal_sync_ns.load())+
+        ",\"other_sync_calls\":"+forkfs::to_string(m.other_sync_calls.load())+",\"other_sync_ns\":"+forkfs::to_string(m.other_sync_ns.load())+
+        ",\"wal_append_bytes\":"+forkfs::to_string(m.wal_append_bytes.load())+",\"wal_append_ns\":"+forkfs::to_string(m.wal_append_ns.load())+
+        ",\"wal_flush_ns\":"+forkfs::to_string(m.wal_flush_ns.load())+
+        ",\"durability\":\""+forkfs::String(durability_.load(std::memory_order_acquire)==DurabilityMode::Buffered?"buffered":"strict")+"\""+
+        ",\"buffered_commits\":"+forkfs::to_string(m.buffered_commits.load())+
+        ",\"group_sync_calls\":"+forkfs::to_string(m.group_sync_calls.load());
     if(detailed){auto c=cache_stats();result+=
-        ",\"root_get_calls\":"+std::to_string(m.root_get_calls.load())+",\"root_get_ns\":"+std::to_string(m.root_get_ns.load())+
-        ",\"root_misses\":"+std::to_string(m.root_misses.load())+",\"root_cache_hits\":"+std::to_string(m.root_cache_hits.load())+",\"object_get_calls\":"+std::to_string(m.object_get_calls.load())+
-        ",\"object_get_ns\":"+std::to_string(m.object_get_ns.load())+",\"object_misses\":"+std::to_string(m.object_misses.load())+
-        ",\"meta_get_calls\":"+std::to_string(m.meta_get_calls.load())+",\"meta_get_ns\":"+std::to_string(m.meta_get_ns.load())+
-        ",\"object_cache_hits\":"+std::to_string(c.hits)+",\"object_cache_misses\":"+std::to_string(c.misses)+",\"object_cache_charge\":"+std::to_string(c.charge);}
+        ",\"root_get_calls\":"+forkfs::to_string(m.root_get_calls.load())+",\"root_get_ns\":"+forkfs::to_string(m.root_get_ns.load())+
+        ",\"root_misses\":"+forkfs::to_string(m.root_misses.load())+",\"root_cache_hits\":"+forkfs::to_string(m.root_cache_hits.load())+",\"object_get_calls\":"+forkfs::to_string(m.object_get_calls.load())+
+        ",\"object_get_ns\":"+forkfs::to_string(m.object_get_ns.load())+",\"object_misses\":"+forkfs::to_string(m.object_misses.load())+
+        ",\"meta_get_calls\":"+forkfs::to_string(m.meta_get_calls.load())+",\"meta_get_ns\":"+forkfs::to_string(m.meta_get_ns.load())+
+        ",\"object_cache_hits\":"+forkfs::to_string(c.hits)+",\"object_cache_misses\":"+forkfs::to_string(c.misses)+",\"object_cache_charge\":"+forkfs::to_string(c.charge);}
     if(segmented_ && segments_) {
         auto sm=segments_->metrics(detailed);
-        result+=",\"segmented_objects\":true,\"segment_files\":"+std::to_string(sm.segment_files)+
-            ",\"segment_bytes\":"+std::to_string(sm.segment_bytes)+
-            ",\"segment_appends\":"+std::to_string(sm.appends)+
-            ",\"segment_sync_calls\":"+std::to_string(sm.sync_calls)+
-            ",\"segment_sync_ns\":"+std::to_string(sm.sync_ns)+
-            ",\"segments_unlinked\":"+std::to_string(sm.unlinked)+
-            ",\"segments_compacted\":"+std::to_string(sm.compacted);
-        if(detailed)result+=",\"segment_reads\":"+std::to_string(sm.reads);
+        result+=",\"segmented_objects\":true,\"segment_files\":"+forkfs::to_string(sm.segment_files)+
+            ",\"segment_bytes\":"+forkfs::to_string(sm.segment_bytes)+
+            ",\"segment_appends\":"+forkfs::to_string(sm.appends)+
+            ",\"segment_sync_calls\":"+forkfs::to_string(sm.sync_calls)+
+            ",\"segment_sync_ns\":"+forkfs::to_string(sm.sync_ns)+
+            ",\"segments_unlinked\":"+forkfs::to_string(sm.unlinked)+
+            ",\"segments_compacted\":"+forkfs::to_string(sm.compacted);
+        if(detailed)result+=",\"segment_reads\":"+forkfs::to_string(sm.reads);
     } else {
         result+=",\"segmented_objects\":false";
     }
@@ -436,12 +439,12 @@ void LevelStore::compact() {{std::lock_guard lock(mutex_);healthy();sync_locked(
 }
 
 namespace forkfs {
-size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std::vector<std::string>& obsolete_roots) {
+size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std::vector<forkfs::String>& obsolete_roots) {
     std::lock_guard lock(mutex_);healthy();
     need(sequence_==expected && expected!=UINT64_MAX,"GC sequence conflict");
     // Validate the complete mark before the first deletion. Never use the payload
     // cache here: deleted objects must not be resurrected by a later reference.
-    for(const auto& hash:live){std::string value;need(read("O/"+bytes(hash),value),"GC live object missing");}
+    for(const auto& hash:live){forkfs::String value;need(read("O/"+bytes(hash),value),"GC live object missing");}
     leveldb::WriteBatch batch;size_t removed=0;
     leveldb::ReadOptions read_options;read_options.fill_cache=false;
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(read_options));
@@ -450,10 +453,10 @@ size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std:
         if(!live.contains(id(key.substr(2)))){batch.Delete(key);batch.Delete("S/"+key.substr(2));++removed;}
     }
     status(it->status(),"scan GC objects");
-    for(const auto& key:obsolete_roots){need(contains(key),"GC root disappeared");batch.Delete("R/"+key);}
+    for(const auto& key:obsolete_roots){need(contains(key),"GC root disappeared");batch.Delete(slice("R/"+key));}
     need(removed<=objects_ && obsolete_roots.size()<=roots_,"invalid GC counters");
-    batch.Put("M/sequence",integer(expected+1));batch.Put("M/objects",integer(objects_-removed));
-    batch.Put("M/roots",integer(roots_-obsolete_roots.size()));
+    batch.Put("M/sequence",slice(integer(expected+1)));batch.Put("M/objects",slice(integer(objects_-removed)));
+    batch.Put("M/roots",slice(integer(roots_-obsolete_roots.size())));
     if(segments_dirty_ && segments_){segments_->sync();segments_dirty_=false;}
     fault("gc_before_write");leveldb::WriteOptions options;options.sync=true;
     auto result=db_->Write(options,&batch);if(!result.ok()){poisoned_=true;status(result,"commit GC");}
@@ -464,13 +467,13 @@ size_t LevelStore::collect(uint64_t expected,const std::set<Id>& live,const std:
 }
 void LevelStore::compact_gc_ranges() {
     healthy();
-    const std::string o_begin("O/"), o_end("O0");
-    const std::string s_begin("S/"), s_end("S0");
-    const std::string r_begin("R/\0forkfs-history/object/", 25);
-    const std::string r_end("R/\0forkfs-history/object0", 25);
-    leveldb::Slice ob(o_begin), oe(o_end);
-    leveldb::Slice sb(s_begin), se(s_end);
-    leveldb::Slice rb(r_begin), re(r_end);
+    const forkfs::String o_begin("O/"), o_end("O0");
+    const forkfs::String s_begin("S/"), s_end("S0");
+    const forkfs::String r_begin("R/\0forkfs-history/object/", 25);
+    const forkfs::String r_end("R/\0forkfs-history/object0", 25);
+    auto ob=slice(o_begin), oe=slice(o_end);
+    auto sb=slice(s_begin), se=slice(s_end);
+    auto rb=slice(r_begin), re=slice(r_end);
     db_->CompactRange(&ob, &oe);
     db_->CompactRange(&sb, &se);
     db_->CompactRange(&rb, &re);
@@ -497,7 +500,7 @@ Bytes LevelStore::object_at(const Snapshot& snap,const Id& object_id) const {
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::string value;
-    auto s=db_->Get(options,"O/"+bytes(object_id),&value);
+    auto s=db_->Get(options,slice("O/"+bytes(object_id)),&value);
     if(s.IsNotFound())throw std::runtime_error("GC object not indexed");
     status(s,"read GC snapshot object");
     return decode_object_value(object_id,value);
@@ -509,33 +512,33 @@ bool LevelStore::has_object_at(const Snapshot& snap,const Id& object_id) const {
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::string value;
-    auto s=db_->Get(options,"O/"+bytes(object_id),&value);
+    auto s=db_->Get(options,slice("O/"+bytes(object_id)),&value);
     if(s.IsNotFound())return false;
     status(s,"check GC snapshot object");
     return true;
 }
-std::optional<Id> LevelStore::root_at(const Snapshot& snap,const std::string& key) const {
+std::optional<Id> LevelStore::root_at(const Snapshot& snap,const forkfs::String& key) const {
     healthy();need(bool(snap.handle),"missing GC snapshot");
     leveldb::ReadOptions options;
     options.verify_checksums=true;
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::string value;
-    auto s=db_->Get(options,"R/"+key,&value);
+    auto s=db_->Get(options,slice("R/"+key),&value);
     if(s.IsNotFound())return std::nullopt;
     status(s,"read GC snapshot root");
     return id(value);
 }
-std::vector<std::pair<std::string,Id>> LevelStore::roots_at(const Snapshot& snap,const std::string& prefix) const {
+std::vector<std::pair<forkfs::String,Id>> LevelStore::roots_at(const Snapshot& snap,const forkfs::String& prefix) const {
     healthy();need(bool(snap.handle),"missing GC snapshot");
     leveldb::ReadOptions options;
     options.verify_checksums=true;
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
-    std::vector<std::pair<std::string,Id>> result;
+    std::vector<std::pair<forkfs::String,Id>> result;
     auto search="R/"+prefix;
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
-    for(it->Seek(search);it->Valid();it->Next()) {
+    for(it->Seek(slice(search));it->Valid();it->Next()) {
         auto key=it->key().ToString();
         if(!key.starts_with(search))break;
         result.emplace_back(key.substr(2),id(it->value().ToString()));
@@ -543,15 +546,15 @@ std::vector<std::pair<std::string,Id>> LevelStore::roots_at(const Snapshot& snap
     status(it->status(),"scan GC snapshot roots");
     return result;
 }
-LevelStore::ObjectScanPage LevelStore::scan_objects_at(const Snapshot& snap,const std::string& after_raw_id,size_t limit) const {
+LevelStore::ObjectScanPage LevelStore::scan_objects_at(const Snapshot& snap,const forkfs::String& after_raw_id,size_t limit) const {
     healthy();need(bool(snap.handle) && limit>0,"invalid GC object scan");
     leveldb::ReadOptions options;
     options.verify_checksums=true;
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
-    const std::string start="O/"+after_raw_id;
-    it->Seek(start);
+    const forkfs::String start="O/"+after_raw_id;
+    it->Seek(slice(start));
     if(!after_raw_id.empty() && it->Valid() && it->key().ToString()==start)it->Next();
     ObjectScanPage page;
     page.objects.reserve(limit);
@@ -568,11 +571,11 @@ LevelStore::ObjectScanPage LevelStore::scan_objects_at(const Snapshot& snap,cons
     return page;
 }
 namespace {
-std::optional<std::string> prefix_upper_bound(const std::string& prefix) {
+std::optional<forkfs::String> prefix_upper_bound(const forkfs::String& prefix) {
     for(size_t i=prefix.size();i>0;--i) {
         auto c=static_cast<unsigned char>(prefix[i-1]);
         if(c<0xff) {
-            std::string upper=prefix.substr(0,i);
+            forkfs::String upper=prefix.substr(0,i);
             upper.back()=static_cast<char>(c+1);
             return upper;
         }
@@ -580,32 +583,32 @@ std::optional<std::string> prefix_upper_bound(const std::string& prefix) {
     return std::nullopt;
 }
 }
-LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const std::string& prefix,const std::string& after_key,size_t limit,const std::string& exclude_prefix) const {
+LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const forkfs::String& prefix,const forkfs::String& after_key,size_t limit,const forkfs::String& exclude_prefix) const {
     healthy();need(bool(snap.handle) && limit>0,"invalid GC root scan");
     leveldb::ReadOptions options;
     options.verify_checksums=true;
     options.fill_cache=false;
     options.snapshot=static_cast<const leveldb::Snapshot*>(snap.handle.get());
     std::unique_ptr<leveldb::Iterator> it(db_->NewIterator(options));
-    const std::string search="R/"+prefix;
-    const std::string exclude=exclude_prefix.empty()?std::string():("R/"+exclude_prefix);
+    const forkfs::String search="R/"+prefix;
+    const forkfs::String exclude=exclude_prefix.empty()?forkfs::String():("R/"+exclude_prefix);
     const auto exclude_upper=exclude.empty()?std::nullopt:prefix_upper_bound(exclude);
     auto skip_excluded=[&]() {
-        if(!exclude.empty() && it->Valid() && it->key().starts_with(exclude)) {
-            if(exclude_upper)it->Seek(*exclude_upper);
+        if(!exclude.empty() && it->Valid() && it->key().starts_with(slice(exclude))) {
+            if(exclude_upper)it->Seek(slice(*exclude_upper));
             else return false;
         }
         return true;
     };
-    const std::string start=after_key.empty()?search:("R/"+after_key);
-    it->Seek(start);
+    const forkfs::String start=after_key.empty()?search:("R/"+after_key);
+    it->Seek(slice(start));
     if(!after_key.empty() && it->Valid() && it->key().ToString()==start)it->Next();
     RootScanPage page;
     page.roots.reserve(limit);
     bool exhausted=false;
-    while(it->Valid() && it->key().starts_with(search) && page.roots.size()<limit) {
+    while(it->Valid() && it->key().starts_with(slice(search)) && page.roots.size()<limit) {
         if(!skip_excluded()){exhausted=true;break;}
-        if(!it->Valid() || !it->key().starts_with(search))break;
+        if(!it->Valid() || !it->key().starts_with(slice(search)))break;
         auto key=it->key().ToString().substr(2);
         auto ref=id(it->value().ToString());
         page.next_cursor=key;
@@ -614,7 +617,7 @@ LevelStore::RootScanPage LevelStore::scan_roots_at(const Snapshot& snap,const st
     }
     if(!exhausted && !skip_excluded())exhausted=true;
     status(it->status(),"scan GC snapshot roots");
-    page.eof=exhausted || !it->Valid() || !it->key().starts_with(search);
+    page.eof=exhausted || !it->Valid() || !it->key().starts_with(slice(search));
     return page;
 }
 void LevelStore::set_gc_barrier(bool active) {
@@ -622,9 +625,9 @@ void LevelStore::set_gc_barrier(bool active) {
     gc_barrier_active_=active;
     if(!active)gc_dirty_roots_.clear();
 }
-std::vector<std::string> LevelStore::take_gc_dirty_roots() {
+std::vector<forkfs::String> LevelStore::take_gc_dirty_roots() {
     std::lock_guard lock(mutex_);
-    std::vector<std::string> result(gc_dirty_roots_.begin(),gc_dirty_roots_.end());
+    std::vector<forkfs::String> result(gc_dirty_roots_.begin(),gc_dirty_roots_.end());
     gc_dirty_roots_.clear();
     return result;
 }
@@ -633,7 +636,7 @@ bool LevelStore::has_gc_dirty_roots() const {
     return !gc_dirty_roots_.empty();
 }
 LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vector<Id>& candidate_objects,
-                                                const std::vector<std::string>& candidate_obsolete_roots) {
+                                                const std::vector<forkfs::String>& candidate_obsolete_roots) {
     std::lock_guard lock(mutex_);healthy();
     need(sequence_==expected && expected!=UINT64_MAX,"GC sweep sequence conflict");
     need(gc_dirty_roots_.empty(),"GC write barrier not drained before sweep");
@@ -641,36 +644,36 @@ LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vec
     leveldb::WriteBatch batch;
     SweepResult res{};
     std::set<Id> seen_objects;
-    std::vector<std::string> erased_raw;
+    std::vector<forkfs::String> erased_raw;
     erased_raw.reserve(candidate_objects.size());
     for(const auto& hash:candidate_objects) {
         if(!seen_objects.insert(hash).second)continue;
         auto raw=bytes(hash);
         std::string existing;
-        auto s=db_->Get(ro,"O/"+raw,&existing);
+        auto s=db_->Get(ro,slice("O/"+raw),&existing);
         if(s.IsNotFound())continue;
         status(s,"check GC object before delete");
-        batch.Delete("O/"+raw);
-        batch.Delete("S/"+raw);
+        batch.Delete(slice("O/"+raw));
+        batch.Delete(slice("S/"+raw));
         res.reclaimed_bytes+=segmented_?uint64_t(SegmentStore::decode_location(existing).length):uint64_t(existing.size());
         ++res.removed_objects;
         erased_raw.push_back(std::move(raw));
     }
-    std::set<std::string> seen_roots;
+    std::set<forkfs::String> seen_roots;
     for(const auto& key:candidate_obsolete_roots) {
         if(!seen_roots.insert(key).second)continue;
         std::string existing;
-        auto s=db_->Get(ro,"R/"+key,&existing);
+        auto s=db_->Get(ro,slice("R/"+key),&existing);
         if(s.IsNotFound())continue;
         status(s,"check GC root before delete");
-        batch.Delete("R/"+key);
+        batch.Delete(slice("R/"+key));
         ++res.removed_roots;
     }
     if(res.removed_objects==0 && res.removed_roots==0)return res;
     need(res.removed_objects<=objects_ && res.removed_roots<=roots_,"invalid GC sweep counters");
-    batch.Put("M/sequence",integer(expected+1));
-    batch.Put("M/objects",integer(objects_-res.removed_objects));
-    batch.Put("M/roots",integer(roots_-res.removed_roots));
+    batch.Put("M/sequence",slice(integer(expected+1)));
+    batch.Put("M/objects",slice(integer(objects_-res.removed_objects)));
+    batch.Put("M/roots",slice(integer(roots_-res.removed_roots)));
     if(segments_dirty_ && segments_){segments_->sync();segments_dirty_=false;}
     fault("gc_batch_before_write");
     leveldb::WriteOptions wo;wo.sync=true;
@@ -680,7 +683,7 @@ LevelStore::SweepResult LevelStore::sweep_batch(uint64_t expected,const std::vec
     sequence_=expected+1;
     objects_-=res.removed_objects;
     roots_-=res.removed_roots;
-    for(const auto& raw:erased_raw)object_cache_->Erase(raw);
+    for(const auto& raw:erased_raw)object_cache_->Erase(slice(raw));
     fault("gc_batch_after_write");
     return res;
 }
@@ -781,7 +784,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
                     for(const auto& item:prepared) {
                         std::string cur;
                         auto raw_key="O/"+bytes(item.object_id);
-                        auto s=db_->Get(ro,raw_key,&cur);
+                        auto s=db_->Get(ro,slice(raw_key),&cur);
                         if(s.IsNotFound())continue;
                         status(s,"check object location during segment relocation");
                         if(cur!=SegmentStore::encode_location(item.old_loc))continue;
@@ -802,7 +805,7 @@ LevelStore::SegmentReclaimResult LevelStore::reclaim_segments(bool compact_spars
                     fault("segment_relocate_after_sync");
                     leveldb::WriteBatch batch;
                     for(const auto& m:moved) {
-                        batch.Put("O/"+bytes(m.object_id),SegmentStore::encode_location(m.new_loc));
+                        batch.Put(slice("O/"+bytes(m.object_id)),slice(SegmentStore::encode_location(m.new_loc)));
                     }
                     fault("segment_relocate_before_write");
                     leveldb::WriteOptions wo;wo.sync=true;

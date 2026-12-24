@@ -11,13 +11,13 @@ using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("timestamp check failed at line "+std::to_string(line));}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
 template<class F> static void errno_is(F f,int expected){try{f();}catch(const std::system_error& e){check(e.code()==std::error_code(expected,std::generic_category()));return;}check(false);}
-static std::string committed_seq(const Container& store){auto s=store.status();auto p=s.find("\"last_committed_seq\":");check(p!=s.npos);p+=21;auto e=s.find_first_not_of("0123456789",p);return s.substr(p,e-p);}
+static forkfs::String committed_seq(const Container& store){auto s=store.status();auto p=s.find("\"last_committed_seq\":");check(p!=s.npos);p+=21;auto e=s.find_first_not_of("0123456789",p);return s.substr(p,e-p);}
 // Publish exact inode bytes independently of the namespace encoder. This tests
 // old-format reads and diff's timestamp comparisons with unchanged ctime/mtime.
-static void publish(const std::string& path,bool legacy,bool access_only=false){
-    forkfs::Journal j(path);forkfs::NamespaceView view(j,"main");const std::string h("\0forkfs-history/",16),p("\0forkfs/",8);
-    std::map<std::string,Bytes> objects;forkfs::NamespaceView::Changes delta;
-    auto add=[&](const Bytes& b){auto hash=forkfs::Journal::object_id(b);std::string key=h+"object/";const char* hex="0123456789abcdef";for(auto c:hash){key+=hex[c>>4];key+=hex[c&15];}objects.emplace(key,b);};
+static void publish(const forkfs::String& path,bool legacy,bool access_only=false){
+    forkfs::Journal j(path);forkfs::NamespaceView view(j,"main");const forkfs::String h("\0forkfs-history/",16),p("\0forkfs/",8);
+    std::map<forkfs::String,Bytes> objects;forkfs::NamespaceView::Changes delta;
+    auto add=[&](const Bytes& b){auto hash=forkfs::Journal::object_id(b);forkfs::String key=h+"object/";const char* hex="0123456789abcdef";for(auto c:hash){key+=hex[c>>4];key+=hex[c&15];}objects.emplace(key,b);};
     for(const auto& key:view.keys(p+"inode/")){
         auto b=view.get(key);if(legacy){b.resize(48);memcpy(b.data(),"FFINOD01",8);}else{check(b.size()==64);b[access_only?48:56]^=1;}
         add(b);delta.emplace(key,forkfs::Journal::object_id(b));
@@ -26,7 +26,7 @@ static void publish(const std::string& path,bool legacy,bool access_only=false){
     std::vector<forkfs::Mutation> batch;for(auto& [key,b]:objects)batch.push_back({key,std::move(b)});batch.push_back({h+"world/main",std::move(plan.manifest)});j.transact(j.sequence(),batch);
 }
 int main(){
-    char pattern[]="/tmp/ff-times-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=std::string(tmp)+"/db";
+    char pattern[]="/tmp/ff-times-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=forkfs::String(tmp)+"/db";
     try{
         Container::create(path);forkfs::InodeInfo original;
         {Container store(path);Namespace fs(store);fs.initialize();fs.write("/f",Bytes{'A'});original=fs.stat("/f");check(original.accessed_ns>0 && original.birth_ns>0 && original.accessed_ns<=original.modified_ns && original.birth_ns<=original.changed_ns);}
@@ -62,9 +62,9 @@ int main(){
         publish(path,false);
         {Container store(path);Namespace fs(store);fs.snapshot("birth");auto diff=fs.diff("atime","birth");check(diff.find("\"metadata_changed\":true")!=diff.npos && diff.find("\"content_changed\":true")==diff.npos);store.collect_garbage();fs.verify();Namespace(store,"old",true).verify();}
         {Container store(path);Namespace fs(store);check(fs.stat("/f").accessed_ns==1 && fs.stat("/f").birth_ns==43);fs.verify();store.verify();}
-        auto dirs_path=std::string(tmp)+"/dirs";Container::create(dirs_path);
+        auto dirs_path=forkfs::String(tmp)+"/dirs";Container::create(dirs_path);
         {Container store(dirs_path);Namespace fs(store);fs.initialize();fs.mkdir("/dir",0700);fs.mkdir("/dir/child",0700);fs.symlink("/dir","/dir-link");
-            for(const auto& target:{std::string("/"),std::string("/dir"),std::string("/dir/child")})for(bool link_api:{false,true})for(uint64_t size:{0,1}){
+            for(const auto& target:{forkfs::String("/"),forkfs::String("/dir"),forkfs::String("/dir/child")})for(bool link_api:{false,true})for(uint64_t size:{0,1}){
                 auto old=fs.lstat(target);auto entries=fs.list(target);
                 for(bool mixed:{false,true}){auto before=committed_seq(store);Namespace::Attributes a;a.size=size;if(mixed){a.mode=0711;a.modified_ns=99;a.accessed_ns=88;a.birth_ns=77;a.flags=1;}
                     errno_is([&]{if(link_api)fs.set_link_attributes(target,a);else fs.set_attributes(target,a);},EISDIR);

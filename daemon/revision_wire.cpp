@@ -65,7 +65,7 @@ class JsonParser {
 public:
     explicit JsonParser(std::string_view s) : s_(s) {}
 
-    bool parse(RevJson& out, std::string& err) {
+    bool parse(RevJson& out, forkfs::String& err) {
         skip_ws();
         if (!parse_value(out, 0, err)) return false;
         skip_ws();
@@ -88,7 +88,7 @@ private:
         }
     }
 
-    bool parse_value(RevJson& out, size_t depth, std::string& err) {
+    bool parse_value(RevJson& out, size_t depth, forkfs::String& err) {
         if (depth > kMaxDepth) {
             err = "JSON nesting exceeds limit";
             return false;
@@ -103,7 +103,7 @@ private:
         if (c == 't') return parse_literal("true", RevJson(true), out, err);
         if (c == 'f') return parse_literal("false", RevJson(false), out, err);
         if (c == '"') {
-            std::string str;
+            forkfs::String str;
             if (!parse_string(str, err)) return false;
             out = RevJson(std::move(str));
             return true;
@@ -115,7 +115,7 @@ private:
         return false;
     }
 
-    bool parse_literal(std::string_view lit, RevJson val, RevJson& out, std::string& err) {
+    bool parse_literal(std::string_view lit, RevJson val, RevJson& out, forkfs::String& err) {
         if (s_.substr(pos_, lit.size()) != lit) {
             err = "invalid JSON literal";
             return false;
@@ -125,7 +125,7 @@ private:
         return true;
     }
 
-    static bool append_utf8(uint32_t cp, std::string& out) {
+    static bool append_utf8(uint32_t cp, forkfs::String& out) {
         if (cp <= 0x7F) {
             out.push_back(static_cast<char>(cp));
         } else if (cp <= 0x7FF) {
@@ -162,7 +162,7 @@ private:
         return true;
     }
 
-    bool parse_string(std::string& out, std::string& err) {
+    bool parse_string(forkfs::String& out, forkfs::String& err) {
         if (pos_ >= s_.size() || s_[pos_] != '"') {
             err = "expected '\"'";
             return false;
@@ -231,7 +231,7 @@ private:
         return false;
     }
 
-    bool parse_number(RevJson& out, std::string& err) {
+    bool parse_number(RevJson& out, forkfs::String& err) {
         size_t start = pos_;
         if (s_[pos_] == '-') ++pos_;
         if (pos_ >= s_.size()) {
@@ -275,7 +275,7 @@ private:
                 return true;
             }
         }
-        std::string tmp(tok);
+        forkfs::String tmp(tok);
         char* endp = nullptr;
         errno = 0;
         double d = std::strtod(tmp.c_str(), &endp);
@@ -287,7 +287,7 @@ private:
         return true;
     }
 
-    bool parse_array(RevJson& out, size_t depth, std::string& err) {
+    bool parse_array(RevJson& out, size_t depth, forkfs::String& err) {
         ++pos_; // '['
         RevJson::Array arr;
         skip_ws();
@@ -318,7 +318,7 @@ private:
         }
     }
 
-    bool parse_object(RevJson& out, size_t depth, std::string& err) {
+    bool parse_object(RevJson& out, size_t depth, forkfs::String& err) {
         ++pos_; // '{'
         RevJson::Object obj;
         skip_ws();
@@ -329,7 +329,7 @@ private:
         }
         while (true) {
             skip_ws();
-            std::string key;
+            forkfs::String key;
             if (!parse_string(key, err)) return false;
             skip_ws();
             if (pos_ >= s_.size() || s_[pos_] != ':') {
@@ -363,7 +363,7 @@ private:
     }
 };
 
-void serialize_json_str(std::string_view s, std::string& out) {
+void serialize_json_str(std::string_view s, forkfs::String& out) {
     out.push_back('"');
     for (unsigned char c : s) {
         switch (c) {
@@ -387,13 +387,13 @@ void serialize_json_str(std::string_view s, std::string& out) {
     out.push_back('"');
 }
 
-void serialize_json_into(const RevJson& v, std::string& out) {
+void serialize_json_into(const RevJson& v, forkfs::String& out) {
     if (v.is_null()) {
         out += "null";
     } else if (v.is_bool()) {
         out += v.as_bool() ? "true" : "false";
     } else if (v.is_int()) {
-        out += std::to_string(v.as_int());
+        out += forkfs::to_string(v.as_int());
     } else if (std::holds_alternative<double>(v.data)) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "%.17g", std::get<double>(v.data));
@@ -488,9 +488,9 @@ ObjectId rev_canonical_object_id(const Bytes& data) {
     return rev_canonical_object_id(data.data(), data.size());
 }
 
-std::string rev_hex_encode(const unsigned char* data, size_t len) {
+forkfs::String rev_hex_encode(const unsigned char* data, size_t len) {
     static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
+    forkfs::String out;
     out.resize(len * 2);
     for (size_t i = 0; i < len; ++i) {
         out[i * 2] = kHex[data[i] >> 4];
@@ -499,11 +499,11 @@ std::string rev_hex_encode(const unsigned char* data, size_t len) {
     return out;
 }
 
-std::string rev_hex_encode(const ObjectId& id) {
+forkfs::String rev_hex_encode(const ObjectId& id) {
     return rev_hex_encode(id.data(), id.size());
 }
 
-std::string rev_hex_encode(const RepoIdBytes& id) {
+forkfs::String rev_hex_encode(const RepoIdBytes& id) {
     return rev_hex_encode(id.data(), id.size());
 }
 
@@ -531,7 +531,7 @@ std::optional<RepoIdBytes> rev_hex_decode_16(std::string_view hex) {
     return out;
 }
 
-std::string rev_random_hex(size_t num_bytes) {
+forkfs::String rev_random_hex(size_t num_bytes) {
     Bytes buf(num_bytes);
     int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("failed to open /dev/urandom");
@@ -549,9 +549,9 @@ std::string rev_random_hex(size_t num_bytes) {
     return rev_hex_encode(buf.data(), buf.size());
 }
 
-std::string rev_url_encode(std::string_view value) {
+forkfs::String rev_url_encode(std::string_view value) {
     static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
+    forkfs::String out;
     out.reserve(value.size());
     for (unsigned char c : value) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -566,14 +566,14 @@ std::string rev_url_encode(std::string_view value) {
     return out;
 }
 
-std::optional<std::string> rev_url_decode(std::string_view value) {
+std::optional<forkfs::String> rev_url_decode(std::string_view value) {
     auto hex_val = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
         if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
         return -1;
     };
-    std::string out;
+    forkfs::String out;
     out.reserve(value.size());
     for (size_t i = 0; i < value.size(); ++i) {
         if (value[i] == '%') {
@@ -608,8 +608,8 @@ RevJsonParseResult rev_parse_json_strict(std::string_view text) {
     return res;
 }
 
-std::string rev_serialize_json(const RevJson& v) {
-    std::string out;
+forkfs::String rev_serialize_json(const RevJson& v) {
+    forkfs::String out;
     serialize_json_into(v, out);
     return out;
 }
@@ -802,8 +802,8 @@ RevBuiltInventoryTree rev_build_inventory_tree(const std::vector<RevInventoryEnt
     static constexpr char kHex[] = "0123456789abcdef";
 
     RevBuiltInventoryTree built;
-    std::function<ObjectId(const std::string&, size_t, size_t)> build_node =
-        [&](const std::string& prefix, size_t lo, size_t hi) -> ObjectId {
+    std::function<ObjectId(const forkfs::String&, size_t, size_t)> build_node =
+        [&](const forkfs::String& prefix, size_t lo, size_t hi) -> ObjectId {
         size_t count = hi - lo;
         uint64_t total_bytes = 0;
         for (size_t i = lo; i < hi; ++i) {
@@ -840,7 +840,7 @@ RevBuiltInventoryTree rev_build_inventory_tree(const std::vector<RevInventoryEnt
                 }
                 if (cur > bucket_start) {
                     bitmap |= static_cast<uint16_t>(1U << nib);
-                    std::string child_prefix = prefix;
+                    forkfs::String child_prefix = prefix;
                     child_prefix.push_back(kHex[nib]);
                     child_hashes.push_back(build_node(child_prefix, bucket_start, cur));
                 }
@@ -883,7 +883,7 @@ RevInventoryVerifyResult rev_decode_and_verify_inventory_node(const Bytes& raw,
         res.error = "invalid inventory kind or prefix length";
         return res;
     }
-    std::string prefix(reinterpret_cast<const char*>(raw.data() + 10), plen);
+    forkfs::String prefix(reinterpret_cast<const char*>(raw.data() + 10), plen);
     for (char c : prefix) {
         if (hex_nibble(c) < 0) {
             res.error = "invalid hex character in inventory prefix";
@@ -937,7 +937,7 @@ RevInventoryVerifyResult rev_decode_and_verify_inventory_node(const Bytes& raw,
                 return res;
             }
             prev = oid;
-            std::string ohex = rev_hex_encode(oid);
+            forkfs::String ohex = rev_hex_encode(oid);
             if (ohex.compare(0, prefix.size(), prefix) != 0) {
                 res.error = "inventory leaf entry outside node prefix";
                 return res;

@@ -7,9 +7,9 @@
 using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned char>;
 static void check(bool ok,int line=__builtin_LINE()){if(!ok)throw std::runtime_error("rename_exclusive check failed at "+std::to_string(line));}
 static int errcode(auto f){try{f();}catch(const std::system_error& e){return e.code().value();}catch(const std::exception&){return 1;}return 0;}
-static std::string seq(const std::string& s){const std::string key="\"last_committed_seq\":";auto p=s.find(key);check(p!=s.npos);p+=key.size();auto e=s.find_first_not_of("0123456789",p);return s.substr(p,e-p);}
+static forkfs::String seq(const forkfs::String& s){const forkfs::String key="\"last_committed_seq\":";auto p=s.find(key);check(p!=s.npos);p+=key.size();auto e=s.find_first_not_of("0123456789",p);return s.substr(p,e-p);}
 int main(){char pattern[]="/tmp/ff-rename-excl-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;
-try{for(bool legacy:{false,true}){auto path=std::string(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
+try{for(bool legacy:{false,true}){auto path=forkfs::String(tmp)+(legacy?"/legacy":"/modern");if(legacy)Container::create_legacy(path);else Container::create(path);
  {Container store(path);Namespace fs(store);fs.initialize();fs.mkdir("/a");fs.mkdir("/b");fs.mkdir("/a/tree");fs.write("/a/source",Bytes{'s','r','c'});fs.write("/b/existing",Bytes{'d','s','t'});fs.link("/a/source","/b/alias");fs.symlink("absent","/a/dangle");fs.write("/a/tree/child",Bytes{'c'});
   auto original=fs.lstat("/a/source");Namespace::Attributes attrs;attrs.mode=0600;attrs.modified_ns=123456789;fs.set_attributes("/a/source",attrs);fs.set_xattr("/a/source","user.test",Bytes{'x'});original=fs.lstat("/a/source");
   fs.mkdir("/b/nonempty");fs.write("/b/nonempty/child",Bytes{'n'});auto destination=fs.lstat("/b/existing");auto before=seq(store.status());

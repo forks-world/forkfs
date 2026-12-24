@@ -14,17 +14,17 @@
 namespace {
 void require(bool ok,int code,const char* message){if(!ok)throw forkfs::RpcError(code,message);}
 NSString* requiredFilename(FSFileName* name){NSString* value=name.string;require(value!=nil,EINVAL,"invalid UTF-8 name");return value;}
-std::string bytes(NSString* value){NSData* data=[value dataUsingEncoding:NSUTF8StringEncoding];require(data!=nil,EINVAL,"invalid UTF-8 argument");return std::string(data.length?static_cast<const char*>(data.bytes):"",data.length);}
-NSDictionary* object(const std::string& value){
+forkfs::String bytes(NSString* value){NSData* data=[value dataUsingEncoding:NSUTF8StringEncoding];require(data!=nil,EINVAL,"invalid UTF-8 argument");return forkfs::String(data.length?static_cast<const char*>(data.bytes):"",data.length);}
+NSDictionary* object(const forkfs::String& value){
     NSData* data=[NSData dataWithBytes:value.data() length:value.size()];
     id result=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     require([result isKindOfClass:NSDictionary.class],EPROTO,"invalid daemon JSON");return result;
 }
-std::string hexDecode(NSString* hex){
+forkfs::String hexDecode(NSString* hex){
     require([hex isKindOfClass:NSString.class] && (hex.length%2)==0,EPROTO,"invalid hex payload");
     auto raw=bytes(hex);
     auto nibble=[](char c)->int{if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;if(c>='A' && c<='F')return c-'A'+10;return -1;};
-    std::string out;out.reserve(raw.size()/2);
+    forkfs::String out;out.reserve(raw.size()/2);
     for(size_t i=0;i<raw.size();i+=2){
         int hi=nibble(raw[i]),lo=nibble(raw[i+1]);
         require(hi>=0 && lo>=0,EPROTO,"invalid hex character");
@@ -64,7 +64,7 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     NSMutableDictionary<NSString*,NSNumber*>* _numbers;
     NSMutableDictionary<NSNumber*,NSMutableDictionary*>* _streams;
     uint64_t _nextItem,_nextStream;
-    std::string _socket;
+    forkfs::String _socket;
     forkfs::LoopbackEndpoint _loopback;
     std::unique_ptr<forkfs::RpcConnection> _rpc;
     BOOL _bridged;
@@ -77,12 +77,12 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     dispatch_source_t _heartbeat;
 }
 
-- (std::string)rawRequest:(const std::vector<std::string>&)fields {
+- (forkfs::String)rawRequest:(const std::vector<forkfs::String>&)fields {
     require(_rpc!=nullptr,ESTALE,"mount connection is closed");
     return _rpc->request(fields);
 }
-- (std::string)call:(NSArray<NSString*>*)args {
-    require(_alive,ESTALE,"mount session is closed");std::vector<std::string> fields;
+- (forkfs::String)call:(NSArray<NSString*>*)args {
+    require(_alive,ESTALE,"mount session is closed");std::vector<forkfs::String> fields;
     fields.reserve(args.count+4);
     for(NSString* arg in args)fields.push_back(bytes(arg));
     fields.push_back(_revision?"--revision":"--world");fields.push_back(bytes(_view));
@@ -434,11 +434,11 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
     while(count<contents.length){
         auto length=MIN(contents.length-count,size_t(256*1024));
         const bool last=(count+length==contents.length);
-        std::vector<std::string> fields{
+        std::vector<forkfs::String> fields{
             last?"inode-hwriteback-stat":"fs-hwriteback",
             bytes(it.writer),
-            std::to_string(uint64_t(offset)+count),
-            std::string(static_cast<const char*>(contents.bytes)+count,length),
+            forkfs::to_string(uint64_t(offset)+count),
+            forkfs::String(static_cast<const char*>(contents.bytes)+count,length),
             _revision?"--revision":"--world",bytes(_view),
             "--session",bytes(_session)};
         auto reply=[self rawRequest:fields];
@@ -461,10 +461,10 @@ BOOL emitsDotEntriesWithoutAttributes(void) {
         require(value!=nil,EINVAL,"missing extended attribute value");require(value.length<=forkfs::maximum_xattr_bytes,E2BIG,"extended attribute exceeds 262143 bytes");
         require(policy==FSSetXattrPolicyAlwaysSet || policy==FSSetXattrPolicyMustCreate || policy==FSSetXattrPolicyMustReplace,EINVAL,"invalid extended attribute policy");
         const char* mode=policy==FSSetXattrPolicyMustCreate?"create":policy==FSSetXattrPolicyMustReplace?"replace":"upsert";
-        std::vector<std::string> fields{
+        std::vector<forkfs::String> fields{
             handle?"fs-hxattr-set-attrs":"inode-xattr-set-attrs",
             bytes(handle?:it.inode),bytes(name.string),mode,
-            std::string(value.length?static_cast<const char*>(value.bytes):"",value.length),
+            forkfs::String(value.length?static_cast<const char*>(value.bytes):"",value.length),
             _revision?"--revision":"--world",bytes(_view),"--session",bytes(_session)};
         it.attrs=object([self rawRequest:fields]);
     }

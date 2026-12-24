@@ -8,14 +8,14 @@
 using forkfs::Container;using forkfs::Namespace;using Bytes=std::vector<unsigned char>;
 static void check(bool ok){if(!ok)throw std::runtime_error("restore check failed");}
 template<class F> static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}check(failed);}
-static void invalid_target(const std::string& path){
-    Container::create(path);std::string inode;
+static void invalid_target(const forkfs::String& path){
+    Container::create(path);forkfs::String inode;
     {Container store(path);Namespace fs(store);fs.initialize();fs.write("/f",Bytes{'G'});inode=fs.stat("/f").id;fs.snapshot("good");}
     // Build a physically valid revision tree missing required file content,
     // leaving the current World intact. Restore must validate the target first.
-    {forkfs::Journal journal(path);forkfs::NamespaceView view(journal,"main");const std::string h("\0forkfs-history/",16),p("\0forkfs/",8);
-        auto plan=view.plan({{p+"content/"+inode,std::nullopt}});std::map<std::string,Bytes> objects;
-        auto add=[&](const Bytes& value){auto hash=forkfs::Journal::object_id(value);std::string key=h+"object/";const char* hex="0123456789abcdef";for(auto c:hash){key+=hex[c>>4];key+=hex[c&15];}objects.emplace(key,value);};
+    {forkfs::Journal journal(path);forkfs::NamespaceView view(journal,"main");const forkfs::String h("\0forkfs-history/",16),p("\0forkfs/",8);
+        auto plan=view.plan({{p+"content/"+inode,std::nullopt}});std::map<forkfs::String,Bytes> objects;
+        auto add=[&](const Bytes& value){auto hash=forkfs::Journal::object_id(value);forkfs::String key=h+"object/";const char* hex="0123456789abcdef";for(auto c:hash){key+=hex[c>>4];key+=hex[c&15];}objects.emplace(key,value);};
         for(const auto& object:plan.objects)add(object);add(plan.manifest);Bytes descriptor(80);memcpy(descriptor.data(),"FFREV001",8);
         auto manifest=forkfs::Journal::object_id(plan.manifest),parent=journal.root_object(h+"revision/good");std::copy(manifest.begin(),manifest.end(),descriptor.begin()+8);std::copy(parent.begin(),parent.end(),descriptor.begin()+40);
         auto sequence=journal.sequence();for(unsigned i=0;i<8;++i)descriptor[72+i]=static_cast<unsigned char>(sequence>>(8*i));
@@ -24,7 +24,7 @@ static void invalid_target(const std::string& path){
     {Container store(path);Namespace fs(store);auto before=store.status();rejects([&]{fs.restore("broken","unused");});check(store.status()==before && fs.read("/f")==Bytes{'G'});auto names=fs.revisions();check(std::find(names.begin(),names.end(),"unused")==names.end());fs.verify();store.verify();}
 }
 int main(){
-    char pattern[]="/tmp/ff-restore-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=std::string(tmp)+"/db";
+    char pattern[]="/tmp/ff-restore-XXXXXX";auto tmp=mkdtemp(pattern);if(!tmp)return 1;auto path=forkfs::String(tmp)+"/db";
     try {
         invalid_target(path+"-invalid");Container::create(path);
         {

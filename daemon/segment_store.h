@@ -8,7 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <string>
+#include "forkfs_string.h"
 #include <vector>
 
 namespace forkfs {
@@ -48,12 +48,12 @@ public:
         uint64_t compacted = 0;
     };
 
-    static void create(const std::string& repo_path);
-    static std::string encode_location(const Location& loc);
-    static Location decode_location(const std::string& raw);
-    static bool is_location_descriptor(const std::string& raw);
+    static void create(const forkfs::String& repo_path);
+    static forkfs::String encode_location(const Location& loc);
+    static Location decode_location(const forkfs::String& raw);
+    static bool is_location_descriptor(const forkfs::String& raw);
 
-    explicit SegmentStore(const std::string& repo_path, uint64_t segment_limit = default_segment_limit);
+    explicit SegmentStore(const forkfs::String& repo_path, uint64_t segment_limit = default_segment_limit);
     ~SegmentStore();
     SegmentStore(const SegmentStore&) = delete;
     SegmentStore& operator=(const SegmentStore&) = delete;
@@ -91,14 +91,14 @@ private:
         ~OpenFd();
     };
 
-    std::string segment_path(uint64_t segment_id) const;
+    forkfs::String segment_path(uint64_t segment_id) const;
     static Bytes make_header(uint64_t segment_id);
     std::shared_ptr<OpenFd> open_for_read(uint64_t segment_id) const;
     void cleanup_staging_segments() const;
     void sync_dir() const;
     void open_new_segment_locked();
 
-    std::string dir_;
+    forkfs::String dir_;
     uint64_t segment_limit_;
 
     mutable std::mutex write_mutex_;

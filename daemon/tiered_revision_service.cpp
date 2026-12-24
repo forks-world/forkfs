@@ -12,8 +12,8 @@
 namespace forkfs {
 namespace {
 
-const std::string kFsPrefix("\0forkfs/", 8);
-const std::string kChunkPrefix = kFsPrefix + "chunk/";
+const forkfs::String kFsPrefix("\0forkfs/", 8);
+const forkfs::String kChunkPrefix = kFsPrefix + "chunk/";
 
 bool is_zero_id(const ObjectId& id) {
     for (unsigned char b : id) {
@@ -42,29 +42,29 @@ std::chrono::steady_clock::time_point compute_next_renew(std::optional<int64_t> 
 
 } // namespace
 
-std::string LazyPullResult::to_json() const {
+forkfs::String LazyPullResult::to_json() const {
     RevJson::Object o;
     o["revision_id"] = rev_hex_encode(revision_id);
     o["local_revision"] = local_revision;
     if (!forked_world.empty()) o["forked_world"] = forked_world;
-    o["metadata_objects_imported"] = std::to_string(metadata_objects_imported);
-    o["metadata_bytes_imported"] = std::to_string(metadata_bytes_imported);
-    o["deferred_chunk_objects"] = std::to_string(deferred_chunk_objects);
-    o["deferred_chunk_bytes"] = std::to_string(deferred_chunk_bytes);
+    o["metadata_objects_imported"] = forkfs::to_string(metadata_objects_imported);
+    o["metadata_bytes_imported"] = forkfs::to_string(metadata_bytes_imported);
+    o["deferred_chunk_objects"] = forkfs::to_string(deferred_chunk_objects);
+    o["deferred_chunk_bytes"] = forkfs::to_string(deferred_chunk_bytes);
     o["offline_complete"] = offline_complete;
     return rev_serialize_json(RevJson(std::move(o))) + "\n";
 }
 
 std::shared_ptr<TieredRevisionService> TieredRevisionService::create(Container& container,
                                                                      RemoteServiceConfig remote_cfg,
-                                                                     std::string remote_name) {
+                                                                     forkfs::String remote_name) {
     return std::shared_ptr<TieredRevisionService>(
         new TieredRevisionService(container, std::move(remote_cfg), std::move(remote_name)));
 }
 
 TieredRevisionService::TieredRevisionService(Container& container,
                                              RemoteServiceConfig remote_cfg,
-                                             std::string remote_name)
+                                             forkfs::String remote_name)
     : container_(container),
       remote_(std::move(remote_cfg)),
       remote_name_(std::move(remote_name)) {}
@@ -86,18 +86,18 @@ TieredRevisionService::BackingSnapshot TieredRevisionService::read_backing_snaps
     // Acquire ONLY Container::mutex_ (never mu_) to preserve strict lock order: Container::mutex_ -> mu_.
     // Reads both headers and shards plus journal sequence under one Container::mutex_ lock.
     BackingSnapshot snap;
-    const std::string h("\0forkfs-history/", 16);
-    const std::string hdr_pfx = h + "remote_backing/";
-    const std::string shd_pfx = h + "remote_backing_shard/";
+    const forkfs::String h("\0forkfs-history/", 16);
+    const forkfs::String hdr_pfx = h + "remote_backing/";
+    const forkfs::String shd_pfx = h + "remote_backing_shard/";
 
     std::lock_guard clock(container_.mutex_);
     snap.journal_sequence = container_.journal_->sequence();
     for (const auto& hdr_key : container_.journal_->keys(hdr_pfx)) {
-        std::string rhex = hdr_key.substr(hdr_pfx.size());
+        forkfs::String rhex = hdr_key.substr(hdr_pfx.size());
         auto rev_opt = rev_hex_decode_32(rhex);
         if (!rev_opt) continue;
         auto hraw = container_.journal_->get(hdr_key);
-        std::string hs(hraw.begin(), hraw.end());
+        forkfs::String hs(hraw.begin(), hraw.end());
         if (hs.size() <= 9 || !hs.starts_with("FFRBAK01\n")) continue;
         auto parsed = rev_parse_json_strict(hs.substr(9));
         if (parsed.ok && parsed.value.is_object()) {
@@ -109,7 +109,7 @@ TieredRevisionService::BackingSnapshot TieredRevisionService::read_backing_snaps
             }
         }
         snap.active_revisions.insert(*rev_opt);
-        const std::string rev_shd_pfx = shd_pfx + rhex + "/";
+        const forkfs::String rev_shd_pfx = shd_pfx + rhex + "/";
         for (const auto& sk : container_.journal_->keys(rev_shd_pfx)) {
             auto raw = container_.journal_->get(sk);
             if (raw.size() < 12 || std::memcmp(raw.data(), "FFRSHD01", 8) != 0) continue;
@@ -128,7 +128,7 @@ TieredRevisionService::BackingSnapshot TieredRevisionService::read_backing_snaps
 }
 
 void TieredRevisionService::acquire_pin_unlocked(const std::vector<ObjectId>& revs,
-                                                 const std::string& reason,
+                                                 const forkfs::String& reason,
                                                  PinEntry& out) {
     ServiceLimits lim = remote_.negotiate_capabilities();
     out.revisions = revs;
@@ -197,7 +197,7 @@ void TieredRevisionService::attach() {
 
 void TieredRevisionService::refresh_backings() {
     std::vector<ObjectId> newly_backed;
-    std::vector<std::string> stale_pins;
+    std::vector<forkfs::String> stale_pins;
     {
         // Serialize snapshot capture + installation under refresh_mu_ (strict lock order:
         // refresh_mu_ -> Container::mutex_ -> mu_) and reject any stale journal_sequence so
@@ -275,7 +275,7 @@ void TieredRevisionService::detach() {
 }
 
 void TieredRevisionService::release_all_pins_best_effort() {
-    std::vector<std::string> pin_ids;
+    std::vector<forkfs::String> pin_ids;
     {
         std::lock_guard lock(mu_);
         for (auto& [_, pe] : rev_pins_) {
@@ -296,7 +296,7 @@ void TieredRevisionService::release_all_pins_best_effort() {
 void TieredRevisionService::install_pin_entry(const ObjectId& rev_id,
                                               PinEntry pe,
                                               bool require_existing) {
-    std::string to_release;
+    forkfs::String to_release;
     {
         std::lock_guard lock(mu_);
         auto it = rev_pins_.find(rev_id);
@@ -318,8 +318,8 @@ void TieredRevisionService::install_pin_entry(const ObjectId& rev_id,
 }
 
 void TieredRevisionService::schedule_pin_backoff(const ObjectId& rev_id,
-                                                 const std::string& expected_pin_id,
-                                                 const std::string& err) {
+                                                 const forkfs::String& expected_pin_id,
+                                                 const forkfs::String& err) {
     std::lock_guard lk(mu_);
     last_error_ = err;
     auto it = rev_pins_.find(rev_id);
@@ -335,7 +335,7 @@ void TieredRevisionService::renewal_loop() {
     while (!stop_renew_) {
         auto now = std::chrono::steady_clock::now();
         auto next_wake = now + std::chrono::seconds(5);
-        std::vector<std::pair<ObjectId, std::string>> due;
+        std::vector<std::pair<ObjectId, forkfs::String>> due;
         for (const auto& [rev_id, pe] : rev_pins_) {
             if (pe.read_only_fallback) continue;
             if (pe.next_renew <= now) {
@@ -399,7 +399,7 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
 
     // 2. Determine owning remote revision and active pin/scope.
     ObjectId rev_id{};
-    std::string pin_id;
+    forkfs::String pin_id;
     bool ro_fallback = false;
     {
         std::lock_guard lock(mu_);
@@ -429,14 +429,14 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
                 last_error_ = e.what();
             }
             throw std::system_error(EIO, std::generic_category(),
-                                    std::string("REMOTE_UNAVAILABLE: ") + e.what());
+                                    (forkfs::String("REMOTE_UNAVAILABLE: ") + e.what()).c_str());
         }
     }
 
     // 4. Fetch through ReadCache singleflight + verified FFPK0001 batch-get (retry once on 410 PIN_EXPIRED).
     for (int attempt = 0; attempt < 2; ++attempt) {
-        std::string scope_kind = (!pin_id.empty() && !ro_fallback) ? "pin" : "revision";
-        std::string scope_id = (!pin_id.empty() && !ro_fallback) ? pin_id : rev_hex_encode(rev_id);
+        forkfs::String scope_kind = (!pin_id.empty() && !ro_fallback) ? "pin" : "revision";
+        forkfs::String scope_id = (!pin_id.empty() && !ro_fallback) ? pin_id : rev_hex_encode(rev_id);
         try {
             Bytes data = remote_.get_object_scoped(scope_kind, scope_id, id);
             remote_fetches_.fetch_add(1, std::memory_order_relaxed);
@@ -459,7 +459,7 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
                 last_error_ = e.what();
             }
             throw std::system_error(EIO, std::generic_category(),
-                                    std::string("REMOTE_UNAVAILABLE: ") + e.what());
+                                    (forkfs::String("REMOTE_UNAVAILABLE: ") + e.what()).c_str());
         } catch (const std::exception& e) {
             remote_errors_.fetch_add(1, std::memory_order_relaxed);
             {
@@ -467,7 +467,7 @@ std::optional<Bytes> TieredRevisionService::fetch_object(const ObjectId& id) {
                 last_error_ = e.what();
             }
             throw std::system_error(EIO, std::generic_category(),
-                                    std::string("REMOTE_UNAVAILABLE: ") + e.what());
+                                    (forkfs::String("REMOTE_UNAVAILABLE: ") + e.what()).c_str());
         }
     }
 
@@ -490,9 +490,9 @@ RemoteTierStats TieredRevisionService::stats() const {
     return s;
 }
 
-bool TieredRevisionService::serves_remote(const std::string& endpoint,
-                                          const std::string& repository_id) const {
-    auto norm_ep = [](std::string ep) {
+bool TieredRevisionService::serves_remote(const forkfs::String& endpoint,
+                                          const forkfs::String& repository_id) const {
+    auto norm_ep = [](forkfs::String ep) {
         while (!ep.empty() && ep.back() == '/') ep.pop_back();
         return ep;
     };
@@ -514,10 +514,10 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     if (auto attached = container_.remote_source();
         attached && attached.get() != this &&
         !attached->serves_remote(remote_.config().endpoint, remote_.config().repository_id)) {
-        throw std::runtime_error(
+        throw std::runtime_error((
             "cannot perform lazy pull from remote (" + remote_.config().endpoint + ", repo " +
             remote_.config().repository_id +
-            "): container is attached to a different Revision Service; omit --lazy for an offline-complete pull");
+            "): container is attached to a different Revision Service; omit --lazy for an offline-complete pull").c_str());
     }
 
     const ServiceLimits limits = remote_.negotiate_capabilities();
@@ -529,7 +529,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
             throw std::runtime_error("cannot combine --by-id with --at");
         }
         auto parsed = rev_hex_decode_32(opts.ref_or_revision);
-        if (!parsed) throw std::runtime_error("invalid 64-hex revision_id: " + opts.ref_or_revision);
+        if (!parsed) throw std::runtime_error(("invalid 64-hex revision_id: " + opts.ref_or_revision).c_str());
         target_rev = *parsed;
     } else if (!opts.at_timestamp.empty()) {
         auto head = remote_.resolve_ref_at(opts.ref_or_revision, opts.at_timestamp);
@@ -547,17 +547,17 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         target_rev = head->revision_id;
     }
 
-    std::string pin_reason = opts.fork_world_name.empty() ? "mount_ro" : "fork_lazy";
+    forkfs::String pin_reason = opts.fork_world_name.empty() ? "mount_ro" : "fork_lazy";
     PinEntry pe;
     acquire_pin_unlocked({target_rev}, pin_reason, pe);
-    std::string scope_kind = (!pe.pin_id.empty() && !pe.read_only_fallback) ? "pin" : "revision";
-    std::string scope_id = (!pe.pin_id.empty() && !pe.read_only_fallback) ? pe.pin_id : rev_hex_encode(target_rev);
+    forkfs::String scope_kind = (!pe.pin_id.empty() && !pe.read_only_fallback) ? "pin" : "revision";
+    forkfs::String scope_id = (!pe.pin_id.empty() && !pe.read_only_fallback) ? pe.pin_id : rev_hex_encode(target_rev);
 
     // Release temporary pin if lazy pull fails before attaching/committing.
     bool keep_pin = false;
     struct PinCleanup {
         RemoteRevisionProvider& rem;
-        std::string& pid;
+        forkfs::String& pid;
         bool& keep;
         ~PinCleanup() {
             if (!keep && !pid.empty()) {
@@ -696,7 +696,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
             if (klen < 8 || klen > 1024 || nb.size() != 108 + static_cast<size_t>(klen)) {
                 throw RevisionServiceError(502, "INTEGRITY_ERROR", "invalid remote FFTRNO01 key length", false);
             }
-            std::string key(reinterpret_cast<const char*>(nb.data() + 108), klen);
+            forkfs::String key(reinterpret_cast<const char*>(nb.data() + 108), klen);
             ObjectId val_id{}, left_id{}, right_id{};
             std::memcpy(val_id.data(), nb.data() + 12, 32);
             std::memcpy(left_id.data(), nb.data() + 44, 32);
@@ -799,7 +799,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         }
     }
 
-    std::string target_hex = rev_hex_encode(target_rev);
+    forkfs::String target_hex = rev_hex_encode(target_rev);
     if (!deferred_objects.empty()) {
         RevJson::Object bmeta;
         bmeta["revision_id"] = target_hex;
@@ -807,8 +807,8 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
         if (!remote_name_.empty()) bmeta["remote_name"] = remote_name_;
         bmeta["repository_id"] = remote_.config().repository_id;
         bmeta["mode"] = pin_reason;
-        bmeta["deferred_chunk_objects"] = std::to_string(deferred_chunk_count);
-        bmeta["deferred_chunk_bytes"] = std::to_string(deferred_chunk_bytes);
+        bmeta["deferred_chunk_objects"] = forkfs::to_string(deferred_chunk_count);
+        bmeta["deferred_chunk_bytes"] = forkfs::to_string(deferred_chunk_bytes);
         container_.put_remote_backing(target_hex, rev_serialize_json(RevJson(std::move(bmeta))), deferred_objects);
     }
 
@@ -829,7 +829,7 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     // separate attached daemon RemoteObjectSource) BEFORE the optional fork so that even if
     // Namespace::fork() throws (e.g., target World already exists), the committed lazy revision
     // remains immediately readable through the attached service.
-    std::string displaced_pin;
+    forkfs::String displaced_pin;
     {
         std::lock_guard lock(mu_);
         for (const auto& [oid, _] : deferred_objects) {
@@ -871,9 +871,9 @@ LazyPullResult TieredRevisionService::pull_lazy(const PullOptions& opts) {
     return res;
 }
 
-PullResult TieredRevisionService::hydrate_revision(const std::string& revision_id_or_name,
-                                                   const std::string& local_revision_name,
-                                                   const std::string& fork_world_name) {
+PullResult TieredRevisionService::hydrate_revision(const forkfs::String& revision_id_or_name,
+                                                   const forkfs::String& local_revision_name,
+                                                   const forkfs::String& fork_world_name) {
     LocalRevisionProvider local(container_);
     ObjectId target_rev = local.resolve_revision_selector(revision_id_or_name);
     PullOptions opts;
@@ -883,10 +883,10 @@ PullResult TieredRevisionService::hydrate_revision(const std::string& revision_i
     opts.fork_world_name = fork_world_name;
 
     PullResult res = remote_.pull_revision(local, opts);
-    std::string target_hex = rev_hex_encode(target_rev);
+    forkfs::String target_hex = rev_hex_encode(target_rev);
     container_.remove_remote_backing(target_hex);
 
-    std::string old_pin;
+    forkfs::String old_pin;
     {
         std::lock_guard lock(mu_);
         for (auto it = object_to_revision_.begin(); it != object_to_revision_.end();) {

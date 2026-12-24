@@ -9,7 +9,7 @@ add_executable(forkfs-fuse
 )
 target_include_directories(forkfs-fuse PRIVATE ${CMAKE_SOURCE_DIR}/daemon)
 target_compile_options(forkfs-fuse PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(forkfs-fuse PRIVATE PkgConfig::FUSE3 Threads::Threads)
+target_link_libraries(forkfs-fuse PRIVATE forkfs_strings PkgConfig::FUSE3 Threads::Threads)
 
 add_test(NAME forkfs_linux_fuse_mount
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/fuse_mount_test.py
