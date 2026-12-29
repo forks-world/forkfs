@@ -61,6 +61,7 @@ struct StoreConfig {
     forkfs::String initial_fencing_mode = "fail_if_active";
     int64_t initial_recovery_pin_grace_seconds = 900;
     int64_t writer_lease_ttl_seconds = 120;
+    int64_t writer_lease_renew_interval_ms = 0; // 0 => default (max(1s, writer_lease_ttl/3))
     int remount_delay_ms = 0;
     int data_plane_delay_ms = 0; // optional testing delay inside data-plane ops (e.g. drain timeout tests)
     forkfs::String instance_id;
@@ -373,12 +374,16 @@ private:
     std::set<forkfs::String> expired_mount_uploads_;
     std::mutex op_mgmt_mu_;
     std::thread op_thread_;
+    bool stop_lease_thread_ = false;
+    std::condition_variable lease_cv_;
+    std::thread lease_thread_;
 
     std::mutex repos_mu_;
     std::map<forkfs::String, std::shared_ptr<RepoState>> repos_;
 
     void release_data_dir_lock() noexcept;
     void join_op_thread();
+    void lease_renew_loop();
 
     DataPlaneGuard enter_data_plane(bool write_op);
     void transition_to_degraded(const forkfs::String& reason, bool fenced, bool corrupt);

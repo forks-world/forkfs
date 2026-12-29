@@ -567,14 +567,88 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
         mount_generation_ = 1;
         incarnation_epoch_ = 1;
     }
+
+    // Start background writer-lease heartbeat thread whenever this instance can own a cloud mount.
+    if (data_dir_lock_fd_ >= 0) {
+        lease_thread_ = std::thread([this]() { lease_renew_loop(); });
+    }
 }
 
 RevSvcStore::~RevSvcStore() {
+    {
+        std::lock_guard lk(storage_mu_);
+        stop_lease_thread_ = true;
+    }
+    lease_cv_.notify_all();
+    if (lease_thread_.joinable()) {
+        lease_thread_.join();
+    }
     {
         std::lock_guard op_lk(op_mgmt_mu_);
         join_op_thread();
     }
     release_data_dir_lock();
+}
+
+void RevSvcStore::lease_renew_loop() {
+    const int64_t effective_ttl_s = std::max<int64_t>(30, cfg_.writer_lease_ttl_seconds);
+    const int64_t interval_ms = (cfg_.writer_lease_renew_interval_ms > 0)
+                                    ? cfg_.writer_lease_renew_interval_ms
+                                    : std::max<int64_t>(1000, (effective_ttl_s * 1000) / 3);
+    std::unique_lock lk(storage_mu_);
+    while (!stop_lease_thread_) {
+        lease_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return stop_lease_thread_; });
+        if (stop_lease_thread_) break;
+        if (storage_state_ != StorageState::Ready || storage_mode_ != "read_write" || !active_backend_) {
+            continue;
+        }
+        auto backend = active_backend_;
+        uint64_t epoch = incarnation_epoch_;
+        uint64_t session_id = mount_session_id_;
+        // Track renewal as an in-flight operation so graceful detach/remount drains it before
+        // flushing checkpoints or releasing the writer lease.
+        in_flight_ops_ += 1;
+        lk.unlock();
+
+        std::optional<BackendManifest> updated;
+        std::optional<ApiError> api_err;
+        try {
+            updated = backend->verify_and_update_manifest(
+                instance_id_, epoch, [&](BackendManifest& m) {
+                    int64_t new_lease = now_utc_seconds() + effective_ttl_s;
+                    if (new_lease > m.active_writer_lease_until) {
+                        m.active_writer_lease_until = new_lease;
+                    }
+                });
+        } catch (const ApiError& e) {
+            api_err = e;
+        } catch (...) {
+            // Transient or unexpected error during background heartbeat: retry next tick.
+        }
+
+        lk.lock();
+        if (in_flight_ops_ > 0) --in_flight_ops_;
+        if (in_flight_ops_ == 0) {
+            drain_cv_.notify_all();
+        }
+        if (mount_session_id_ == session_id) {
+            if (updated && active_manifest_ && active_manifest_->backend_id == updated->backend_id) {
+                active_manifest_ = *updated;
+            } else if (api_err && storage_state_ == StorageState::Ready) {
+                if (api_err->code == "STORAGE_FENCED") {
+                    storage_state_ = StorageState::Degraded;
+                    degraded_reason_ = api_err->what();
+                    degraded_fenced_ = true;
+                    degraded_corrupt_ = false;
+                } else if (api_err->code == "BACKEND_CORRUPT") {
+                    storage_state_ = StorageState::Degraded;
+                    degraded_reason_ = api_err->what();
+                    degraded_fenced_ = false;
+                    degraded_corrupt_ = true;
+                }
+            }
+        }
+    }
 }
 
 void RevSvcStore::join_op_thread() {
@@ -3328,122 +3402,186 @@ void RevSvcStore::flush_cloud_checkpoint_locked_drain(const std::shared_ptr<Clou
                                                       bool release_writer_lease) {
     if (!backend) return;
 
+    auto checked_exists = [](const std::filesystem::path& p, const char* label) -> bool {
+        std::error_code ec;
+        bool ex = std::filesystem::exists(p, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating ") + label + " (" + p.string() +
+                                          "): " + ec.message()));
+        }
+        return ex;
+    };
+    auto checked_is_dir = [](const std::filesystem::directory_entry& ent, const char* label) -> bool {
+        std::error_code ec;
+        bool d = ent.is_directory(ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating directory ") + label + " (" +
+                                          ent.path().string() + "): " + ec.message()));
+        }
+        return d;
+    };
+    auto checked_is_file = [](const std::filesystem::directory_entry& ent, const char* label) -> bool {
+        std::error_code ec;
+        bool f = ent.is_regular_file(ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating file ") + label + " (" +
+                                          ent.path().string() + "): " + ec.message()));
+        }
+        return f;
+    };
+    auto for_each_dir_entry = [&](const std::filesystem::path& dir, const char* label, auto&& fn) {
+        if (!checked_exists(dir, label)) return;
+        std::error_code ec;
+        auto it = std::filesystem::directory_iterator(dir, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed enumerating ") + label + " (" + dir.string() +
+                                          "): " + ec.message()));
+        }
+        for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               forkfs::String(std::string("checkpoint failed iterating ") + label + " (" +
+                                              dir.string() + "): " + ec.message()));
+            }
+            fn(*it);
+        }
+    };
+    auto read_required_json = [&](const std::filesystem::path& p, const char* label) -> RevJson {
+        auto j = read_json_file(p);
+        if (!j || !j->is_object()) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed reading ") + label + " JSON at " +
+                                          p.string()));
+        }
+        return std::move(*j);
+    };
+
     // Build full authoritative catalog snapshot from local control-plane state (all in-flight ops drained).
+    // Any enumeration, stat, open, read, or JSON failure MUST abort checkpoint creation so we never
+    // publish a partial snapshot while advancing watermark_seq past committed journal entries.
     RevJson::Object repos_obj;
     auto repos_root = cfg_.data_dir / "repos";
-    std::error_code ec;
-    if (std::filesystem::exists(repos_root, ec)) {
-        for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
-            if (!rent.is_directory()) continue;
-            forkfs::String repo_id = rent.path().filename().string();
-            RevJson::Object rdata;
+    for_each_dir_entry(repos_root, "repos", [&](const std::filesystem::directory_entry& rent) {
+        if (!checked_is_dir(rent, "repo")) return;
+        forkfs::String repo_id = rent.path().filename().string();
+        RevJson::Object rdata;
 
-            // Revisions
-            RevJson::Object revs;
-            auto rev_dir = rent.path() / "revisions";
-            if (std::filesystem::exists(rev_dir, ec)) {
-                for (const auto& ent : std::filesystem::directory_iterator(rev_dir, ec)) {
-                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-                    if (auto j = read_json_file(ent.path())) {
-                        revs[ent.path().stem().string()] = std::move(*j);
-                    }
+        // Revisions
+        RevJson::Object revs;
+        for_each_dir_entry(rent.path() / "revisions", "revisions", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "revision") || ent.path().extension() != ".json") return;
+            revs[ent.path().stem().string()] = read_required_json(ent.path(), "revision");
+        });
+        rdata["revisions"] = RevJson(std::move(revs));
+
+        // Refs
+        RevJson::Object refs;
+        for_each_dir_entry(rent.path() / "refs", "refs", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "ref") || ent.path().extension() != ".json") return;
+            RevJson j = read_required_json(ent.path(), "ref");
+            auto nit = j.as_object().find("name");
+            if (nit == j.as_object().end() || !nit->second.is_string() || nit->second.as_string().empty()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint encountered malformed ref missing name at " + ent.path().string());
+            }
+            refs[nit->second.as_string()] = std::move(j);
+        });
+        rdata["refs"] = RevJson(std::move(refs));
+
+        // Reflogs (keyed by filename stem = sha256(ref_name))
+        RevJson::Object reflogs;
+        for_each_dir_entry(rent.path() / "reflogs", "reflogs", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "reflog") || ent.path().extension() != ".jsonl") return;
+            RevJson::Array lines;
+            std::ifstream in(ent.path());
+            if (!in.is_open()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed opening reflog " + ent.path().string());
+            }
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                auto p = rev_parse_json_strict(line);
+                if (!p.ok || !p.value.is_object()) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint encountered corrupt reflog entry in " + ent.path().string());
+                }
+                lines.push_back(std::move(p.value));
+            }
+            if (in.bad()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed reading reflog " + ent.path().string());
+            }
+            reflogs[ent.path().stem().string()] = RevJson(std::move(lines));
+        });
+        rdata["reflogs"] = RevJson(std::move(reflogs));
+
+        // Receipts by_id & by_req
+        RevJson::Object rcpt_id;
+        for_each_dir_entry(rent.path() / "receipts" / "by_id", "receipts/by_id",
+                           [&](const std::filesystem::directory_entry& ent) {
+                               if (!checked_is_file(ent, "receipt") || ent.path().extension() != ".json") return;
+                               rcpt_id[ent.path().filename().string()] = read_required_json(ent.path(), "receipt");
+                           });
+        rdata["receipts_by_id"] = RevJson(std::move(rcpt_id));
+
+        RevJson::Object rcpt_req;
+        for_each_dir_entry(rent.path() / "receipts" / "by_req", "receipts/by_req",
+                           [&](const std::filesystem::directory_entry& ent) {
+                               if (!checked_is_file(ent, "receipt") || ent.path().extension() != ".json") return;
+                               rcpt_req[ent.path().filename().string()] = read_required_json(ent.path(), "receipt");
+                           });
+        rdata["receipts_by_req"] = RevJson(std::move(rcpt_req));
+
+        // Idempotency records (only authoritative durable tombstones for refs:cas and upload:commit;
+        // ephemeral session-scoped POST:/uploads, POST:/pins, and /packs records are NOT checkpointed
+        // so clients cleanly open fresh sessions after remount/takeover).
+        RevJson::Object idemp;
+        auto id_dir = rent.path() / "idempotency";
+        if (checked_exists(id_dir, "idempotency")) {
+            std::error_code ec;
+            auto it = std::filesystem::recursive_directory_iterator(id_dir, ec);
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed enumerating idempotency (" + id_dir.string() + "): " + ec.message());
+            }
+            for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                if (ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint failed iterating idempotency (" + id_dir.string() + "): " +
+                                       ec.message());
+                }
+                if (!checked_is_file(*it, "idempotency") || it->path().extension() != ".json") continue;
+                std::error_code rel_ec;
+                auto rel = std::filesystem::relative(it->path(), id_dir, rel_ec);
+                if (rel_ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint failed resolving idempotency path: " + rel_ec.message());
+                }
+                RevJson j = read_required_json(it->path(), "idempotency");
+                const auto& io = j.as_object();
+                bool durable_tombstone = false;
+                if (auto skit = io.find("scope_key"); skit != io.end() && skit->second.is_string()) {
+                    std::string_view sk = skit->second.as_string();
+                    durable_tombstone = sk.ends_with(":cas") || sk.ends_with(":commit");
+                } else if (!io.contains("location")) {
+                    // Legacy compatibility for records written before scope_key tagging.
+                    durable_tombstone = true;
+                }
+                if (durable_tombstone) {
+                    idemp[rel.generic_string()] = std::move(j);
                 }
             }
-            rdata["revisions"] = RevJson(std::move(revs));
-
-            // Refs
-            RevJson::Object refs;
-            auto refs_dir = rent.path() / "refs";
-            if (std::filesystem::exists(refs_dir, ec)) {
-                for (const auto& ent : std::filesystem::directory_iterator(refs_dir, ec)) {
-                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-                    if (auto j = read_json_file(ent.path()); j && j->is_object()) {
-                        auto nit = j->as_object().find("name");
-                        if (nit != j->as_object().end() && nit->second.is_string()) {
-                            refs[nit->second.as_string()] = std::move(*j);
-                        }
-                    }
-                }
-            }
-            rdata["refs"] = RevJson(std::move(refs));
-
-            // Reflogs (keyed by filename stem = sha256(ref_name))
-            RevJson::Object reflogs;
-            auto rl_dir = rent.path() / "reflogs";
-            if (std::filesystem::exists(rl_dir, ec)) {
-                for (const auto& ent : std::filesystem::directory_iterator(rl_dir, ec)) {
-                    if (!ent.is_regular_file() || ent.path().extension() != ".jsonl") continue;
-                    RevJson::Array lines;
-                    std::ifstream in(ent.path());
-                    std::string line;
-                    while (std::getline(in, line)) {
-                        if (line.empty()) continue;
-                        auto p = rev_parse_json_strict(line);
-                        if (p.ok && p.value.is_object()) lines.push_back(std::move(p.value));
-                    }
-                    reflogs[ent.path().stem().string()] = RevJson(std::move(lines));
-                }
-            }
-            rdata["reflogs"] = RevJson(std::move(reflogs));
-
-            // Receipts by_id & by_req
-            RevJson::Object rcpt_id;
-            auto rid_dir = rent.path() / "receipts" / "by_id";
-            if (std::filesystem::exists(rid_dir, ec)) {
-                for (const auto& ent : std::filesystem::directory_iterator(rid_dir, ec)) {
-                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-                    if (auto j = read_json_file(ent.path())) {
-                        rcpt_id[ent.path().filename().string()] = std::move(*j);
-                    }
-                }
-            }
-            rdata["receipts_by_id"] = RevJson(std::move(rcpt_id));
-
-            RevJson::Object rcpt_req;
-            auto rreq_dir = rent.path() / "receipts" / "by_req";
-            if (std::filesystem::exists(rreq_dir, ec)) {
-                for (const auto& ent : std::filesystem::directory_iterator(rreq_dir, ec)) {
-                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-                    if (auto j = read_json_file(ent.path())) {
-                        rcpt_req[ent.path().filename().string()] = std::move(*j);
-                    }
-                }
-            }
-            rdata["receipts_by_req"] = RevJson(std::move(rcpt_req));
-
-            // Idempotency records (only authoritative durable tombstones for refs:cas and upload:commit;
-            // ephemeral session-scoped POST:/uploads, POST:/pins, and /packs records are NOT checkpointed
-            // so clients cleanly open fresh sessions after remount/takeover).
-            RevJson::Object idemp;
-            auto id_dir = rent.path() / "idempotency";
-            if (std::filesystem::exists(id_dir, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(id_dir, ec);
-                     !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
-                    if (!it->is_regular_file() || it->path().extension() != ".json") continue;
-                    auto rel = std::filesystem::relative(it->path(), id_dir, ec);
-                    if (ec) continue;
-                    if (auto j = read_json_file(it->path()); j && j->is_object()) {
-                        const auto& io = j->as_object();
-                        bool durable_tombstone = false;
-                        if (auto skit = io.find("scope_key"); skit != io.end() && skit->second.is_string()) {
-                            std::string_view sk = skit->second.as_string();
-                            durable_tombstone = sk.ends_with(":cas") || sk.ends_with(":commit");
-                        } else if (!io.contains("location")) {
-                            // Legacy compatibility for records written before scope_key tagging.
-                            durable_tombstone = true;
-                        }
-                        if (durable_tombstone) {
-                            idemp[rel.generic_string()] = std::move(*j);
-                        }
-                    }
-                }
-            }
-            rdata["idempotency"] = RevJson(std::move(idemp));
-            rdata["retention_locks"] = RevJson::Array{};
-
-            repos_obj[repo_id] = RevJson(std::move(rdata));
         }
-    }
+        rdata["idempotency"] = RevJson(std::move(idemp));
+        rdata["retention_locks"] = RevJson::Array{};
+
+        repos_obj[repo_id] = RevJson(std::move(rdata));
+    });
 
     BackendManifest updated = backend->verify_and_update_manifest(
         instance_id_, expected_epoch, [&](BackendManifest& m) {

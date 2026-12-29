@@ -2103,6 +2103,129 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
 
                         std::filesystem::remove(future_jpath);
                     }
+
+                    // (8l) Checkpoint creation MUST abort (never publish a partial checkpoint advancing
+                    // watermark_seq) when local catalog enumeration fails!
+                    if (::geteuid() != 0) {
+                        auto ck_bucket = tmp / "cloud_bucket_ckpt_abort";
+                        std::filesystem::create_directories(ck_bucket);
+                        BackendProfile ck_prof{"cloud-ckpt-abort", "object-storage", ck_bucket, kms_fp, false};
+                        {
+                            FileCloudBackend be(ck_prof);
+                            (void)be.initialize_empty(expected_bid, kms_fp);
+                        }
+                        StoreConfig cfg_ck;
+                        cfg_ck.data_dir = tmp / "inst_ckpt_abort";
+                        cfg_ck.initial_attach_profile = ck_prof.name;
+                        cfg_ck.instance_id = "inst-ckpt-abort";
+                        cfg_ck.backend_profiles[ck_prof.name] = ck_prof;
+                        RevSvcStore store_ck(cfg_ck);
+                        (void)publish_to_store(store_ck, rev1_id, objs1, "main", std::nullopt, "ik-ck-pub1");
+
+                        auto refs_dir = cfg_ck.data_dir / "repos" / std::string_view(repo_id) / "refs";
+                        auto restore_refs_perms = [&]() {
+                            std::error_code pec;
+                            std::filesystem::permissions(
+                                refs_dir,
+                                std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                                    std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                                    std::filesystem::perms::others_exec,
+                                std::filesystem::perm_options::replace, pec);
+                        };
+                        std::filesystem::permissions(refs_dir, std::filesystem::perms::none,
+                                                     std::filesystem::perm_options::replace);
+                        bool detach_flush_failed = false;
+                        try {
+                            RevJson::Object dreq;
+                            dreq["force"] = false;
+                            (void)store_ck.admin_storage_detach("root", "ik-ck-detach-unreadable",
+                                                                RevJson(std::move(dreq)));
+                        } catch (const ApiError& e) {
+                            detach_flush_failed = (e.http_status == 409 && e.code == "DETACH_FLUSH_FAILED");
+                        } catch (...) {
+                            restore_refs_perms();
+                            throw;
+                        }
+                        restore_refs_perms();
+                        check(detach_flush_failed,
+                              "graceful detach aborts with DETACH_FLUSH_FAILED when local refs dir is unreadable");
+
+                        FileCloudBackend ck_be(ck_prof);
+                        auto bm_after = ck_be.read_manifest();
+                        check(bm_after.has_value() && bm_after->catalog_generation == 0,
+                              "failed local enumeration did NOT publish partial checkpoint or advance catalog_generation");
+
+                        // Once readable again, graceful detach publishes a complete checkpoint preserving main!
+                        auto d_ok = store_ck.admin_storage_detach("root", "ik-ck-detach-ok",
+                                                                  RevJson(RevJson::Object{{"force", false}}));
+                        check(d_ok.http_status == 200, "graceful detach succeeds once local refs dir is readable");
+                        auto bm_final = ck_be.read_manifest();
+                        check(bm_final.has_value() && bm_final->catalog_generation == 1,
+                              "complete checkpoint published after refs dir restored");
+                    }
+
+                    // (8m) Healthy idle writer MUST renew its writer lease periodically without any catalog
+                    // commits so another instance with fail_if_active cannot fence it!
+                    {
+                        auto hb_bucket = tmp / "cloud_bucket_lease_hb";
+                        std::filesystem::create_directories(hb_bucket);
+                        BackendProfile hb_prof{"cloud-lease-hb", "object-storage", hb_bucket, kms_fp, false};
+                        {
+                            FileCloudBackend be(hb_prof);
+                            (void)be.initialize_empty(expected_bid, kms_fp);
+                        }
+                        StoreConfig cfg_hb;
+                        cfg_hb.data_dir = tmp / "inst_lease_hb_1";
+                        cfg_hb.initial_attach_profile = hb_prof.name;
+                        cfg_hb.instance_id = "inst-lease-hb-1";
+                        cfg_hb.writer_lease_ttl_seconds = 60;
+                        cfg_hb.writer_lease_renew_interval_ms = 50;
+                        cfg_hb.backend_profiles[hb_prof.name] = hb_prof;
+                        RevSvcStore store_hb(cfg_hb);
+
+                        // Rewind active_writer_lease_until in backend_manifest.json to now + 2 (keeping same
+                        // active_writer_id & incarnation_epoch) to simulate an idle writer nearing lease expiry.
+                        FileCloudBackend hb_be(hb_prof);
+                        int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count();
+                        int64_t near_expiry = now_s + 2;
+                        auto bm0 = hb_be.read_manifest();
+                        check(bm0.has_value(), "hb manifest readable");
+                        (void)hb_be.verify_and_update_manifest(
+                            cfg_hb.instance_id, bm0->incarnation_epoch,
+                            [&](BackendManifest& m) { m.active_writer_lease_until = near_expiry; });
+
+                        bool renewed = false;
+                        for (int i = 0; i < 60; ++i) {
+                            auto bm_cur = hb_be.read_manifest();
+                            if (bm_cur && bm_cur->active_writer_lease_until >= now_s + 30) {
+                                renewed = true;
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                        }
+                        check(renewed, "idle writer periodically renewed active_writer_lease_until without catalog commits");
+
+                        // Confirm another instance with fail_if_active is still fenced by the renewed lease!
+                        StoreConfig cfg_hb2;
+                        cfg_hb2.data_dir = tmp / "inst_lease_hb_2";
+                        cfg_hb2.start_detached = true;
+                        cfg_hb2.instance_id = "inst-lease-hb-2";
+                        cfg_hb2.backend_profiles[hb_prof.name] = hb_prof;
+                        RevSvcStore store_hb2(cfg_hb2);
+                        bool fenced_by_hb = false;
+                        try {
+                            RevJson::Object a_hb2;
+                            a_hb2["backend_profile"] = hb_prof.name;
+                            a_hb2["mode"] = "read_write";
+                            a_hb2["fencing_mode"] = "fail_if_active";
+                            (void)store_hb2.admin_storage_attach("root", "ik-hb2-attach", RevJson(std::move(a_hb2)));
+                        } catch (const ApiError& e) {
+                            fenced_by_hb = (e.http_status == 409 && e.code == "STORAGE_FENCED");
+                        }
+                        check(fenced_by_hb, "fail_if_active attach remains fenced by periodically renewed writer lease");
+                    }
                 }
             }
         }
