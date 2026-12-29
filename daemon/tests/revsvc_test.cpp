@@ -1635,6 +1635,164 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                   "verify detects corrupt cloud catalog checkpoint while mounted");
             check(std::filesystem::exists(ck_path), "verify never deletes corrupt cloud checkpoint");
         }
+
+        // (8c) Cold-start empty-disk instance takeover preserves 410 PIN_EXPIRED for pins issued by
+        // previous instance while still returning 404 NOT_FOUND for unknown/bogus pin IDs!
+        {
+            auto pin_bucket = tmp / "cloud_bucket_cold_pins";
+            std::filesystem::create_directories(pin_bucket);
+            BackendProfile pin_prof{"cloud-pins", "object-storage", pin_bucket, kms_fp, false};
+            {
+                FileCloudBackend be(pin_prof);
+                (void)be.initialize_empty(expected_bid, kms_fp);
+            }
+
+            StoreConfig cfg_p1;
+            cfg_p1.data_dir = tmp / "inst_pin_1";
+            cfg_p1.start_detached = true;
+            cfg_p1.instance_id = "inst-pin-1";
+            cfg_p1.backend_profiles[pin_prof.name] = pin_prof;
+            RevSvcStore store_p1(cfg_p1);
+
+            RevJson::Object ap;
+            ap["backend_profile"] = "cloud-pins";
+            ap["expected_backend_id"] = expected_bid;
+            ap["mode"] = "read_write";
+            ap["fencing_mode"] = "takeover";
+            auto a1 = store_p1.admin_storage_attach("root", "ik-p1-attach", RevJson(ap));
+            forkfs::String op1 = rev_parse_json_strict(forkfs::String(a1.body.begin(), a1.body.end()))
+                                     .value.as_object().at("operation_id").as_string();
+            check(wait_storage_op(store_p1, op1).as_object().at("state").as_string() == "succeeded",
+                  "pin test inst 1 attach succeeded");
+            (void)publish_to_store(store_p1, rev1_id, objs1, "main", std::nullopt, "ik-p1-pub");
+
+            RevJson::Object preq;
+            preq["selectors"] = RevJson::Array{RevJson::Object{{"revision_id", rev_hex_encode(rev1_id)}}};
+            preq["ttl_seconds"] = "600";
+            preq["reason"] = "mount_ro";
+            auto presp = store_p1.create_pin(repo_id, "alice", "ik-p1-pin", RevJson(std::move(preq)));
+            check(presp.http_status == 201, "inst 1 created pin");
+            forkfs::String p1_pin_id = rev_parse_json_strict(forkfs::String(presp.body.begin(), presp.body.end()))
+                                           .value.as_object().at("pin_id").as_string();
+
+            // Cold-start empty-disk Instance 2 takes over!
+            StoreConfig cfg_p2;
+            cfg_p2.data_dir = tmp / "inst_pin_2_empty";
+            cfg_p2.start_detached = true;
+            cfg_p2.instance_id = "inst-pin-2";
+            cfg_p2.data_plane_delay_ms = 300;
+            cfg_p2.backend_profiles[pin_prof.name] = pin_prof;
+            RevSvcStore store_p2(cfg_p2);
+
+            auto a2 = store_p2.admin_storage_attach("root", "ik-p2-attach", RevJson(ap));
+            forkfs::String op2 = rev_parse_json_strict(forkfs::String(a2.body.begin(), a2.body.end()))
+                                     .value.as_object().at("operation_id").as_string();
+            check(wait_storage_op(store_p2, op2).as_object().at("state").as_string() == "succeeded",
+                  "cold-start inst 2 takeover succeeded");
+
+            bool cold_pin_410 = false;
+            try {
+                RevJson::Object bg;
+                bg["scope"] = RevJson::Object{{"pin_id", p1_pin_id}};
+                bg["object_ids"] = RevJson::Array{rev_hex_encode(rev1_id)};
+                (void)store_p2.batch_get_objects(repo_id, RevJson(std::move(bg)));
+            } catch (const ApiError& e) {
+                cold_pin_410 = (e.http_status == 410 && e.code == "PIN_EXPIRED");
+            }
+            check(cold_pin_410, "cold-start takeover returns 410 PIN_EXPIRED for previous instance pin");
+
+            bool bogus_pin_404 = false;
+            try {
+                RevJson::Object bg;
+                bg["scope"] = RevJson::Object{{"pin_id", "pin_never_existed"}};
+                bg["object_ids"] = RevJson::Array{rev_hex_encode(rev1_id)};
+                (void)store_p2.batch_get_objects(repo_id, RevJson(std::move(bg)));
+            } catch (const ApiError& e) {
+                bogus_pin_404 = (e.http_status == 404 && e.code == "NOT_FOUND");
+            }
+            check(bogus_pin_404, "unknown/bogus pin still returns 404 NOT_FOUND");
+
+            // (8d) Forced detach while a request is in flight blocks subsequent attach with 409
+            // OPERATION_IN_PROGRESS until the in-flight request drains, then attach succeeds!
+            std::thread inflight_t([&]() {
+                try {
+                    (void)store_p2.get_ref(repo_id, "main", "");
+                } catch (...) {
+                }
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+            RevJson::Object fdet;
+            fdet["drain_timeout_seconds"] = "0";
+            fdet["force"] = true;
+            auto fdet_resp = store_p2.admin_storage_detach("root", "ik-p2-fdet", RevJson(std::move(fdet)));
+            check(fdet_resp.http_status == 200 && store_p2.storage_state() == StorageState::Detached,
+                  "forced detach transitions to detached immediately");
+
+            bool attach_blocked = false;
+            try {
+                (void)store_p2.admin_storage_attach("root", "ik-p2-reattach-busy", RevJson(ap));
+            } catch (const ApiError& e) {
+                attach_blocked = (e.http_status == 409 && e.code == "OPERATION_IN_PROGRESS");
+            }
+            check(attach_blocked, "attach rejected with 409 OPERATION_IN_PROGRESS while forced-detach request still draining");
+
+            inflight_t.join();
+            auto a3 = store_p2.admin_storage_attach("root", "ik-p2-reattach-ok", RevJson(ap));
+            forkfs::String op3 = rev_parse_json_strict(forkfs::String(a3.body.begin(), a3.body.end()))
+                                     .value.as_object().at("operation_id").as_string();
+            check(wait_storage_op(store_p2, op3).as_object().at("state").as_string() == "succeeded",
+                  "attach succeeds cleanly once forced-detach in-flight request finishes");
+
+            // (8e) Local CAS persistence failure after authoritative cloud journal commit MUST fail closed
+            // into Degraded so no subsequent CAS can reuse the same generation!
+            // Stage & commit rev2 first, then make local tx/ path an unwritable regular file before cas_ref.
+            {
+                RevJson::Object ureq;
+                ureq["revision_id"] = rev_hex_encode(rev2_id);
+                auto ur = store_p2.create_upload(repo_id, "bob", "ik-p2-u2", RevJson(std::move(ureq)));
+                forkfs::String uid = rev_parse_json_strict(forkfs::String(ur.body.begin(), ur.body.end()))
+                                         .value.as_object().at("upload_id").as_string();
+                std::vector<RevPackRecord> recs;
+                for (const auto& [oid, raw] : objs2) recs.push_back({oid, raw});
+                ObjectId ctx = rev_pack_context_hash(repo_bytes, "upload", uid);
+                (void)store_p2.upload_pack(repo_id, "bob", uid, "ik-p2-pk2", rev_encode_pack(ctx, recs));
+                check(store_p2.commit_upload(repo_id, "bob", uid, "ik-p2-cm2", RevJson(RevJson::Object{})).http_status == 200,
+                      "rev2 committed before local CAS fault injection");
+
+                auto local_tx_dir = cfg_p2.data_dir / "repos" / std::string_view(repo_id) / "tx";
+                std::filesystem::remove_all(local_tx_dir);
+                {
+                    std::ofstream blocker(local_tx_dir, std::ios::binary | std::ios::trunc);
+                    blocker << "not-a-directory";
+                }
+
+                bool cas_local_failed = false;
+                try {
+                    RevJson::Object creq;
+                    creq["revision_id"] = rev_hex_encode(rev2_id);
+                    creq["expected_generation"] = "1";
+                    (void)store_p2.cas_ref(repo_id, "bob", "main", "ik-p2-cas2-fail", RevJson(std::move(creq)));
+                } catch (const ApiError&) {
+                    cas_local_failed = true;
+                }
+                check(cas_local_failed, "cas_ref threw when local WAL write failed");
+                check(store_p2.storage_state() == StorageState::Degraded,
+                      "local CAS persistence failure after cloud commit failed closed into Degraded");
+
+                // Remount with rebuild_local_index=true cleanly recovers committed generation 2 from cloud!
+                std::filesystem::remove(local_tx_dir);
+                RevJson::Object rm_fix = ap;
+                rm_fix["rebuild_local_index"] = true;
+                auto rfix = store_p2.admin_storage_remount("root", "ik-p2-rm-fix", RevJson(std::move(rm_fix)));
+                forkfs::String opf = rev_parse_json_strict(forkfs::String(rfix.body.begin(), rfix.body.end()))
+                                         .value.as_object().at("operation_id").as_string();
+                check(wait_storage_op(store_p2, opf).as_object().at("state").as_string() == "succeeded",
+                      "remount rebuild_local_index recovered after local CAS failure");
+                check(store_p2.get_ref(repo_id, "main", "").as_object().at("generation").as_string() == "2",
+                      "authoritative cloud CAS generation 2 preserved and recovered cleanly");
+            }
+        }
     }
 }
 

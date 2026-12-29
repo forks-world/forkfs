@@ -435,9 +435,36 @@ RevSvcStore::DataPlaneGuard::DataPlaneGuard(DataPlaneGuard&& o) noexcept
       backend(std::move(o.backend)),
       mount_generation(o.mount_generation),
       incarnation_epoch(o.incarnation_epoch),
+      mount_session_id(o.mount_session_id),
       write_op(o.write_op),
       read_only(o.read_only) {
     o.store = nullptr;
+}
+
+void RevSvcStore::DataPlaneGuard::assert_session_active() const {
+    if (!store) return;
+    std::lock_guard lk(store->storage_mu_);
+    if (store->mount_session_id_ != mount_session_id) {
+        throw ApiError(503, "STORAGE_DETACHED",
+                       "storage mount session invalidated by detach or remount", true, std::nullopt, 2);
+    }
+    if (store->storage_state_ == StorageState::Detached) {
+        throw ApiError(503, "STORAGE_DETACHED", "revision service storage is detached", true, std::nullopt, 5);
+    }
+    if (store->storage_state_ == StorageState::Degraded) {
+        if (write_op && store->degraded_fenced_) {
+            throw ApiError(409, "STORAGE_FENCED",
+                           store->degraded_reason_.empty() ? "storage writer fenced" : store->degraded_reason_,
+                           false);
+        }
+        if (store->degraded_corrupt_) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           store->degraded_reason_.empty() ? "cloud backend is corrupt" : store->degraded_reason_,
+                           false);
+        }
+        throw ApiError(503, "SERVICE_UNAVAILABLE",
+                       store->degraded_reason_.empty() ? "storage is degraded" : store->degraded_reason_, false);
+    }
 }
 
 RevSvcStore::DataPlaneGuard::~DataPlaneGuard() {
@@ -455,6 +482,7 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
         throw std::invalid_argument("RevSvcStore requires non-empty data_dir");
     }
     instance_id_ = cfg_.instance_id.empty() ? ("inst_" + rev_random_hex(8)) : cfg_.instance_id;
+    instance_pin_tag_ = rev_hex_encode(rev_sha256(instance_id_)).substr(0, 8);
 
     // Acquire local data_dir lock unless strictly static local read-only without cloud attach/detached lifecycle.
     bool need_local_lock = !cfg_.read_only || cfg_.start_detached || !cfg_.initial_attach_profile.empty();
@@ -1937,23 +1965,36 @@ StoredResponse RevSvcStore::cas_ref(const forkfs::String& repo_id,
 
     tx_obj["response_body"] = resp_body_str;
 
-    // Enforce cloud fencing and persist authoritative control-plane journal entry BEFORE
-    // mutating local refs so a fenced stale instance never advances refs or cloud catalog.
+    // Enforce active mount session + cloud fencing and persist authoritative control-plane
+    // journal entry BEFORE mutating local refs so a fenced/detached stale request never advances
+    // refs or cloud catalog. If local persistence fails after cloud commit, fail closed into Degraded.
+    guard.assert_session_active();
+    bool cloud_committed = false;
     if (guard.backend) {
         RevJson::Object jentry;
         jentry["kind"] = "cas";
         jentry["repository_id"] = repo_id;
         jentry["tx"] = RevJson(tx_obj);
         (void)cloud_append_journal_or_degrade(guard, RevJson(std::move(jentry)));
+        cloud_committed = true;
     }
 
-    auto tdir = tx_dir(repo_id);
-    auto tfile = tdir / std::string_view(forkfs::to_string(new_gen) + "_" + receipt_id + ".json");
-    write_json_file(tfile, RevJson(tx_obj));
-    st->has_pending_tx = true;
-    apply_cas_tx(repo_id, tx_obj);
-    remove_tx_file_durable(tfile);
-    st->has_pending_tx = false;
+    try {
+        auto tdir = tx_dir(repo_id);
+        auto tfile = tdir / std::string_view(forkfs::to_string(new_gen) + "_" + receipt_id + ".json");
+        write_json_file(tfile, RevJson(tx_obj));
+        st->has_pending_tx = true;
+        apply_cas_tx(repo_id, tx_obj);
+        remove_tx_file_durable(tfile);
+        st->has_pending_tx = false;
+    } catch (const std::exception& e) {
+        if (cloud_committed) {
+            transition_to_degraded("local CAS persistence failed after authoritative cloud commit: " +
+                                       forkfs::String(e.what()),
+                                   /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    }
 
     StoredResponse resp;
     resp.http_status = 200;
@@ -2541,6 +2582,8 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     forkfs::String resp_body_str = rev_serialize_json(RevJson(std::move(out)));
 
     // Persist verified revision metadata & journal entry to cloud under fencing BEFORE exposing locally.
+    guard.assert_session_active();
+    bool cloud_committed = false;
     if (guard.backend) {
         forkfs::String meta_str = rev_serialize_json(meta_j);
         guard.backend->put_object(CloudObjectBackend::revision_key(repo_id, *rev_id), str_to_bytes(meta_str));
@@ -2555,24 +2598,34 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
         jentry["request_hash"] = req_hash;
         jentry["response_body"] = resp_body_str;
         (void)cloud_append_journal_or_degrade(guard, RevJson(std::move(jentry)));
+        cloud_committed = true;
     }
 
-    write_json_file(revision_path(repo_id, *rev_id), meta_j);
-
-    // Scope caches are populated lazily on read under bounded LRU limits rather than retaining
-    // every published revision's closure permanently in memory.
-
-    uo["state"] = "committed";
-    uo["revision"] = std::move(meta_j);
-    write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
-    std::error_code ec;
-    std::filesystem::remove_all(stage_dir, ec);
-
     StoredResponse resp;
-    resp.http_status = 200;
-    resp.content_type = "application/json";
-    resp.body = str_to_bytes(resp_body_str);
-    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    try {
+        write_json_file(revision_path(repo_id, *rev_id), meta_j);
+
+        // Scope caches are populated lazily on read under bounded LRU limits rather than retaining
+        // every published revision's closure permanently in memory.
+
+        uo["state"] = "committed";
+        uo["revision"] = std::move(meta_j);
+        write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
+        std::error_code ec;
+        std::filesystem::remove_all(stage_dir, ec);
+
+        resp.http_status = 200;
+        resp.content_type = "application/json";
+        resp.body = str_to_bytes(resp_body_str);
+        save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    } catch (const std::exception& e) {
+        if (cloud_committed) {
+            transition_to_degraded("local commit persistence failed after authoritative cloud commit: " +
+                                       forkfs::String(e.what()),
+                                   /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    }
     return resp;
 }
 
@@ -2721,7 +2774,12 @@ Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJso
             throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
         }
         auto pj = read_json_file(pin_path(repo_id, scope_id));
-        if (!pj || !pj->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
+        if (!pj || !pj->is_object()) {
+            if (is_prior_incarnation_pin(guard, scope_id)) {
+                throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+            }
+            throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
+        }
         auto po = pj->as_object();
         if (auto mgit = po.find("mount_generation"); mgit != po.end() && mgit->second.is_string()) {
             auto pm = rev_parse_u64_string(mgit->second.as_string());
@@ -2879,7 +2937,9 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    forkfs::String pin_id = "pin_" + rev_random_hex(12);
+    forkfs::String pin_id = "pin_e" + forkfs::to_string(guard.incarnation_epoch) + "_m" +
+                            forkfs::to_string(guard.mount_generation) + "_" + instance_pin_tag_ + "_" +
+                            rev_random_hex(12);
     RevJson::Array revs_arr;
     for (const auto& r : resolved_revs) revs_arr.emplace_back(rev_hex_encode(r));
 
@@ -2910,6 +2970,7 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
     tx_obj["pin"] = pin_j;
     tx_obj["response_body"] = resp_body_str;
 
+    guard.assert_session_active();
     auto tdir = tx_dir(repo_id);
     auto tfile = tdir / std::string_view(pin_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
@@ -2937,7 +2998,12 @@ RevJson RevSvcStore::get_pin(const forkfs::String& repo_id, const forkfs::String
         throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
     }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
     if (auto mgit = o.find("mount_generation"); mgit != o.end() && mgit->second.is_string()) {
         auto pm = rev_parse_u64_string(mgit->second.as_string());
@@ -2982,7 +3048,12 @@ RevJson RevSvcStore::renew_pin(const forkfs::String& repo_id,
         throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
     }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
     if (auto mgit = o.find("mount_generation"); mgit != o.end() && mgit->second.is_string()) {
         auto pm = rev_parse_u64_string(mgit->second.as_string());
@@ -3022,7 +3093,12 @@ RevJson RevSvcStore::delete_pin(const forkfs::String& repo_id, const forkfs::Str
         throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
     }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
     if (o.at("state").as_string() == "active") {
         o["state"] = "released";
@@ -3122,7 +3198,7 @@ RevSvcStore::DataPlaneGuard RevSvcStore::enter_data_plane(bool write_op) {
     }
     ++in_flight_ops_;
     if (write_op) ++in_flight_writes_;
-    return DataPlaneGuard(this, active_backend_, mount_generation_, incarnation_epoch_, write_op, ro);
+    return DataPlaneGuard(this, active_backend_, mount_generation_, incarnation_epoch_, mount_session_id_, write_op, ro);
 }
 
 void RevSvcStore::transition_to_degraded(const forkfs::String& reason, bool fenced, bool corrupt) {
@@ -3350,6 +3426,45 @@ void RevSvcStore::record_existing_pins_expired() {
 bool RevSvcStore::is_expired_mount_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) const {
     std::lock_guard lk(storage_mu_);
     return expired_mount_pins_.contains(repo_id + "/" + pin_id);
+}
+
+bool RevSvcStore::is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const {
+    // Parse structured opaque pin_id: "pin_e<epoch>_m<mgen>_<inst8>_<rand24>".
+    // Only treat as expired when it matches a valid prior incarnation/mount/instance on a mounted backend
+    // so arbitrary unknown pin_ids continue returning 404 NOT_FOUND.
+    if (!guard.backend && guard.mount_generation <= 1) return false;
+    if (!pin_id.starts_with("pin_e")) return false;
+    std::string_view rest = pin_id.substr(5);
+    size_t m_sep = rest.find("_m");
+    if (m_sep == std::string_view::npos || m_sep == 0) return false;
+    auto ep = rev_parse_u64_string(rest.substr(0, m_sep));
+    if (!ep) return false;
+
+    rest = rest.substr(m_sep + 2);
+    size_t u1 = rest.find('_');
+    if (u1 == std::string_view::npos || u1 == 0) return false;
+    auto mg = rev_parse_u64_string(rest.substr(0, u1));
+    if (!mg) return false;
+
+    rest = rest.substr(u1 + 1);
+    size_t u2 = rest.find('_');
+    if (u2 != 8) return false;
+    std::string_view inst_tag = rest.substr(0, 8);
+    std::string_view rand_hex = rest.substr(9);
+    if (rand_hex.size() != 24) return false;
+    auto is_lower_hex = [](std::string_view sv) {
+        for (char c : sv) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    };
+    if (!is_lower_hex(inst_tag) || !is_lower_hex(rand_hex)) return false;
+
+    if (*ep > guard.incarnation_epoch) return false;
+    if (*ep < guard.incarnation_epoch) return true;
+    if (*mg < guard.mount_generation) return true;
+    if (inst_tag != std::string_view(instance_pin_tag_)) return true;
+    return false;
 }
 
 RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
@@ -4244,6 +4359,10 @@ StoredResponse RevSvcStore::admin_storage_attach(const forkfs::String& principal
         if (!active_op_id_.empty()) {
             throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
         }
+        if (in_flight_ops_ > 0) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS",
+                           "cannot attach while requests from a prior mount are still draining");
+        }
         if (storage_state_ != StorageState::Detached &&
             !(storage_state_ == StorageState::Degraded && !active_backend_)) {
             throw ApiError(409, "INVALID_STATE",
@@ -4271,11 +4390,12 @@ StoredResponse RevSvcStore::admin_storage_attach(const forkfs::String& principal
     StoredResponse resp;
     {
         std::lock_guard lk(storage_mu_);
-        if (!active_op_id_.empty()) {
-            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        if (!active_op_id_.empty() || in_flight_ops_ > 0) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation or prior mount request is active");
         }
         op_id = "op_" + rev_random_hex(12);
         storage_state_ = StorageState::Attaching;
+        mount_session_id_ += 1;
         storage_mode_ = mode;
         active_profile_ = profile;
         active_manifest_ = acquired_manifest;
@@ -4555,6 +4675,7 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
             {
                 std::lock_guard lk(storage_mu_);
                 active_backend_.reset();
+                mount_session_id_ += 1;
                 storage_state_ = StorageState::Attaching;
                 if (auto it = operations_.find(op_id); it != operations_.end()) {
                     it->second.storage_state = "attaching";
@@ -4697,6 +4818,11 @@ StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal
         old_backend = active_backend_;
         old_epoch = incarnation_epoch_;
         storage_state_ = StorageState::Draining;
+        if (force) {
+            // Immediately invalidate active mount session so in-flight writes fail closed
+            // before touching cloud or local state even if force=true bypasses drain timeout.
+            mount_session_id_ += 1;
+        }
 
         bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
                                           [&] { return in_flight_ops_ == 0; });
@@ -4705,6 +4831,9 @@ StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal
                 storage_state_ = prev_state;
             }
             throw ApiError(409, "DRAIN_TIMEOUT", "in-flight requests did not drain within drain_timeout_seconds");
+        }
+        if (!force) {
+            mount_session_id_ += 1;
         }
     }
     join_op_thread();

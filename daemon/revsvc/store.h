@@ -251,6 +251,7 @@ private:
         std::shared_ptr<CloudObjectBackend> backend;
         uint64_t mount_generation = 0;
         uint64_t incarnation_epoch = 0;
+        uint64_t mount_session_id = 0;
         bool write_op = false;
         bool read_only = false;
 
@@ -259,12 +260,14 @@ private:
                        std::shared_ptr<CloudObjectBackend> be,
                        uint64_t mgen,
                        uint64_t iepoch,
+                       uint64_t msid,
                        bool w,
                        bool ro)
             : store(s),
               backend(std::move(be)),
               mount_generation(mgen),
               incarnation_epoch(iepoch),
+              mount_session_id(msid),
               write_op(w),
               read_only(ro) {}
         ~DataPlaneGuard();
@@ -272,6 +275,9 @@ private:
         DataPlaneGuard& operator=(const DataPlaneGuard&) = delete;
         DataPlaneGuard(DataPlaneGuard&& o) noexcept;
         DataPlaneGuard& operator=(DataPlaneGuard&&) = delete;
+
+        // Verifies this mount session is still active (not invalidated by forced detach/remount/degrade).
+        void assert_session_active() const;
     };
 
     struct StorageOperation {
@@ -336,6 +342,7 @@ private:
 
     StoreConfig cfg_;
     forkfs::String instance_id_;
+    forkfs::String instance_pin_tag_;
     int data_dir_lock_fd_ = -1;
     forkfs::String locked_data_dir_key_;
 
@@ -348,6 +355,7 @@ private:
     std::optional<BackendManifest> active_manifest_;
     uint64_t mount_generation_ = 1;
     uint64_t incarnation_epoch_ = 1;
+    uint64_t mount_session_id_ = 1;
     uint64_t catalog_generation_ = 0;
     uint64_t recovered_repositories_ = 0;
     int64_t gc_grace_until_ = 0;
@@ -388,6 +396,7 @@ private:
                                                const forkfs::String& level);
     void record_existing_pins_expired();
     bool is_expired_mount_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) const;
+    bool is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const;
     void finish_storage_op_locked(const forkfs::String& op_id,
                                   const forkfs::String& state,
                                   StorageState final_storage_state,
