@@ -2528,6 +2528,12 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     try {
         closure = validate_closure(*rev_id, lookup, parent_ok, exp_count, exp_bytes);
     } catch (const ApiError& e) {
+        if (e.retryable || e.http_status >= 500) {
+            // Transient/server backend failure (e.g. 503 SERVICE_UNAVAILABLE reading a cloud-only
+            // reused object): do NOT mark the upload failed, do NOT delete staging, and do NOT
+            // poison the commit idempotency record so the client can safely retry.
+            throw;
+        }
         uo["state"] = "failed";
         RevJson::Object err_o;
         err_o["code"] = e.code;
@@ -4699,6 +4705,22 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
     StoredResponse resp;
     {
         std::lock_guard lk(storage_mu_);
+        // Re-read live mount state after unlocked preflight so any degradation that occurred
+        // during preflight is preserved (preventing stale checkpointing or masking Degraded).
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (storage_state_ != StorageState::Ready && storage_state_ != StorageState::Degraded) {
+            throw ApiError(409, "INVALID_STATE",
+                           "remount requires ready or degraded state (current: " +
+                               storage_state_to_string(storage_state_) + ")");
+        }
+        prev_state = storage_state_;
+        prev_mode = storage_mode_;
+        old_backend = active_backend_;
+        old_epoch = incarnation_epoch_;
+        old_backend_id = active_manifest_ ? active_manifest_->backend_id : forkfs::String{};
+
         op_id = "op_" + rev_random_hex(12);
         storage_state_ = StorageState::Draining;
         active_op_id_ = op_id;

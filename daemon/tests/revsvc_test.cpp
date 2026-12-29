@@ -1844,6 +1844,70 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                                                 .value.as_object().at("upload_id").as_string();
                 check(new_upl_id != old_upl_id,
                       "create_upload after remount issued a fresh upload_id instead of replaying dead pre-remount upload");
+
+                // (8g) Transient cloud read failure (503) during commit_upload MUST NOT mark the upload
+                // failed, delete staging, or poison commit idempotency; retrying after cloud recovers succeeds!
+                {
+                    // Remount with rebuild_local_index=true so rev1/rev2 objects live only in cloud (not local cache).
+                    RevJson::Object rm_clean = ap;
+                    rm_clean["rebuild_local_index"] = true;
+                    auto rclean = store_p2.admin_storage_remount("root", "ik-p2-rm-8g", RevJson(std::move(rm_clean)));
+                    forkfs::String opc = rev_parse_json_strict(forkfs::String(rclean.body.begin(), rclean.body.end()))
+                                             .value.as_object().at("operation_id").as_string();
+                    check(wait_storage_op(store_p2, opc).as_object().at("state").as_string() == "succeeded",
+                          "remount rebuild_local_index succeeded for 8g");
+
+                    // Prepare rev3 that reuses a cloud-only object from rev2 (not locally cached).
+                    auto src3 = tmp / "cloud_src_rev3";
+                    std::filesystem::copy(src_dir, src3, std::filesystem::copy_options::recursive);
+                    ObjectId rev3_id{};
+                    std::map<ObjectId, Bytes> objs3;
+                    {
+                        Container c3(src3.string());
+                        Namespace ns3(c3);
+                        ns3.write("/extra3.txt", to_bytes("extra-file-for-rev3-transient-test"));
+                        rev3_id = *rev_hex_decode_32(ns3.snapshot("v3"));
+                        LocalRevisionProvider loc3(c3);
+                        auto sum3 = loc3.collect_closure(rev3_id);
+                        std::vector<ObjectId> ids3;
+                        for (const auto& [oid, _] : sum3.objects) ids3.push_back(oid);
+                        for (const auto& rec : loc3.read_objects_batch(ids3)) objs3[rec.object_id] = rec.payload;
+                    }
+
+                    // Upload ONLY the delta objects not already present in cloud (so commit must read reused objs from cloud).
+                    RevJson::Object u3;
+                    u3["revision_id"] = rev_hex_encode(rev3_id);
+                    auto u3r = store_p2.create_upload(repo_id, "bob", "ik-p2-u3", RevJson(std::move(u3)));
+                    forkfs::String uid3 = rev_parse_json_strict(forkfs::String(u3r.body.begin(), u3r.body.end()))
+                                              .value.as_object().at("upload_id").as_string();
+                    std::vector<RevPackRecord> delta_recs;
+                    for (const auto& [oid, raw] : objs3) {
+                        if (!objs2.contains(oid)) delta_recs.push_back({oid, raw});
+                    }
+                    check(!delta_recs.empty(), "rev3 has delta objects");
+                    ObjectId ctx3 = rev_pack_context_hash(repo_bytes, "upload", uid3);
+                    (void)store_p2.upload_pack(repo_id, "bob", uid3, "ik-p2-pk3", rev_encode_pack(ctx3, delta_recs));
+
+                    // Temporarily move cloud bucket aside to simulate a transient 503 cloud outage during commit!
+                    auto pin_bucket_tmp = tmp / "cloud_bucket_cold_pins_offline";
+                    std::filesystem::rename(pin_bucket, pin_bucket_tmp);
+                    bool saw_transient_503 = false;
+                    try {
+                        (void)store_p2.commit_upload(repo_id, "bob", uid3, "ik-p2-cm3", RevJson(RevJson::Object{}));
+                    } catch (const ApiError& e) {
+                        saw_transient_503 = (e.http_status == 503 && e.retryable);
+                    }
+                    // Restore cloud bucket immediately!
+                    std::filesystem::rename(pin_bucket_tmp, pin_bucket);
+                    check(saw_transient_503, "commit_upload propagated retryable 503 during transient cloud outage");
+                    check(store_p2.get_upload(repo_id, uid3).as_object().at("state").as_string() == "open",
+                          "upload remained open (not failed) after transient cloud 503");
+
+                    // Retrying commit_upload with the SAME Idempotency-Key now succeeds!
+                    auto cm3_retry = store_p2.commit_upload(repo_id, "bob", uid3, "ik-p2-cm3", RevJson(RevJson::Object{}));
+                    check(cm3_retry.http_status == 200,
+                          "commit_upload retry with same Idempotency-Key succeeded after cloud recovered");
+                }
             }
         }
     }
