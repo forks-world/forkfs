@@ -3733,19 +3733,63 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
     }
 
     auto repos_root = cfg_.data_dir / "repos";
-    std::error_code ec;
-    if (wipe_object_cache) {
-        std::filesystem::remove_all(repos_root, ec);
-        create_directories_durable(repos_root);
-    } else if (std::filesystem::exists(repos_root, ec)) {
-        for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
-            if (!rent.is_directory()) continue;
-            for (const char* sub : {"refs", "reflogs", "receipts", "idempotency", "revisions", "uploads", "tx", "pins"}) {
-                std::filesystem::remove_all(rent.path() / sub, ec);
-            }
+    auto checked_remove_all = [](const std::filesystem::path& p, const char* label) {
+        std::error_code rem_ec;
+        std::filesystem::remove_all(p, rem_ec);
+        if (rem_ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed cleaning local ") + label + " (" + p.string() +
+                                          "): " + rem_ec.message()));
         }
-    } else {
+        std::error_code ex_ec;
+        bool still_exists = std::filesystem::exists(p, ex_ec);
+        if (ex_ec || still_exists) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed verifying cleanup of local ") + label + " (" +
+                                          p.string() + ")"));
+        }
+    };
+
+    if (wipe_object_cache) {
+        checked_remove_all(repos_root, "repos");
         create_directories_durable(repos_root);
+    } else {
+        std::error_code ec;
+        bool root_exists = std::filesystem::exists(repos_root, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed stating local repos (") + repos_root.string() +
+                                          "): " + ec.message()));
+        }
+        if (root_exists) {
+            auto it = std::filesystem::directory_iterator(repos_root, ec);
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               forkfs::String(std::string("recovery failed enumerating local repos (") +
+                                              repos_root.string() + "): " + ec.message()));
+            }
+            for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                if (ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   forkfs::String(std::string("recovery failed iterating local repos (") +
+                                                  repos_root.string() + "): " + ec.message()));
+                }
+                std::error_code d_ec;
+                bool is_dir = it->is_directory(d_ec);
+                if (d_ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   forkfs::String(std::string("recovery failed stating local repo entry (") +
+                                                  it->path().string() + "): " + d_ec.message()));
+                }
+                if (!is_dir) continue;
+                for (const char* sub :
+                     {"refs", "reflogs", "receipts", "idempotency", "revisions", "uploads", "tx", "pins"}) {
+                    checked_remove_all(it->path() / sub, sub);
+                }
+            }
+        } else {
+            create_directories_durable(repos_root);
+        }
     }
 
     uint64_t wm_epoch = 0;

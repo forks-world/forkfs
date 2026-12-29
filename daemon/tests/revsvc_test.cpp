@@ -2226,6 +2226,71 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                         }
                         check(fenced_by_hb, "fail_if_active attach remains fenced by periodically renewed writer lease");
                     }
+
+                    // (8n) Recovery MUST fail closed (never serve a partially rebuilt catalog) when
+                    // local catalog cleanup fails (e.g. unwritable refs directory prevents unlinking old refs)!
+                    if (::geteuid() != 0) {
+                        auto cl_bucket = tmp / "cloud_bucket_cleanup_fail";
+                        std::filesystem::create_directories(cl_bucket);
+                        BackendProfile cl_prof{"cloud-cleanup-fail", "object-storage", cl_bucket, kms_fp, false};
+                        {
+                            FileCloudBackend be(cl_prof);
+                            (void)be.initialize_empty(expected_bid, kms_fp);
+                        }
+                        StoreConfig cfg_cl;
+                        cfg_cl.data_dir = tmp / "inst_cleanup_fail";
+                        cfg_cl.initial_attach_profile = cl_prof.name;
+                        cfg_cl.instance_id = "inst-cleanup-fail";
+                        cfg_cl.backend_profiles[cl_prof.name] = cl_prof;
+                        RevSvcStore store_cl(cfg_cl);
+                        (void)publish_to_store(store_cl, rev1_id, objs1, "main", std::nullopt, "ik-cl-pub1");
+
+                        auto cl_refs_dir = cfg_cl.data_dir / "repos" / std::string_view(repo_id) / "refs";
+                        auto restore_cl_perms = [&]() {
+                            std::error_code pec;
+                            std::filesystem::permissions(
+                                cl_refs_dir,
+                                std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                                    std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                                    std::filesystem::perms::others_exec,
+                                std::filesystem::perm_options::replace, pec);
+                        };
+                        // Mode 0500 (read+exec, no write): checkpoint succeeds, but remove_all(refs) during
+                        // recovery fails to unlink ref files -> remount MUST fail closed into Degraded!
+                        std::filesystem::permissions(
+                            cl_refs_dir,
+                            std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                            std::filesystem::perm_options::replace);
+                        RevJson::Object rm_cl;
+                        rm_cl["backend_profile"] = cl_prof.name;
+                        rm_cl["expected_backend_id"] = expected_bid;
+                        rm_cl["mode"] = "read_write";
+                        rm_cl["fencing_mode"] = "takeover";
+                        rm_cl["rebuild_local_index"] = false;
+                        RevJson rm_cl_done;
+                        try {
+                            auto r_cl = store_cl.admin_storage_remount("root", "ik-cl-rm-fail", RevJson(rm_cl));
+                            forkfs::String op_cl = rev_parse_json_strict(forkfs::String(r_cl.body.begin(), r_cl.body.end()))
+                                                       .value.as_object().at("operation_id").as_string();
+                            rm_cl_done = wait_storage_op(store_cl, op_cl);
+                        } catch (...) {
+                            restore_cl_perms();
+                            throw;
+                        }
+                        restore_cl_perms();
+                        check(rm_cl_done.as_object().at("state").as_string() == "failed" &&
+                                  rm_cl_done.as_object().at("error").as_object().at("code").as_string() == "INTEGRITY_ERROR",
+                              "remount aborts with INTEGRITY_ERROR when local catalog cleanup fails");
+                        check(store_cl.storage_state() == StorageState::Degraded,
+                              "failed local catalog cleanup transitions mount to Degraded instead of serving partial catalog");
+
+                        // Once permissions are restored, remount succeeds cleanly!
+                        auto r_cl_ok = store_cl.admin_storage_remount("root", "ik-cl-rm-ok", RevJson(std::move(rm_cl)));
+                        forkfs::String op_cl_ok = rev_parse_json_strict(forkfs::String(r_cl_ok.body.begin(), r_cl_ok.body.end()))
+                                                      .value.as_object().at("operation_id").as_string();
+                        check(wait_storage_op(store_cl, op_cl_ok).as_object().at("state").as_string() == "succeeded",
+                              "remount succeeds cleanly once local refs directory is writable again");
+                    }
                 }
             }
         }
