@@ -2060,6 +2060,49 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                                   ref3.at("revision_id").as_string() == rev_hex_encode(rev3_id),
                               "committed generation 3 from post-rename cloud manifest preserved on recovery");
                     }
+
+                    // (8k) Verification and read-only recovery MUST exclude newer-epoch journal tail entries
+                    // beyond the snapshot's committed manifest.journal_seq (instead of mislabeling them corrupt).
+                    {
+                        FileCloudBackend pin_be(pin_prof);
+                        auto bm = pin_be.read_manifest();
+                        check(bm.has_value(), "pin bucket manifest readable for 8k");
+                        forkfs::String future_jkey =
+                            CloudObjectBackend::journal_key(bm->incarnation_epoch + 1, bm->journal_seq + 1);
+                        auto future_jpath = pin_bucket / std::filesystem::path(std::string_view(future_jkey));
+                        {
+                            std::ofstream out(future_jpath, std::ios::binary | std::ios::trunc);
+                            out << "{\"kind\":\"cas\",\"repository_id\":\"" << repo_id << "\"}";
+                        }
+
+                        RevJson::Object vreq_tail;
+                        vreq_tail["scope"] = "all";
+                        vreq_tail["level"] = "catalog_only";
+                        auto vresp_tail = store_p2.admin_storage_verify("root", "ik-p2-verify-newer-tail",
+                                                                        RevJson(std::move(vreq_tail)));
+                        forkfs::String vop_tail = rev_parse_json_strict(forkfs::String(vresp_tail.body.begin(), vresp_tail.body.end()))
+                                                      .value.as_object().at("operation_id").as_string();
+                        auto vdone_tail = wait_storage_op(store_p2, vop_tail).as_object();
+                        check(vdone_tail.at("state").as_string() == "succeeded" &&
+                                  store_p2.storage_state() == StorageState::Ready,
+                              "verify ignores newer-epoch journal tail beyond manifest.journal_seq");
+
+                        StoreConfig cfg_ro_tail;
+                        cfg_ro_tail.data_dir = tmp / "inst_ro_newer_tail";
+                        cfg_ro_tail.start_detached = true;
+                        cfg_ro_tail.instance_id = "inst-ro-newer-tail";
+                        cfg_ro_tail.backend_profiles[pin_prof.name] = pin_prof;
+                        RevSvcStore store_ro_tail(cfg_ro_tail);
+                        RevJson::Object ap_ro = ap;
+                        ap_ro["mode"] = "read_only";
+                        auto aro = store_ro_tail.admin_storage_attach("root", "ik-ro-tail-attach", RevJson(std::move(ap_ro)));
+                        forkfs::String opro = rev_parse_json_strict(forkfs::String(aro.body.begin(), aro.body.end()))
+                                                  .value.as_object().at("operation_id").as_string();
+                        check(wait_storage_op(store_ro_tail, opro).as_object().at("state").as_string() == "succeeded",
+                              "read-only recovery ignores newer-epoch journal tail beyond manifest.journal_seq");
+
+                        std::filesystem::remove(future_jpath);
+                    }
                 }
             }
         }

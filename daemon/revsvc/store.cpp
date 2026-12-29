@@ -3725,6 +3725,12 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
         if (!ep || !sq || *sq == 0) {
             throw ApiError(500, "BACKEND_CORRUPT", "invalid epoch/seq in catalog journal filename: " + jk);
         }
+        // Ignore tail entries beyond the snapshot's authoritative manifest.journal_seq
+        // (including legitimate entries from a newer writer epoch that committed concurrently
+        // after this manifest snapshot, as well as uncommitted tail orphans).
+        if (*sq > manifest.journal_seq) {
+            continue;
+        }
         if (*ep > manifest.incarnation_epoch) {
             throw ApiError(500, "BACKEND_CORRUPT", "catalog journal epoch exceeds manifest incarnation_epoch: " + jk);
         }
@@ -3734,10 +3740,6 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
                 throw ApiError(500, "BACKEND_CORRUPT",
                                "catalog journal epoch exceeds checkpoint watermark for folded seq: " + jk);
             }
-            continue;
-        }
-        // Ignore uncommitted tail orphans beyond authoritative manifest.journal_seq.
-        if (*sq > manifest.journal_seq) {
             continue;
         }
         auto it = seq_to_entry.find(*sq);
@@ -4007,6 +4009,11 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                         add_corrupt("", "journal", jk, "invalid epoch/seq in catalog journal filename");
                         continue;
                     }
+                    // Ignore tail entries beyond this manifest snapshot's committed journal_seq
+                    // (including concurrent newer-epoch commits on a read-only verifier and uncommitted orphans).
+                    if (*sq > bm.journal_seq) {
+                        continue;
+                    }
                     if (*ep > bm.incarnation_epoch) {
                         add_corrupt("", "journal", jk, "catalog journal epoch exceeds manifest incarnation_epoch");
                         continue;
@@ -4015,9 +4022,6 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                         if (*ep > wm_epoch) {
                             add_corrupt("", "journal", jk, "folded journal epoch exceeds checkpoint watermark");
                         }
-                        continue;
-                    }
-                    if (*sq > bm.journal_seq) {
                         continue;
                     }
                     auto it = seq_to_entry.find(*sq);
