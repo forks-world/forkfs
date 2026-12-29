@@ -1105,6 +1105,7 @@ void RevSvcStore::save_idempotency(const forkfs::String& repo_id,
                                    const forkfs::String& request_hash,
                                    const StoredResponse& resp) const {
     RevJson::Object o;
+    o["scope_key"] = scope_key;
     o["request_hash"] = request_hash;
     o["status"] = static_cast<int64_t>(resp.http_status);
     o["content_type"] = resp.content_type;
@@ -2080,7 +2081,9 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    forkfs::String upload_id = "upl_" + rev_random_hex(12);
+    forkfs::String upload_id = "upl_e" + forkfs::to_string(guard.incarnation_epoch) + "_m" +
+                               forkfs::to_string(guard.mount_generation) + "_" + instance_pin_tag_ + "_" +
+                               rev_random_hex(12);
     bool already_verified = is_revision_verified(repo_id, *rev_id);
 
     RevJson::Object upl;
@@ -2117,6 +2120,7 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
     tx_obj["upload"] = upl_j;
     tx_obj["response_body"] = resp_body_str;
 
+    guard.assert_session_active();
     auto tdir = tx_dir(repo_id);
     auto tfile = tdir / std::string_view(upload_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
@@ -2142,7 +2146,16 @@ RevJson RevSvcStore::get_upload(const forkfs::String& repo_id, const forkfs::Str
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found: " + upload_id);
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            RevJson::Object exp_obj;
+            exp_obj["upload_id"] = upload_id;
+            exp_obj["repository_id"] = repo_id;
+            exp_obj["state"] = "expired";
+            return RevJson(std::move(exp_obj));
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found: " + upload_id);
+    }
     auto o = j->as_object();
     if (o.at("state").as_string() == "open") {
         auto exp = parse_rfc3339_utc_seconds(o.at("expires_at").as_string());
@@ -2178,7 +2191,12 @@ RevJson RevSvcStore::renew_upload(const forkfs::String& repo_id,
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto o = j->as_object();
     forkfs::String state = o.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload lease expired");
@@ -2211,7 +2229,16 @@ RevJson RevSvcStore::delete_upload(const forkfs::String& repo_id, const forkfs::
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            RevJson::Object exp_obj;
+            exp_obj["upload_id"] = upload_id;
+            exp_obj["repository_id"] = repo_id;
+            exp_obj["state"] = "expired";
+            return RevJson(std::move(exp_obj));
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto o = j->as_object();
     forkfs::String state = o.at("state").as_string();
     if (state == "open" || state == "verifying") {
@@ -2261,7 +2288,12 @@ RevJson RevSvcStore::query_missing_objects(const forkfs::String& repo_id,
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     const auto& uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
@@ -2324,7 +2356,12 @@ StoredResponse RevSvcStore::upload_pack(const forkfs::String& repo_id,
     }
 
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
@@ -2422,7 +2459,12 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     }
 
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     forkfs::String rev_hex = uo.at("revision_id").as_string();
@@ -3347,7 +3389,9 @@ void RevSvcStore::flush_cloud_checkpoint_locked_drain(const std::shared_ptr<Clou
             }
             rdata["receipts_by_req"] = RevJson(std::move(rcpt_req));
 
-            // Idempotency records (tombstones)
+            // Idempotency records (only authoritative durable tombstones for refs:cas and upload:commit;
+            // ephemeral session-scoped POST:/uploads, POST:/pins, and /packs records are NOT checkpointed
+            // so clients cleanly open fresh sessions after remount/takeover).
             RevJson::Object idemp;
             auto id_dir = rent.path() / "idempotency";
             if (std::filesystem::exists(id_dir, ec)) {
@@ -3356,8 +3400,19 @@ void RevSvcStore::flush_cloud_checkpoint_locked_drain(const std::shared_ptr<Clou
                     if (!it->is_regular_file() || it->path().extension() != ".json") continue;
                     auto rel = std::filesystem::relative(it->path(), id_dir, ec);
                     if (ec) continue;
-                    if (auto j = read_json_file(it->path())) {
-                        idemp[rel.generic_string()] = std::move(*j);
+                    if (auto j = read_json_file(it->path()); j && j->is_object()) {
+                        const auto& io = j->as_object();
+                        bool durable_tombstone = false;
+                        if (auto skit = io.find("scope_key"); skit != io.end() && skit->second.is_string()) {
+                            std::string_view sk = skit->second.as_string();
+                            durable_tombstone = sk.ends_with(":cas") || sk.ends_with(":commit");
+                        } else if (!io.contains("location")) {
+                            // Legacy compatibility for records written before scope_key tagging.
+                            durable_tombstone = true;
+                        }
+                        if (durable_tombstone) {
+                            idemp[rel.generic_string()] = std::move(*j);
+                        }
                     }
                 }
             }
@@ -3396,29 +3451,50 @@ void RevSvcStore::record_existing_pins_expired() {
     auto repos_root = cfg_.data_dir / "repos";
     std::error_code ec;
     if (!std::filesystem::exists(repos_root, ec)) return;
-    std::vector<forkfs::String> found;
+    std::vector<forkfs::String> found_pins;
+    std::vector<forkfs::String> found_uploads;
     for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
         if (!rent.is_directory()) continue;
         forkfs::String repo_id = rent.path().filename().string();
         auto pdir = rent.path() / "pins";
-        if (!std::filesystem::exists(pdir, ec)) continue;
-        for (const auto& pent : std::filesystem::directory_iterator(pdir, ec)) {
-            if (!pent.is_regular_file() || pent.path().extension() != ".json") continue;
-            if (auto pj = read_json_file(pent.path()); pj && pj->is_object()) {
-                auto pit = pj->as_object().find("pin_id");
-                if (pit != pj->as_object().end() && pit->second.is_string()) {
-                    found.push_back(repo_id + "/" + pit->second.as_string());
+        if (std::filesystem::exists(pdir, ec)) {
+            for (const auto& pent : std::filesystem::directory_iterator(pdir, ec)) {
+                if (!pent.is_regular_file() || pent.path().extension() != ".json") continue;
+                if (auto pj = read_json_file(pent.path()); pj && pj->is_object()) {
+                    auto pit = pj->as_object().find("pin_id");
+                    if (pit != pj->as_object().end() && pit->second.is_string()) {
+                        found_pins.push_back(repo_id + "/" + pit->second.as_string());
+                    }
+                }
+            }
+        }
+        auto udir = rent.path() / "uploads";
+        if (std::filesystem::exists(udir, ec)) {
+            for (const auto& uent : std::filesystem::directory_iterator(udir, ec)) {
+                if (!uent.is_regular_file() || uent.path().extension() != ".json") continue;
+                if (auto uj = read_json_file(uent.path()); uj && uj->is_object()) {
+                    const auto& uo = uj->as_object();
+                    auto uit = uo.find("upload_id");
+                    if (uit != uo.end() && uit->second.is_string()) {
+                        found_uploads.push_back(repo_id + "/" + uit->second.as_string());
+                    }
                 }
             }
         }
     }
-    if (!found.empty()) {
+    if (!found_pins.empty() || !found_uploads.empty()) {
         std::lock_guard lk(storage_mu_);
-        for (auto& k : found) {
+        for (auto& k : found_pins) {
             if (expired_mount_pins_.size() >= 4096) {
                 expired_mount_pins_.erase(expired_mount_pins_.begin());
             }
             expired_mount_pins_.insert(std::move(k));
+        }
+        for (auto& k : found_uploads) {
+            if (expired_mount_uploads_.size() >= 4096) {
+                expired_mount_uploads_.erase(expired_mount_uploads_.begin());
+            }
+            expired_mount_uploads_.insert(std::move(k));
         }
     }
 }
@@ -3428,13 +3504,20 @@ bool RevSvcStore::is_expired_mount_pin(const forkfs::String& repo_id, const fork
     return expired_mount_pins_.contains(repo_id + "/" + pin_id);
 }
 
-bool RevSvcStore::is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const {
-    // Parse structured opaque pin_id: "pin_e<epoch>_m<mgen>_<inst8>_<rand24>".
+bool RevSvcStore::is_expired_mount_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) const {
+    std::lock_guard lk(storage_mu_);
+    return expired_mount_uploads_.contains(repo_id + "/" + upload_id);
+}
+
+bool RevSvcStore::is_prior_incarnation_token(const DataPlaneGuard& guard,
+                                             std::string_view token_id,
+                                             std::string_view prefix) const {
+    // Parse structured opaque session ID: "<prefix><epoch>_m<mgen>_<inst8>_<rand24>".
     // Only treat as expired when it matches a valid prior incarnation/mount/instance on a mounted backend
-    // so arbitrary unknown pin_ids continue returning 404 NOT_FOUND.
+    // so arbitrary unknown IDs continue returning 404 NOT_FOUND.
     if (!guard.backend && guard.mount_generation <= 1) return false;
-    if (!pin_id.starts_with("pin_e")) return false;
-    std::string_view rest = pin_id.substr(5);
+    if (!token_id.starts_with(prefix)) return false;
+    std::string_view rest = token_id.substr(prefix.size());
     size_t m_sep = rest.find("_m");
     if (m_sep == std::string_view::npos || m_sep == 0) return false;
     auto ep = rev_parse_u64_string(rest.substr(0, m_sep));
@@ -3465,6 +3548,14 @@ bool RevSvcStore::is_prior_incarnation_pin(const DataPlaneGuard& guard, std::str
     if (*mg < guard.mount_generation) return true;
     if (inst_tag != std::string_view(instance_pin_tag_)) return true;
     return false;
+}
+
+bool RevSvcStore::is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const {
+    return is_prior_incarnation_token(guard, pin_id, "pin_e");
+}
+
+bool RevSvcStore::is_prior_incarnation_upload(const DataPlaneGuard& guard, std::string_view upload_id) const {
+    return is_prior_incarnation_token(guard, upload_id, "upl_e");
 }
 
 RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
@@ -4647,6 +4738,10 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
         try {
             // 1. Drain in-flight data-plane operations; abort cleanly on timeout so we NEVER
             // snapshot partial local state or wipe/rebuild files while a request is still running.
+            // Also recheck live storage_state_ after draining: if an in-flight request degraded the
+            // mount during drain, skip checkpointing so we never advance the checkpoint watermark
+            // past a committed cloud journal entry that failed local materialization.
+            bool healthy_after_drain = false;
             {
                 std::unique_lock lk(storage_mu_);
                 bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
@@ -4660,10 +4755,12 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
                                              "in-flight requests did not drain within drain_timeout_seconds");
                     return;
                 }
+                healthy_after_drain = (storage_state_ == StorageState::Draining);
             }
 
-            // 2. Best-effort flush catalog checkpoint & release old writer lease if healthy read_write.
-            if (prev_state == StorageState::Ready && prev_mode == "read_write" && old_backend) {
+            // 2. Best-effort flush catalog checkpoint & release old writer lease ONLY if mount
+            // remained healthy through the entire drain.
+            if (healthy_after_drain && prev_state == StorageState::Ready && prev_mode == "read_write" && old_backend) {
                 try {
                     flush_cloud_checkpoint_locked_drain(old_backend, old_epoch, /*release_writer_lease=*/true);
                 } catch (...) {
@@ -4831,6 +4928,11 @@ StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal
                 storage_state_ = prev_state;
             }
             throw ApiError(409, "DRAIN_TIMEOUT", "in-flight requests did not drain within drain_timeout_seconds");
+        }
+        if (!force && storage_state_ != StorageState::Draining) {
+            // An in-flight write degraded the mount during drain; refuse to flush stale local state.
+            throw ApiError(409, "INVALID_STATE",
+                           "storage degraded while draining; pass force=true to detach without checkpointing");
         }
         if (!force) {
             mount_session_id_ += 1;

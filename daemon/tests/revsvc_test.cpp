@@ -1791,6 +1791,59 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                       "remount rebuild_local_index recovered after local CAS failure");
                 check(store_p2.get_ref(repo_id, "main", "").as_object().at("generation").as_string() == "2",
                       "authoritative cloud CAS generation 2 preserved and recovered cleanly");
+
+                // (8f) Unfinished upload invalidated across remount returns 410 UPLOAD_EXPIRED (and
+                // get_upload reports state=expired), while POST /uploads with the same Idempotency-Key
+                // creates a fresh upload instead of replaying the dead pre-remount upload_id!
+                RevJson::Object u_pre;
+                u_pre["revision_id"] = rev_hex_encode(rev_hex_decode_32("1111111111111111111111111111111111111111111111111111111111111111").value());
+                auto upre_resp = store_p2.create_upload(repo_id, "bob", "ik-p2-upl-remount", RevJson(u_pre));
+                check(upre_resp.http_status == 201, "created open upload prior to remount");
+                forkfs::String old_upl_id = rev_parse_json_strict(forkfs::String(upre_resp.body.begin(), upre_resp.body.end()))
+                                                .value.as_object().at("upload_id").as_string();
+
+                RevJson::Object rm_upl = ap;
+                rm_upl["rebuild_local_index"] = true;
+                auto rupl = store_p2.admin_storage_remount("root", "ik-p2-rm-upl", RevJson(std::move(rm_upl)));
+                forkfs::String opu = rev_parse_json_strict(forkfs::String(rupl.body.begin(), rupl.body.end()))
+                                         .value.as_object().at("operation_id").as_string();
+                check(wait_storage_op(store_p2, opu).as_object().at("state").as_string() == "succeeded",
+                      "remount with open upload succeeded");
+
+                check(store_p2.get_upload(repo_id, old_upl_id).as_object().at("state").as_string() == "expired",
+                      "get_upload reports state=expired for pre-remount upload");
+
+                bool old_upl_commit_410 = false;
+                try {
+                    (void)store_p2.commit_upload(repo_id, "bob", old_upl_id, "ik-p2-old-commit", RevJson(RevJson::Object{}));
+                } catch (const ApiError& e) {
+                    old_upl_commit_410 = (e.http_status == 410 && e.code == "UPLOAD_EXPIRED");
+                }
+                check(old_upl_commit_410, "commit_upload on pre-remount upload returns 410 UPLOAD_EXPIRED");
+
+                bool old_upl_renew_410 = false;
+                try {
+                    (void)store_p2.renew_upload(repo_id, old_upl_id, RevJson(RevJson::Object{{"lease_seconds", "600"}}));
+                } catch (const ApiError& e) {
+                    old_upl_renew_410 = (e.http_status == 410 && e.code == "UPLOAD_EXPIRED");
+                }
+                check(old_upl_renew_410, "renew_upload on pre-remount upload returns 410 UPLOAD_EXPIRED");
+
+                bool bogus_upl_404 = false;
+                try {
+                    (void)store_p2.get_upload(repo_id, "upl_never_existed");
+                } catch (const ApiError& e) {
+                    bogus_upl_404 = (e.http_status == 404 && e.code == "NOT_FOUND");
+                }
+                check(bogus_upl_404, "unknown upload_id still returns 404 NOT_FOUND");
+
+                // Re-creating upload with the SAME Idempotency-Key after remount MUST create a fresh upload!
+                auto upost_resp = store_p2.create_upload(repo_id, "bob", "ik-p2-upl-remount", RevJson(u_pre));
+                check(upost_resp.http_status == 201, "create_upload after remount succeeded");
+                forkfs::String new_upl_id = rev_parse_json_strict(forkfs::String(upost_resp.body.begin(), upost_resp.body.end()))
+                                                .value.as_object().at("upload_id").as_string();
+                check(new_upl_id != old_upl_id,
+                      "create_upload after remount issued a fresh upload_id instead of replaying dead pre-remount upload");
             }
         }
     }

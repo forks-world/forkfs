@@ -370,6 +370,7 @@ private:
     std::list<forkfs::String> operation_order_;
     std::map<forkfs::String, AdminIdempotencyRecord> admin_idempotency_;
     std::set<forkfs::String> expired_mount_pins_;
+    std::set<forkfs::String> expired_mount_uploads_;
     std::mutex op_mgmt_mu_;
     std::thread op_thread_;
 
@@ -396,7 +397,12 @@ private:
                                                const forkfs::String& level);
     void record_existing_pins_expired();
     bool is_expired_mount_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) const;
+    bool is_expired_mount_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) const;
+    bool is_prior_incarnation_token(const DataPlaneGuard& guard,
+                                    std::string_view token_id,
+                                    std::string_view prefix) const;
     bool is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const;
+    bool is_prior_incarnation_upload(const DataPlaneGuard& guard, std::string_view upload_id) const;
     void finish_storage_op_locked(const forkfs::String& op_id,
                                   const forkfs::String& state,
                                   StorageState final_storage_state,
