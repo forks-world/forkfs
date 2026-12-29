@@ -502,7 +502,7 @@ add_test(NAME forkfsd_revision_sync_e2e COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/revision_service_e2e.py $<TARGET_FILE:forkfsd>)
 set_tests_properties(forkfsd_revision_sync_e2e PROPERTIES TIMEOUT 120)
 
-add_library(forkfs_revsvc_obj OBJECT revsvc/auth.cpp revsvc/store.cpp revsvc/server.cpp revision_wire.cpp)
+add_library(forkfs_revsvc_obj OBJECT revsvc/auth.cpp revsvc/backend.cpp revsvc/store.cpp revsvc/server.cpp revision_wire.cpp)
 target_include_directories(forkfs_revsvc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(forkfs_revsvc_obj PRIVATE -Wall -Wextra -Wpedantic)
 if(APPLE)
@@ -520,7 +520,7 @@ if(NOT APPLE)
 endif()
 
 add_executable(forkfs_revsvc_test tests/revsvc_test.cpp
-    revsvc/auth.cpp revsvc/store.cpp revsvc/server.cpp
+    revsvc/auth.cpp revsvc/backend.cpp revsvc/store.cpp revsvc/server.cpp
     $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>
     $<TARGET_OBJECTS:forkfs_compaction_obj>)
 target_include_directories(forkfs_revsvc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -535,6 +535,10 @@ set_tests_properties(forkfs_revsvc_unit PROPERTIES TIMEOUT 120)
 add_test(NAME forkfs_revsvc_e2e COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/revsvc_e2e.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfs-revsvc>)
 set_tests_properties(forkfs_revsvc_e2e PROPERTIES TIMEOUT 120)
+
+add_test(NAME forkfs_revsvc_storage_remount_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/revsvc_storage_remount_e2e.py $<TARGET_FILE:forkfsd> $<TARGET_FILE:forkfs-revsvc>)
+set_tests_properties(forkfs_revsvc_storage_remount_e2e PROPERTIES TIMEOUT 120)
 
 add_executable(forkfsd_tiered_revision_test tests/tiered_revision_test.cpp
     $<TARGET_OBJECTS:forkfs_common> $<TARGET_OBJECTS:forkfs_container_obj>

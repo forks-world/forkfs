@@ -1,6 +1,9 @@
 #pragma once
+#include "revsvc/backend.h"
 #include "revision_wire.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -13,6 +16,7 @@
 #include <stdexcept>
 #include "forkfs_string.h"
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace forkfs::revsvc {
@@ -38,9 +42,28 @@ struct ApiError : public std::runtime_error {
           retry_after_seconds(retry_after) {}
 };
 
+enum class StorageState {
+    Detached,
+    Attaching,
+    Recovering,
+    Ready,
+    Draining,
+    Degraded,
+};
+
+forkfs::String storage_state_to_string(StorageState st);
+
 struct StoreConfig {
     std::filesystem::path data_dir;
     bool read_only = false;
+    bool start_detached = false;
+    forkfs::String initial_attach_profile;
+    forkfs::String initial_fencing_mode = "fail_if_active";
+    int64_t initial_recovery_pin_grace_seconds = 900;
+    int64_t writer_lease_ttl_seconds = 120;
+    int remount_delay_ms = 0;
+    forkfs::String instance_id;
+    std::map<forkfs::String, BackendProfile> backend_profiles;
     size_t max_object_bytes = kRevMaxObjectBytes;
     size_t max_pack_records = kRevMaxPackRecords;
     size_t max_pack_payload_bytes = kRevMaxPackPayloadBytes;
@@ -192,8 +215,94 @@ public:
 
     RevJson delete_pin(const forkfs::String& repo_id, const forkfs::String& pin_id);
 
+    // --- Admin storage mount / remount / detach / verify API (/v1/admin/storage/*) ---
+    void register_backend_profile(BackendProfile profile);
+
+    RevJson get_storage_status();
+
+    StoredResponse admin_storage_attach(const forkfs::String& principal_id,
+                                        const forkfs::String& idempotency_key,
+                                        const RevJson& body);
+
+    StoredResponse admin_storage_remount(const forkfs::String& principal_id,
+                                         const forkfs::String& idempotency_key,
+                                         const RevJson& body);
+
+    StoredResponse admin_storage_detach(const forkfs::String& principal_id,
+                                        const forkfs::String& idempotency_key,
+                                        const RevJson& body);
+
+    StoredResponse admin_storage_verify(const forkfs::String& principal_id,
+                                        const forkfs::String& idempotency_key,
+                                        const RevJson& body);
+
+    RevJson get_storage_operation(const forkfs::String& op_id);
+
+    bool is_in_gc_grace_window() const;
+    int64_t gc_grace_until() const;
+    StorageState storage_state() const;
+
 private:
     using SortedIdList = std::vector<ObjectId>;
+
+    struct DataPlaneGuard {
+        RevSvcStore* store = nullptr;
+        std::shared_ptr<CloudObjectBackend> backend;
+        uint64_t mount_generation = 0;
+        uint64_t incarnation_epoch = 0;
+        bool write_op = false;
+        bool read_only = false;
+
+        DataPlaneGuard() = default;
+        DataPlaneGuard(RevSvcStore* s,
+                       std::shared_ptr<CloudObjectBackend> be,
+                       uint64_t mgen,
+                       uint64_t iepoch,
+                       bool w,
+                       bool ro)
+            : store(s),
+              backend(std::move(be)),
+              mount_generation(mgen),
+              incarnation_epoch(iepoch),
+              write_op(w),
+              read_only(ro) {}
+        ~DataPlaneGuard();
+        DataPlaneGuard(const DataPlaneGuard&) = delete;
+        DataPlaneGuard& operator=(const DataPlaneGuard&) = delete;
+        DataPlaneGuard(DataPlaneGuard&& o) noexcept;
+        DataPlaneGuard& operator=(DataPlaneGuard&&) = delete;
+    };
+
+    struct StorageOperation {
+        forkfs::String operation_id;
+        forkfs::String kind;          // attach, remount, detach, verify
+        forkfs::String state;         // running, succeeded, failed
+        forkfs::String storage_state; // current/final storage state string
+        uint64_t mount_generation = 0;
+        uint64_t incarnation_epoch = 0;
+        uint64_t recovered_repositories = 0;
+        uint64_t verified_revisions = 0;
+        uint64_t verified_objects = 0;
+        std::vector<RevJson> corrupt_entries;
+        forkfs::String started_at;
+        forkfs::String finished_at;
+        forkfs::String error_code;
+        forkfs::String error_message;
+
+        RevJson to_json() const;
+    };
+
+    struct AdminIdempotencyRecord {
+        forkfs::String request_hash;
+        StoredResponse response;
+    };
+
+    struct RecoverySummary {
+        uint64_t recovered_repositories = 0;
+        uint64_t verified_revisions = 0;
+        uint64_t verified_objects = 0;
+        std::vector<RevJson> corrupt_entries;
+    };
 
     struct IdListCacheEntry {
         std::shared_ptr<const SortedIdList> ids;
@@ -225,12 +334,65 @@ private:
     };
 
     StoreConfig cfg_;
+    forkfs::String instance_id_;
     int data_dir_lock_fd_ = -1;
     forkfs::String locked_data_dir_key_;
+
+    mutable std::mutex storage_mu_;
+    std::condition_variable drain_cv_;
+    StorageState storage_state_ = StorageState::Ready;
+    forkfs::String storage_mode_ = "read_write";
+    std::optional<BackendProfile> active_profile_;
+    std::shared_ptr<CloudObjectBackend> active_backend_;
+    std::optional<BackendManifest> active_manifest_;
+    uint64_t mount_generation_ = 1;
+    uint64_t incarnation_epoch_ = 1;
+    uint64_t catalog_generation_ = 0;
+    uint64_t recovered_repositories_ = 0;
+    int64_t gc_grace_until_ = 0;
+    forkfs::String last_verified_at_;
+    forkfs::String degraded_reason_;
+    bool degraded_fenced_ = false;
+    bool degraded_corrupt_ = false;
+    size_t in_flight_ops_ = 0;
+    size_t in_flight_writes_ = 0;
+    forkfs::String active_op_id_;
+    std::map<forkfs::String, StorageOperation> operations_;
+    std::list<forkfs::String> operation_order_;
+    std::map<forkfs::String, AdminIdempotencyRecord> admin_idempotency_;
+    std::set<forkfs::String> expired_mount_pins_;
+    std::mutex op_mgmt_mu_;
+    std::thread op_thread_;
+
     std::mutex repos_mu_;
     std::map<forkfs::String, std::shared_ptr<RepoState>> repos_;
 
     void release_data_dir_lock() noexcept;
+    void join_op_thread();
+
+    DataPlaneGuard enter_data_plane(bool write_op);
+    void transition_to_degraded(const forkfs::String& reason, bool fenced, bool corrupt);
+    void verify_cloud_fencing_or_degrade(const DataPlaneGuard& guard);
+    uint64_t cloud_append_journal_or_degrade(const DataPlaneGuard& guard, const RevJson& entry);
+    void flush_cloud_checkpoint_locked_drain(const std::shared_ptr<CloudObjectBackend>& backend,
+                                             uint64_t expected_epoch,
+                                             bool release_writer_lease);
+    RecoverySummary recover_from_cloud_backend(const std::shared_ptr<CloudObjectBackend>& backend,
+                                               const BackendManifest& manifest,
+                                               bool wipe_object_cache,
+                                               const forkfs::String& verify_level);
+    RecoverySummary verify_storage_consistency(const std::shared_ptr<CloudObjectBackend>& backend,
+                                               const forkfs::String& scope,
+                                               const forkfs::String& repo_filter,
+                                               const forkfs::String& level);
+    void record_existing_pins_expired();
+    bool is_expired_mount_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) const;
+    void finish_storage_op_locked(const forkfs::String& op_id,
+                                  const forkfs::String& state,
+                                  StorageState final_storage_state,
+                                  const RecoverySummary& summary,
+                                  const forkfs::String& err_code = {},
+                                  const forkfs::String& err_msg = {});
 
     std::shared_ptr<RepoState> repo_state(const forkfs::String& repo_id);
     void require_writable() const;
@@ -264,7 +426,12 @@ private:
     void recover_repo_pending_transactions_locked(RepoState& st, const forkfs::String& repo_id) const;
     void recover_pending_transactions();
 
-    std::optional<Bytes> read_committed_object(const forkfs::String& repo_id, const ObjectId& oid) const;
+    std::optional<Bytes> read_committed_object(const forkfs::String& repo_id,
+                                               const ObjectId& oid,
+                                               const std::shared_ptr<CloudObjectBackend>& backend = nullptr) const;
+    std::optional<Bytes> read_inventory_node_bytes(const forkfs::String& repo_id,
+                                                   const ObjectId& node_id,
+                                                   const std::shared_ptr<CloudObjectBackend>& backend = nullptr) const;
     void write_committed_object(const forkfs::String& repo_id, const ObjectId& oid, const Bytes& payload) const;
     std::optional<RevJson> read_json_file(const std::filesystem::path& p) const;
     void write_json_file(const std::filesystem::path& p, const RevJson& v) const;
@@ -284,10 +451,12 @@ private:
     bool is_revision_verified(const forkfs::String& repo_id, const ObjectId& rev_id) const;
     std::shared_ptr<const SortedIdList> load_inventory_nodes(RepoState& st,
                                                              const forkfs::String& repo_id,
-                                                             const ObjectId& rev_id);
+                                                             const ObjectId& rev_id,
+                                                             const std::shared_ptr<CloudObjectBackend>& backend = nullptr);
     std::shared_ptr<const SortedIdList> load_object_scope(RepoState& st,
                                                           const forkfs::String& repo_id,
-                                                          const ObjectId& rev_id);
+                                                          const ObjectId& rev_id,
+                                                          const std::shared_ptr<CloudObjectBackend>& backend = nullptr);
     bool is_ancestor(const forkfs::String& repo_id, const ObjectId& ancestor_id, const ObjectId& descendant_id) const;
 };
 
