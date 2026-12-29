@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -417,11 +418,76 @@ std::mutex g_locked_data_dirs_mu;
 std::set<forkfs::String> g_locked_data_dirs;
 } // namespace
 
+forkfs::String storage_state_to_string(StorageState st) {
+    switch (st) {
+        case StorageState::Detached: return "detached";
+        case StorageState::Attaching: return "attaching";
+        case StorageState::Recovering: return "recovering";
+        case StorageState::Ready: return "ready";
+        case StorageState::Draining: return "draining";
+        case StorageState::Degraded: return "degraded";
+    }
+    return "detached";
+}
+
+RevSvcStore::DataPlaneGuard::DataPlaneGuard(DataPlaneGuard&& o) noexcept
+    : store(o.store),
+      backend(std::move(o.backend)),
+      mount_generation(o.mount_generation),
+      incarnation_epoch(o.incarnation_epoch),
+      mount_session_id(o.mount_session_id),
+      write_op(o.write_op),
+      read_only(o.read_only) {
+    o.store = nullptr;
+}
+
+void RevSvcStore::DataPlaneGuard::assert_session_active() const {
+    if (!store) return;
+    std::lock_guard lk(store->storage_mu_);
+    if (store->mount_session_id_ != mount_session_id) {
+        throw ApiError(503, "STORAGE_DETACHED",
+                       "storage mount session invalidated by detach or remount", true, std::nullopt, 2);
+    }
+    if (store->storage_state_ == StorageState::Detached) {
+        throw ApiError(503, "STORAGE_DETACHED", "revision service storage is detached", true, std::nullopt, 5);
+    }
+    if (store->storage_state_ == StorageState::Degraded) {
+        if (write_op && store->degraded_fenced_) {
+            throw ApiError(409, "STORAGE_FENCED",
+                           store->degraded_reason_.empty() ? "storage writer fenced" : store->degraded_reason_,
+                           false);
+        }
+        if (store->degraded_corrupt_) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           store->degraded_reason_.empty() ? "cloud backend is corrupt" : store->degraded_reason_,
+                           false);
+        }
+        throw ApiError(503, "SERVICE_UNAVAILABLE",
+                       store->degraded_reason_.empty() ? "storage is degraded" : store->degraded_reason_, false);
+    }
+}
+
+RevSvcStore::DataPlaneGuard::~DataPlaneGuard() {
+    if (!store) return;
+    std::lock_guard lk(store->storage_mu_);
+    if (store->in_flight_ops_ > 0) --store->in_flight_ops_;
+    if (write_op && store->in_flight_writes_ > 0) --store->in_flight_writes_;
+    if (store->in_flight_ops_ == 0) {
+        store->drain_cv_.notify_all();
+    }
+}
+
 RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
     if (cfg_.data_dir.empty()) {
         throw std::invalid_argument("RevSvcStore requires non-empty data_dir");
     }
-    if (!cfg_.read_only) {
+    instance_id_ = cfg_.instance_id.empty() ? ("inst_" + rev_random_hex(8)) : cfg_.instance_id;
+    instance_pin_tag_ = rev_hex_encode(rev_sha256(instance_id_)).substr(0, 8);
+
+    // Acquire local data_dir lock unless strictly static local read-only without cloud attach/detached/profile lifecycle.
+    bool need_local_lock = !cfg_.read_only || cfg_.start_detached || !cfg_.initial_attach_profile.empty() ||
+                           !cfg_.backend_profiles.empty();
+    if (need_local_lock) {
         create_directories_durable(cfg_.data_dir);
         std::error_code ec;
         auto canon_path = std::filesystem::weakly_canonical(cfg_.data_dir, ec);
@@ -448,16 +514,147 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
             }
             data_dir_lock_fd_ = fd;
             create_directories_durable(cfg_.data_dir / "repos");
-            recover_pending_transactions();
+            if (!cfg_.start_detached && cfg_.initial_attach_profile.empty()) {
+                recover_pending_transactions();
+            }
         } catch (...) {
             release_data_dir_lock();
             throw;
         }
     }
+
+    if (cfg_.start_detached) {
+        storage_state_ = StorageState::Detached;
+        storage_mode_.clear();
+        mount_generation_ = 0;
+        incarnation_epoch_ = 0;
+    } else if (!cfg_.initial_attach_profile.empty()) {
+        auto it = cfg_.backend_profiles.find(cfg_.initial_attach_profile);
+        if (it == cfg_.backend_profiles.end()) {
+            release_data_dir_lock();
+            throw std::invalid_argument(("unknown initial attach backend profile: " + cfg_.initial_attach_profile).c_str());
+        }
+        try {
+            auto be = std::make_shared<FileCloudBackend>(it->second);
+            forkfs::String mode = cfg_.read_only ? "read_only" : "read_write";
+            BackendManifest manifest = (mode == "read_write")
+                                           ? be->acquire_writer_epoch(instance_id_,
+                                                                      cfg_.initial_fencing_mode,
+                                                                      "",
+                                                                      "",
+                                                                      cfg_.writer_lease_ttl_seconds)
+                                           : be->validate_readonly_manifest("", "");
+            RecoverySummary sum = recover_from_cloud_backend(be, manifest, /*wipe_object_cache=*/false, "catalog_only");
+            storage_state_ = StorageState::Ready;
+            storage_mode_ = mode;
+            active_profile_ = it->second;
+            active_backend_ = std::move(be);
+            active_manifest_ = manifest;
+            mount_generation_ = 1;
+            incarnation_epoch_ = manifest.incarnation_epoch;
+            catalog_generation_ = manifest.catalog_generation;
+            recovered_repositories_ = sum.recovered_repositories;
+            int64_t now = now_utc_seconds();
+            gc_grace_until_ = now + std::clamp<int64_t>(cfg_.initial_recovery_pin_grace_seconds, 0, 86400);
+            last_verified_at_ = format_rfc3339_utc(now);
+        } catch (...) {
+            release_data_dir_lock();
+            throw;
+        }
+    } else {
+        storage_state_ = StorageState::Ready;
+        storage_mode_ = cfg_.read_only ? "read_only" : "read_write";
+        mount_generation_ = 1;
+        incarnation_epoch_ = 1;
+    }
+
+    // Start background writer-lease heartbeat thread whenever this instance can own a cloud mount.
+    if (data_dir_lock_fd_ >= 0) {
+        lease_thread_ = std::thread([this]() { lease_renew_loop(); });
+    }
 }
 
 RevSvcStore::~RevSvcStore() {
+    {
+        std::lock_guard lk(storage_mu_);
+        stop_lease_thread_ = true;
+    }
+    lease_cv_.notify_all();
+    if (lease_thread_.joinable()) {
+        lease_thread_.join();
+    }
+    {
+        std::lock_guard op_lk(op_mgmt_mu_);
+        join_op_thread();
+    }
     release_data_dir_lock();
+}
+
+void RevSvcStore::lease_renew_loop() {
+    const int64_t effective_ttl_s = std::max<int64_t>(30, cfg_.writer_lease_ttl_seconds);
+    const int64_t interval_ms = (cfg_.writer_lease_renew_interval_ms > 0)
+                                    ? cfg_.writer_lease_renew_interval_ms
+                                    : std::max<int64_t>(1000, (effective_ttl_s * 1000) / 3);
+    std::unique_lock lk(storage_mu_);
+    while (!stop_lease_thread_) {
+        lease_cv_.wait_for(lk, std::chrono::milliseconds(interval_ms), [&] { return stop_lease_thread_; });
+        if (stop_lease_thread_) break;
+        if (storage_state_ != StorageState::Ready || storage_mode_ != "read_write" || !active_backend_) {
+            continue;
+        }
+        auto backend = active_backend_;
+        uint64_t epoch = incarnation_epoch_;
+        uint64_t session_id = mount_session_id_;
+        // Track renewal as an in-flight operation so graceful detach/remount drains it before
+        // flushing checkpoints or releasing the writer lease.
+        in_flight_ops_ += 1;
+        lk.unlock();
+
+        std::optional<BackendManifest> updated;
+        std::optional<ApiError> api_err;
+        try {
+            updated = backend->verify_and_update_manifest(
+                instance_id_, epoch, [&](BackendManifest& m) {
+                    int64_t new_lease = now_utc_seconds() + effective_ttl_s;
+                    if (new_lease > m.active_writer_lease_until) {
+                        m.active_writer_lease_until = new_lease;
+                    }
+                });
+        } catch (const ApiError& e) {
+            api_err = e;
+        } catch (...) {
+            // Transient or unexpected error during background heartbeat: retry next tick.
+        }
+
+        lk.lock();
+        if (in_flight_ops_ > 0) --in_flight_ops_;
+        if (in_flight_ops_ == 0) {
+            drain_cv_.notify_all();
+        }
+        if (mount_session_id_ == session_id) {
+            if (updated && active_manifest_ && active_manifest_->backend_id == updated->backend_id) {
+                active_manifest_ = *updated;
+            } else if (api_err && storage_state_ == StorageState::Ready) {
+                if (api_err->code == "STORAGE_FENCED") {
+                    storage_state_ = StorageState::Degraded;
+                    degraded_reason_ = api_err->what();
+                    degraded_fenced_ = true;
+                    degraded_corrupt_ = false;
+                } else if (api_err->code == "BACKEND_CORRUPT") {
+                    storage_state_ = StorageState::Degraded;
+                    degraded_reason_ = api_err->what();
+                    degraded_fenced_ = false;
+                    degraded_corrupt_ = true;
+                }
+            }
+        }
+    }
+}
+
+void RevSvcStore::join_op_thread() {
+    if (op_thread_.joinable()) {
+        op_thread_.join();
+    }
 }
 
 void RevSvcStore::release_data_dir_lock() noexcept {
@@ -481,7 +678,28 @@ std::shared_ptr<RevSvcStore::RepoState> RevSvcStore::repo_state(const forkfs::St
 }
 
 void RevSvcStore::require_writable() const {
-    if (cfg_.read_only) {
+    std::lock_guard lk(storage_mu_);
+    if (storage_state_ == StorageState::Detached) {
+        throw ApiError(503, "STORAGE_DETACHED", "revision service storage is detached", true, std::nullopt, 5);
+    }
+    if (storage_state_ == StorageState::Attaching || storage_state_ == StorageState::Recovering ||
+        storage_state_ == StorageState::Draining) {
+        throw ApiError(503, "STORAGE_REMOUNTING", "revision service storage is remounting", true, std::nullopt, 2);
+    }
+    if (storage_state_ == StorageState::Degraded) {
+        if (degraded_fenced_) {
+            throw ApiError(409, "STORAGE_FENCED",
+                           degraded_reason_.empty() ? "storage writer fenced by newer instance" : degraded_reason_,
+                           false);
+        }
+        if (degraded_corrupt_) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           degraded_reason_.empty() ? "cloud backend is corrupt" : degraded_reason_, false);
+        }
+        throw ApiError(503, "SERVICE_UNAVAILABLE",
+                       degraded_reason_.empty() ? "storage is degraded" : degraded_reason_, false);
+    }
+    if (storage_mode_ == "read_only") {
         throw ApiError(503, "STORAGE_READ_ONLY", "revision service is mounted read-only", false);
     }
 }
@@ -857,13 +1075,56 @@ void RevSvcStore::recover_pending_transactions() {
     }
 }
 
-std::optional<Bytes> RevSvcStore::read_committed_object(const forkfs::String& repo_id, const ObjectId& oid) const {
+std::optional<Bytes> RevSvcStore::read_committed_object(const forkfs::String& repo_id,
+                                                        const ObjectId& oid,
+                                                        const std::shared_ptr<CloudObjectBackend>& backend) const {
     auto raw = read_file_bytes(object_path(repo_id, oid));
-    if (!raw) return std::nullopt;
-    if (rev_canonical_object_id(*raw) != oid) {
-        throw ApiError(500, "INTEGRITY_ERROR", "stored object hash mismatch for " + rev_hex_encode(oid));
+    if (raw) {
+        if (rev_canonical_object_id(*raw) != oid) {
+            throw ApiError(500, "INTEGRITY_ERROR", "stored object hash mismatch for " + rev_hex_encode(oid));
+        }
+        return raw;
     }
-    return raw;
+    if (backend) {
+        auto remote = backend->get_object(CloudObjectBackend::object_key(repo_id, oid));
+        if (!remote) return std::nullopt;
+        if (rev_canonical_object_id(*remote) != oid) {
+            throw ApiError(500, "INTEGRITY_ERROR", "cloud object hash mismatch for " + rev_hex_encode(oid));
+        }
+        // Best-effort populate derived local cache.
+        try {
+            write_committed_object(repo_id, oid, *remote);
+        } catch (...) {
+        }
+        return remote;
+    }
+    return std::nullopt;
+}
+
+std::optional<Bytes> RevSvcStore::read_inventory_node_bytes(const forkfs::String& repo_id,
+                                                            const ObjectId& node_id,
+                                                            const std::shared_ptr<CloudObjectBackend>& backend) const {
+    auto raw = read_file_bytes(inventory_path(repo_id, node_id));
+    if (raw) {
+        if (rev_inventory_node_hash(*raw) != node_id) {
+            throw ApiError(500, "INTEGRITY_ERROR", "stored inventory node hash mismatch for " + rev_hex_encode(node_id));
+        }
+        return raw;
+    }
+    if (backend) {
+        auto remote = backend->get_object(CloudObjectBackend::inventory_key(repo_id, node_id));
+        if (!remote) return std::nullopt;
+        if (rev_inventory_node_hash(*remote) != node_id) {
+            throw ApiError(500, "INTEGRITY_ERROR", "cloud inventory node hash mismatch for " + rev_hex_encode(node_id));
+        }
+        try {
+            auto ip = inventory_path(repo_id, node_id);
+            if (!std::filesystem::exists(ip)) atomic_write_bytes(ip, *remote);
+        } catch (...) {
+        }
+        return remote;
+    }
+    return std::nullopt;
 }
 
 void RevSvcStore::write_committed_object(const forkfs::String& repo_id,
@@ -919,6 +1180,7 @@ void RevSvcStore::save_idempotency(const forkfs::String& repo_id,
                                    const forkfs::String& request_hash,
                                    const StoredResponse& resp) const {
     RevJson::Object o;
+    o["scope_key"] = scope_key;
     o["request_hash"] = request_hash;
     o["status"] = static_cast<int64_t>(resp.http_status);
     o["content_type"] = resp.content_type;
@@ -1121,7 +1383,8 @@ ValidatedClosure RevSvcStore::validate_closure(
 std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nodes(
     RepoState& st,
     const forkfs::String& repo_id,
-    const ObjectId& rev_id) {
+    const ObjectId& rev_id,
+    const std::shared_ptr<CloudObjectBackend>& backend) {
     {
         std::lock_guard lock(st.mu);
         if (auto it = st.inv_node_cache.find(rev_id); it != st.inv_node_cache.end()) {
@@ -1144,7 +1407,7 @@ std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nod
         ObjectId nh = stack.back();
         stack.pop_back();
         if (!seen.insert(nh).second) continue;
-        auto raw = read_file_bytes(inventory_path(repo_id, nh));
+        auto raw = read_inventory_node_bytes(repo_id, nh, backend);
         if (!raw) {
             throw ApiError(500, "INTEGRITY_ERROR", "missing inventory node " + rev_hex_encode(nh));
         }
@@ -1187,7 +1450,8 @@ std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_inventory_nod
 std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_object_scope(
     RepoState& st,
     const forkfs::String& repo_id,
-    const ObjectId& rev_id) {
+    const ObjectId& rev_id,
+    const std::shared_ptr<CloudObjectBackend>& backend) {
     {
         std::lock_guard lock(st.mu);
         if (auto it = st.scope_cache.find(rev_id); it != st.scope_cache.end()) {
@@ -1217,7 +1481,7 @@ std::shared_ptr<const RevSvcStore::SortedIdList> RevSvcStore::load_object_scope(
         ObjectId nh = stack.back();
         stack.pop_back();
         if (!seen_nodes.insert(nh).second) continue;
-        auto raw = read_file_bytes(inventory_path(repo_id, nh));
+        auto raw = read_inventory_node_bytes(repo_id, nh, backend);
         if (!raw) {
             throw ApiError(500, "INTEGRITY_ERROR", "missing inventory node " + rev_hex_encode(nh));
         }
@@ -1290,6 +1554,7 @@ bool RevSvcStore::is_ancestor(const forkfs::String& repo_id,
 RevJson RevSvcStore::get_capabilities(const forkfs::String& repo_id,
                                       const forkfs::String& principal_id,
                                       const std::vector<forkfs::String>& roles) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     RevJson::Object codecs;
     codecs["revisions"] = RevJson::Array{"FFREV001"};
@@ -1312,9 +1577,9 @@ RevJson RevSvcStore::get_capabilities(const forkfs::String& repo_id,
 
     RevJson::Object storage;
     storage["state"] = "ready";
-    storage["mode"] = cfg_.read_only ? "read_only" : "read_write";
-    storage["mount_generation"] = "1";
-    storage["server_incarnation"] = "1";
+    storage["mode"] = guard.read_only ? "read_only" : "read_write";
+    storage["mount_generation"] = forkfs::to_string(guard.mount_generation);
+    storage["server_incarnation"] = forkfs::to_string(guard.incarnation_epoch);
 
     RevJson::Array r_arr;
     for (const auto& r : roles) r_arr.emplace_back(r);
@@ -1339,6 +1604,7 @@ RevJson RevSvcStore::list_refs(const forkfs::String& repo_id,
                                const forkfs::String& prefix,
                                const forkfs::String& cursor,
                                size_t limit) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     if (limit == 0 || limit > 1000) {
         throw ApiError(400, "INVALID_ARGUMENT", "limit must be in 1..1000");
@@ -1465,6 +1731,10 @@ RevJson RevSvcStore::list_refs(const forkfs::String& repo_id,
 RevJson RevSvcStore::get_ref(const forkfs::String& repo_id,
                              const forkfs::String& ref_name,
                              const forkfs::String& at_timestamp) {
+    auto guard = enter_data_plane(false);
+    if (cfg_.data_plane_delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.data_plane_delay_ms));
+    }
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name)) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid ref name");
@@ -1531,6 +1801,7 @@ RevJson RevSvcStore::get_reflog(const forkfs::String& repo_id,
                                 const forkfs::String& until_ts,
                                 const forkfs::String& cursor,
                                 size_t limit) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name)) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid ref name");
@@ -1614,8 +1885,8 @@ StoredResponse RevSvcStore::cas_ref(const forkfs::String& repo_id,
                                     const forkfs::String& ref_name,
                                     const forkfs::String& idempotency_key,
                                     const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     if (!is_valid_ref_name(ref_name)) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid ref name");
     }
@@ -1770,13 +2041,36 @@ StoredResponse RevSvcStore::cas_ref(const forkfs::String& repo_id,
 
     tx_obj["response_body"] = resp_body_str;
 
-    auto tdir = tx_dir(repo_id);
-    auto tfile = tdir / std::string_view(forkfs::to_string(new_gen) + "_" + receipt_id + ".json");
-    write_json_file(tfile, RevJson(tx_obj));
-    st->has_pending_tx = true;
-    apply_cas_tx(repo_id, tx_obj);
-    remove_tx_file_durable(tfile);
-    st->has_pending_tx = false;
+    // Enforce active mount session + cloud fencing and persist authoritative control-plane
+    // journal entry BEFORE mutating local refs so a fenced/detached stale request never advances
+    // refs or cloud catalog. If local persistence fails after cloud commit, fail closed into Degraded.
+    guard.assert_session_active();
+    bool cloud_committed = false;
+    if (guard.backend) {
+        RevJson::Object jentry;
+        jentry["kind"] = "cas";
+        jentry["repository_id"] = repo_id;
+        jentry["tx"] = RevJson(tx_obj);
+        (void)cloud_append_journal_or_degrade(guard, RevJson(std::move(jentry)));
+        cloud_committed = true;
+    }
+
+    try {
+        auto tdir = tx_dir(repo_id);
+        auto tfile = tdir / std::string_view(forkfs::to_string(new_gen) + "_" + receipt_id + ".json");
+        write_json_file(tfile, RevJson(tx_obj));
+        st->has_pending_tx = true;
+        apply_cas_tx(repo_id, tx_obj);
+        remove_tx_file_durable(tfile);
+        st->has_pending_tx = false;
+    } catch (const std::exception& e) {
+        if (cloud_committed) {
+            transition_to_degraded("local CAS persistence failed after authoritative cloud commit: " +
+                                       forkfs::String(e.what()),
+                                   /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    }
 
     StoredResponse resp;
     resp.http_status = 200;
@@ -1786,6 +2080,7 @@ StoredResponse RevSvcStore::cas_ref(const forkfs::String& repo_id,
 }
 
 RevJson RevSvcStore::get_receipt_by_id(const forkfs::String& repo_id, const forkfs::String& receipt_id) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     if (receipt_id.empty() || receipt_id.size() > 128) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid receipt_id");
@@ -1801,6 +2096,7 @@ RevJson RevSvcStore::get_receipt_by_request(const forkfs::String& repo_id,
                                             const forkfs::String& principal_id,
                                             const forkfs::String& ref_name,
                                             const forkfs::String& request_id) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name) || request_id.empty() || request_id.size() > 128) {
         throw ApiError(400, "INVALID_ARGUMENT", "receipt lookup requires valid ref and request_id");
@@ -1818,8 +2114,8 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
                                           const forkfs::String& principal_id,
                                           const forkfs::String& idempotency_key,
                                           const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     if (!is_valid_idempotency_key(idempotency_key)) {
         throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
     }
@@ -1860,7 +2156,9 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    forkfs::String upload_id = "upl_" + rev_random_hex(12);
+    forkfs::String upload_id = "upl_e" + forkfs::to_string(guard.incarnation_epoch) + "_m" +
+                               forkfs::to_string(guard.mount_generation) + "_" + instance_pin_tag_ + "_" +
+                               rev_random_hex(12);
     bool already_verified = is_revision_verified(repo_id, *rev_id);
 
     RevJson::Object upl;
@@ -1897,6 +2195,7 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
     tx_obj["upload"] = upl_j;
     tx_obj["response_body"] = resp_body_str;
 
+    guard.assert_session_active();
     auto tdir = tx_dir(repo_id);
     auto tfile = tdir / std::string_view(upload_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
@@ -1914,6 +2213,7 @@ StoredResponse RevSvcStore::create_upload(const forkfs::String& repo_id,
 }
 
 RevJson RevSvcStore::get_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
@@ -1921,14 +2221,23 @@ RevJson RevSvcStore::get_upload(const forkfs::String& repo_id, const forkfs::Str
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found: " + upload_id);
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            RevJson::Object exp_obj;
+            exp_obj["upload_id"] = upload_id;
+            exp_obj["repository_id"] = repo_id;
+            exp_obj["state"] = "expired";
+            return RevJson(std::move(exp_obj));
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found: " + upload_id);
+    }
     auto o = j->as_object();
     if (o.at("state").as_string() == "open") {
         auto exp = parse_rfc3339_utc_seconds(o.at("expires_at").as_string());
         if (exp && now_utc_seconds() >= *exp) {
             o["state"] = "expired";
             RevJson updated(std::move(o));
-            if (!cfg_.read_only) {
+            if (!guard.read_only) {
                 write_json_file(upload_meta_path(repo_id, upload_id), updated);
                 reclaim_upload_staging(repo_id, upload_id);
             }
@@ -1941,8 +2250,8 @@ RevJson RevSvcStore::get_upload(const forkfs::String& repo_id, const forkfs::Str
 RevJson RevSvcStore::renew_upload(const forkfs::String& repo_id,
                                   const forkfs::String& upload_id,
                                   const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     require_json_object(body, "POST uploads/renew");
     const auto& bo = body.as_object();
     require_allowed_keys(bo, {"lease_seconds"}, "POST uploads/renew");
@@ -1957,7 +2266,12 @@ RevJson RevSvcStore::renew_upload(const forkfs::String& repo_id,
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto o = j->as_object();
     forkfs::String state = o.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload lease expired");
@@ -1982,15 +2296,24 @@ RevJson RevSvcStore::renew_upload(const forkfs::String& repo_id,
 }
 
 RevJson RevSvcStore::delete_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
     if (st->has_pending_tx) {
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto j = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!j || !j->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            RevJson::Object exp_obj;
+            exp_obj["upload_id"] = upload_id;
+            exp_obj["repository_id"] = repo_id;
+            exp_obj["state"] = "expired";
+            return RevJson(std::move(exp_obj));
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto o = j->as_object();
     forkfs::String state = o.at("state").as_string();
     if (state == "open" || state == "verifying") {
@@ -2009,8 +2332,8 @@ RevJson RevSvcStore::delete_upload(const forkfs::String& repo_id, const forkfs::
 RevJson RevSvcStore::query_missing_objects(const forkfs::String& repo_id,
                                            const forkfs::String& upload_id,
                                            const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     require_json_object(body, "objects:missing");
     const auto& bo = body.as_object();
     require_allowed_keys(bo, {"object_ids"}, "objects:missing");
@@ -2040,7 +2363,12 @@ RevJson RevSvcStore::query_missing_objects(const forkfs::String& repo_id,
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     const auto& uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
@@ -2060,6 +2388,7 @@ RevJson RevSvcStore::query_missing_objects(const forkfs::String& repo_id,
     for (const auto& oid : parsed_ids) {
         forkfs::String h = rev_hex_encode(oid);
         if (std::filesystem::exists(object_path(repo_id, oid)) ||
+            (guard.backend && guard.backend->exists(CloudObjectBackend::object_key(repo_id, oid))) ||
             std::filesystem::exists(stage_dir / std::string_view(h))) {
             ++already;
         } else {
@@ -2079,8 +2408,8 @@ StoredResponse RevSvcStore::upload_pack(const forkfs::String& repo_id,
                                         const forkfs::String& upload_id,
                                         const forkfs::String& idempotency_key,
                                         const Bytes& pack_bytes) {
+    auto guard = enter_data_plane(true);
     RepoIdBytes repo_bytes = parse_repo_id(repo_id);
-    require_writable();
     if (!is_valid_idempotency_key(idempotency_key)) {
         throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
     }
@@ -2102,7 +2431,12 @@ StoredResponse RevSvcStore::upload_pack(const forkfs::String& repo_id,
     }
 
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     if (state == "expired") throw ApiError(410, "UPLOAD_EXPIRED", "upload expired");
@@ -2172,8 +2506,8 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
                                           const forkfs::String& upload_id,
                                           const forkfs::String& idempotency_key,
                                           const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     if (!is_valid_idempotency_key(idempotency_key)) {
         throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
     }
@@ -2200,7 +2534,12 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     }
 
     auto uj = read_json_file(upload_meta_path(repo_id, upload_id));
-    if (!uj || !uj->is_object()) throw ApiError(404, "NOT_FOUND", "upload not found");
+    if (!uj || !uj->is_object()) {
+        if (is_expired_mount_upload(repo_id, upload_id) || is_prior_incarnation_upload(guard, upload_id)) {
+            throw ApiError(410, "UPLOAD_EXPIRED", "upload invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "upload not found");
+    }
     auto uo = uj->as_object();
     forkfs::String state = uo.at("state").as_string();
     forkfs::String rev_hex = uo.at("revision_id").as_string();
@@ -2254,7 +2593,7 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     auto lookup = [&](const ObjectId& oid) -> std::optional<Bytes> {
         auto sp = stage_dir / std::string_view(rev_hex_encode(oid));
         if (auto staged = read_file_bytes(sp)) return staged;
-        return read_committed_object(repo_id, oid);
+        return read_committed_object(repo_id, oid, guard.backend);
     };
     auto parent_ok = [&](const ObjectId& parent_id) -> bool {
         return is_revision_verified(repo_id, parent_id);
@@ -2264,6 +2603,12 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     try {
         closure = validate_closure(*rev_id, lookup, parent_ok, exp_count, exp_bytes);
     } catch (const ApiError& e) {
+        if (e.retryable || e.http_status >= 500) {
+            // Transient/server backend failure (e.g. 503 SERVICE_UNAVAILABLE reading a cloud-only
+            // reused object): do NOT mark the upload failed, do NOT delete staging, and do NOT
+            // poison the commit idempotency record so the client can safely retry.
+            throw;
+        }
         uo["state"] = "failed";
         RevJson::Object err_o;
         err_o["code"] = e.code;
@@ -2293,15 +2638,29 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
         return err_resp;
     }
 
-    // Persist all staged objects in the validated closure to committed object store atomically.
+    // Check fencing before writing committed objects to cloud backend.
+    if (guard.backend) {
+        verify_cloud_fencing_or_degrade(guard);
+    }
+
+    // Persist all staged objects in the validated closure to cloud (if attached) and local object store atomically.
     for (const auto& entry : closure.sorted_entries) {
         if (!std::filesystem::exists(object_path(repo_id, entry.object_id))) {
             auto sp = stage_dir / std::string_view(rev_hex_encode(entry.object_id));
-            auto raw = read_file_bytes(sp);
-            if (!raw) {
+            if (auto raw = read_file_bytes(sp)) {
+                if (guard.backend) {
+                    guard.backend->put_object_if_absent(CloudObjectBackend::object_key(repo_id, entry.object_id), *raw);
+                }
+                write_committed_object(repo_id, entry.object_id, *raw);
+            } else if (!guard.backend || !guard.backend->exists(CloudObjectBackend::object_key(repo_id, entry.object_id))) {
                 throw ApiError(500, "INTEGRITY_ERROR", "staged object vanished during commit");
             }
-            write_committed_object(repo_id, entry.object_id, *raw);
+        } else if (guard.backend) {
+            auto key = CloudObjectBackend::object_key(repo_id, entry.object_id);
+            if (!guard.backend->exists(key)) {
+                auto raw = read_committed_object(repo_id, entry.object_id, nullptr);
+                if (raw) guard.backend->put_object_if_absent(key, *raw);
+            }
         }
     }
 
@@ -2309,6 +2668,9 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     RevBuiltInventoryTree inv = rev_build_inventory_tree(closure.sorted_entries, cfg_.inventory_leaf_limit);
     std::set<ObjectId> inv_node_hashes;
     for (const auto& [nh, nbytes] : inv.nodes) {
+        if (guard.backend) {
+            guard.backend->put_object_if_absent(CloudObjectBackend::inventory_key(repo_id, nh), nbytes);
+        }
         auto ip = inventory_path(repo_id, nh);
         if (!std::filesystem::exists(ip)) atomic_write_bytes(ip, nbytes);
         inv_node_hashes.insert(nh);
@@ -2335,34 +2697,65 @@ StoredResponse RevSvcStore::commit_upload(const forkfs::String& repo_id,
     meta["verified_at"] = now_iso;
 
     RevJson meta_j(std::move(meta));
-    write_json_file(revision_path(repo_id, *rev_id), meta_j);
-
-    // Scope caches are populated lazily on read under bounded LRU limits rather than retaining
-    // every published revision's closure permanently in memory.
-
-    uo["state"] = "committed";
-    uo["revision"] = meta_j;
-    write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
-    std::error_code ec;
-    std::filesystem::remove_all(stage_dir, ec);
-
     RevJson::Object out;
     out["upload_id"] = upload_id;
     out["revision_id"] = rev_hex;
     out["state"] = "committed";
-    out["revision"] = std::move(meta_j);
+    out["revision"] = meta_j;
+    forkfs::String resp_body_str = rev_serialize_json(RevJson(std::move(out)));
+
+    // Persist verified revision metadata & journal entry to cloud under fencing BEFORE exposing locally.
+    guard.assert_session_active();
+    bool cloud_committed = false;
+    if (guard.backend) {
+        forkfs::String meta_str = rev_serialize_json(meta_j);
+        guard.backend->put_object(CloudObjectBackend::revision_key(repo_id, *rev_id), str_to_bytes(meta_str));
+        RevJson::Object jentry;
+        jentry["kind"] = "revision_commit";
+        jentry["repository_id"] = repo_id;
+        jentry["revision_id"] = rev_hex;
+        jentry["revision"] = meta_j;
+        jentry["principal_id"] = principal_id;
+        jentry["scope_key"] = scope_key;
+        jentry["idempotency_key"] = idempotency_key;
+        jentry["request_hash"] = req_hash;
+        jentry["response_body"] = resp_body_str;
+        (void)cloud_append_journal_or_degrade(guard, RevJson(std::move(jentry)));
+        cloud_committed = true;
+    }
 
     StoredResponse resp;
-    resp.http_status = 200;
-    resp.content_type = "application/json";
-    resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(out))));
-    save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    try {
+        write_json_file(revision_path(repo_id, *rev_id), meta_j);
+
+        // Scope caches are populated lazily on read under bounded LRU limits rather than retaining
+        // every published revision's closure permanently in memory.
+
+        uo["state"] = "committed";
+        uo["revision"] = std::move(meta_j);
+        write_json_file(upload_meta_path(repo_id, upload_id), RevJson(std::move(uo)));
+        std::error_code ec;
+        std::filesystem::remove_all(stage_dir, ec);
+
+        resp.http_status = 200;
+        resp.content_type = "application/json";
+        resp.body = str_to_bytes(resp_body_str);
+        save_idempotency(repo_id, principal_id, scope_key, idempotency_key, req_hash, resp);
+    } catch (const std::exception& e) {
+        if (cloud_committed) {
+            transition_to_degraded("local commit persistence failed after authoritative cloud commit: " +
+                                       forkfs::String(e.what()),
+                                   /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    }
     return resp;
 }
 
 // ==================== Revisions, Ancestry, Inventory, Batch-Get ====================
 
 RevJson RevSvcStore::get_revision_meta(const forkfs::String& repo_id, const forkfs::String& rev_hex) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     auto rev_id = rev_hex_decode_32(rev_hex);
     if (!rev_id) throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id");
@@ -2377,6 +2770,7 @@ RevJson RevSvcStore::get_revision_ancestry(const forkfs::String& repo_id,
                                            const forkfs::String& rev_hex,
                                            const forkfs::String& cursor,
                                            size_t limit) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     auto tip = rev_hex_decode_32(rev_hex);
     if (!tip) throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id");
@@ -2432,6 +2826,7 @@ RevJson RevSvcStore::get_revision_ancestry(const forkfs::String& repo_id,
 Bytes RevSvcStore::get_inventory_node(const forkfs::String& repo_id,
                                       const forkfs::String& rev_hex,
                                       const forkfs::String& node_hex) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     auto rev_id = rev_hex_decode_32(rev_hex);
     auto node_id = rev_hex_decode_32(node_hex);
@@ -2439,17 +2834,18 @@ Bytes RevSvcStore::get_inventory_node(const forkfs::String& repo_id,
         throw ApiError(400, "INVALID_ARGUMENT", "invalid revision_id or node_hash");
     }
     auto st = repo_state(repo_id);
-    auto inv_nodes = load_inventory_nodes(*st, repo_id, *rev_id);
+    auto inv_nodes = load_inventory_nodes(*st, repo_id, *rev_id, guard.backend);
     if (!std::binary_search(inv_nodes->begin(), inv_nodes->end(), *node_id)) {
         throw ApiError(403, "OBJECT_NOT_IN_SCOPE",
                        "inventory node does not belong to revision " + rev_hex);
     }
-    auto raw = read_file_bytes(inventory_path(repo_id, *node_id));
+    auto raw = read_inventory_node_bytes(repo_id, *node_id, guard.backend);
     if (!raw) throw ApiError(500, "INTEGRITY_ERROR", "inventory node missing on disk");
     return *raw;
 }
 
 Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJson& body) {
+    auto guard = enter_data_plane(false);
     RepoIdBytes repo_bytes = parse_repo_id(repo_id);
     require_json_object(body, "objects:batch-get");
     const auto& bo = body.as_object();
@@ -2497,9 +2893,23 @@ Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJso
         scope_kind = "pin";
         scope_id = so.at("pin_id").as_string();
         std::lock_guard lock(st->mu);
+        if (is_expired_mount_pin(repo_id, scope_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+        }
         auto pj = read_json_file(pin_path(repo_id, scope_id));
-        if (!pj || !pj->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
+        if (!pj || !pj->is_object()) {
+            if (is_prior_incarnation_pin(guard, scope_id)) {
+                throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+            }
+            throw ApiError(404, "NOT_FOUND", "pin not found: " + scope_id);
+        }
         auto po = pj->as_object();
+        if (auto mgit = po.find("mount_generation"); mgit != po.end() && mgit->second.is_string()) {
+            auto pm = rev_parse_u64_string(mgit->second.as_string());
+            if (pm && *pm != guard.mount_generation) {
+                throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+            }
+        }
         forkfs::String pstate = po.at("state").as_string();
         if (pstate == "expired" || pstate == "released") {
             throw ApiError(410, "PIN_EXPIRED", "pin is no longer active");
@@ -2507,7 +2917,7 @@ Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJso
         auto exp = parse_rfc3339_utc_seconds(po.at("expires_at").as_string());
         if (exp && now_utc_seconds() >= *exp) {
             po["state"] = "expired";
-            if (!cfg_.read_only) write_json_file(pin_path(repo_id, scope_id), RevJson(std::move(po)));
+            if (!guard.read_only) write_json_file(pin_path(repo_id, scope_id), RevJson(std::move(po)));
             throw ApiError(410, "PIN_EXPIRED", "pin has expired");
         }
         for (const auto& rv : po.at("revision_ids").as_array()) {
@@ -2526,7 +2936,7 @@ Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJso
     std::vector<std::shared_ptr<const SortedIdList>> scopes;
     scopes.reserve(scope_revs.size());
     for (const auto& r : scope_revs) {
-        scopes.push_back(load_object_scope(*st, repo_id, r));
+        scopes.push_back(load_object_scope(*st, repo_id, r, guard.backend));
     }
 
     // Strict per-scope membership check: reject any object not belonging to authorized revision closure(s).
@@ -2545,7 +2955,7 @@ Bytes RevSvcStore::batch_get_objects(const forkfs::String& repo_id, const RevJso
             throw ApiError(403, "OBJECT_NOT_IN_SCOPE",
                            "object " + rev_hex_encode(oid) + " is not in requested scope");
         }
-        auto payload = read_committed_object(repo_id, oid);
+        auto payload = read_committed_object(repo_id, oid, guard.backend);
         if (!payload) {
             throw ApiError(500, "INTEGRITY_ERROR", "missing committed object " + rev_hex_encode(oid));
         }
@@ -2570,8 +2980,8 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
                                        const forkfs::String& principal_id,
                                        const forkfs::String& idempotency_key,
                                        const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     if (!is_valid_idempotency_key(idempotency_key)) {
         throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
     }
@@ -2650,7 +3060,9 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
     }
 
     int64_t now = now_utc_seconds();
-    forkfs::String pin_id = "pin_" + rev_random_hex(12);
+    forkfs::String pin_id = "pin_e" + forkfs::to_string(guard.incarnation_epoch) + "_m" +
+                            forkfs::to_string(guard.mount_generation) + "_" + instance_pin_tag_ + "_" +
+                            rev_random_hex(12);
     RevJson::Array revs_arr;
     for (const auto& r : resolved_revs) revs_arr.emplace_back(rev_hex_encode(r));
 
@@ -2665,8 +3077,10 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
     pin["expires_at"] = format_rfc3339_utc(exp);
     pin["max_expires_at"] = format_rfc3339_utc(max_exp);
 
+    RevJson pin_resp_j(pin);
+    forkfs::String resp_body_str = rev_serialize_json(pin_resp_j);
+    pin["mount_generation"] = forkfs::to_string(guard.mount_generation);
     RevJson pin_j(std::move(pin));
-    forkfs::String resp_body_str = rev_serialize_json(pin_j);
 
     // Commit pin creation + idempotency replay record atomically via WAL tx/.
     RevJson::Object tx_obj;
@@ -2679,6 +3093,7 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
     tx_obj["pin"] = pin_j;
     tx_obj["response_body"] = resp_body_str;
 
+    guard.assert_session_active();
     auto tdir = tx_dir(repo_id);
     auto tfile = tdir / std::string_view(pin_id + ".json");
     write_json_file(tfile, RevJson(tx_obj));
@@ -2695,32 +3110,50 @@ StoredResponse RevSvcStore::create_pin(const forkfs::String& repo_id,
 }
 
 RevJson RevSvcStore::get_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) {
+    auto guard = enter_data_plane(false);
     (void)parse_repo_id(repo_id);
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
     if (st->has_pending_tx) {
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
+    if (is_expired_mount_pin(repo_id, pin_id)) {
+        throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
+    if (auto mgit = o.find("mount_generation"); mgit != o.end() && mgit->second.is_string()) {
+        auto pm = rev_parse_u64_string(mgit->second.as_string());
+        if (pm && *pm != guard.mount_generation) {
+            o["state"] = "expired";
+            o.erase("mount_generation");
+            return RevJson(std::move(o));
+        }
+    }
+    o.erase("mount_generation");
     if (o.at("state").as_string() == "active") {
         auto exp = parse_rfc3339_utc_seconds(o.at("expires_at").as_string());
         if (exp && now_utc_seconds() >= *exp) {
             o["state"] = "expired";
             RevJson updated(std::move(o));
-            if (!cfg_.read_only) write_json_file(pin_path(repo_id, pin_id), updated);
+            if (!guard.read_only) write_json_file(pin_path(repo_id, pin_id), updated);
             return updated;
         }
     }
-    return *j;
+    return RevJson(std::move(o));
 }
 
 RevJson RevSvcStore::renew_pin(const forkfs::String& repo_id,
                                const forkfs::String& pin_id,
                                const RevJson& body) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     require_json_object(body, "POST pins/renew");
     const auto& bo = body.as_object();
     require_allowed_keys(bo, {"ttl_seconds"}, "POST pins/renew");
@@ -2734,9 +3167,23 @@ RevJson RevSvcStore::renew_pin(const forkfs::String& repo_id,
     if (st->has_pending_tx) {
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
+    if (is_expired_mount_pin(repo_id, pin_id)) {
+        throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
+    if (auto mgit = o.find("mount_generation"); mgit != o.end() && mgit->second.is_string()) {
+        auto pm = rev_parse_u64_string(mgit->second.as_string());
+        if (pm && *pm != guard.mount_generation) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+        }
+    }
     if (o.at("state").as_string() != "active") {
         throw ApiError(410, "PIN_EXPIRED", "pin is no longer active");
     }
@@ -2751,29 +3198,2193 @@ RevJson RevSvcStore::renew_pin(const forkfs::String& repo_id,
     int64_t requested_exp = std::min<int64_t>(now + static_cast<int64_t>(ttl_s), max_exp);
     int64_t new_exp = cur_exp ? std::max<int64_t>(*cur_exp, requested_exp) : requested_exp;
     o["expires_at"] = format_rfc3339_utc(new_exp);
-    RevJson updated(std::move(o));
-    write_json_file(pin_path(repo_id, pin_id), updated);
-    return updated;
+    RevJson persisted(o);
+    write_json_file(pin_path(repo_id, pin_id), persisted);
+    o.erase("mount_generation");
+    return RevJson(std::move(o));
 }
 
 RevJson RevSvcStore::delete_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) {
+    auto guard = enter_data_plane(true);
     (void)parse_repo_id(repo_id);
-    require_writable();
     auto st = repo_state(repo_id);
     std::lock_guard lock(st->mu);
     if (st->has_pending_tx) {
         recover_repo_pending_transactions_locked(*st, repo_id);
     }
+    if (is_expired_mount_pin(repo_id, pin_id)) {
+        throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount");
+    }
     auto j = read_json_file(pin_path(repo_id, pin_id));
-    if (!j || !j->is_object()) throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    if (!j || !j->is_object()) {
+        if (is_prior_incarnation_pin(guard, pin_id)) {
+            throw ApiError(410, "PIN_EXPIRED", "pin invalidated by storage remount or server incarnation change");
+        }
+        throw ApiError(404, "NOT_FOUND", "pin not found: " + pin_id);
+    }
     auto o = j->as_object();
     if (o.at("state").as_string() == "active") {
         o["state"] = "released";
-        RevJson updated(std::move(o));
+        RevJson updated(o);
         write_json_file(pin_path(repo_id, pin_id), updated);
-        return updated;
     }
-    return *j;
+    o.erase("mount_generation");
+    return RevJson(std::move(o));
+}
+
+// ==================== Phase 4A: Cloud Storage Remount, Fencing & Admin API ====================
+
+RevJson RevSvcStore::StorageOperation::to_json() const {
+    RevJson::Object o;
+    o["operation_id"] = operation_id;
+    o["kind"] = kind;
+    o["state"] = state;
+    o["storage_state"] = storage_state;
+    o["mount_generation"] = forkfs::to_string(mount_generation);
+    o["incarnation_epoch"] = forkfs::to_string(incarnation_epoch);
+    o["recovered_repositories"] = forkfs::to_string(recovered_repositories);
+    o["verified_revisions"] = forkfs::to_string(verified_revisions);
+    o["verified_objects"] = forkfs::to_string(verified_objects);
+    RevJson::Array ce;
+    for (const auto& item : corrupt_entries) ce.push_back(item);
+    o["corrupt_entries"] = RevJson(std::move(ce));
+    o["started_at"] = started_at;
+    if (finished_at.empty()) {
+        o["finished_at"] = nullptr;
+    } else {
+        o["finished_at"] = finished_at;
+    }
+    if (error_code.empty()) {
+        o["error"] = nullptr;
+    } else {
+        RevJson::Object err;
+        err["code"] = error_code;
+        err["message"] = error_message;
+        o["error"] = RevJson(std::move(err));
+    }
+    return RevJson(std::move(o));
+}
+
+void RevSvcStore::register_backend_profile(BackendProfile profile) {
+    if (profile.name.empty()) {
+        throw std::invalid_argument("backend profile name must be non-empty");
+    }
+    std::lock_guard lk(storage_mu_);
+    cfg_.backend_profiles[profile.name] = std::move(profile);
+}
+
+bool RevSvcStore::is_in_gc_grace_window() const {
+    std::lock_guard lk(storage_mu_);
+    return gc_grace_until_ > 0 && now_utc_seconds() < gc_grace_until_;
+}
+
+int64_t RevSvcStore::gc_grace_until() const {
+    std::lock_guard lk(storage_mu_);
+    return gc_grace_until_;
+}
+
+StorageState RevSvcStore::storage_state() const {
+    std::lock_guard lk(storage_mu_);
+    return storage_state_;
+}
+
+RevSvcStore::DataPlaneGuard RevSvcStore::enter_data_plane(bool write_op) {
+    std::lock_guard lk(storage_mu_);
+    if (storage_state_ == StorageState::Detached) {
+        throw ApiError(503, "STORAGE_DETACHED",
+                       "revision service storage is detached", true, std::nullopt, 5);
+    }
+    if (storage_state_ == StorageState::Attaching || storage_state_ == StorageState::Recovering ||
+        storage_state_ == StorageState::Draining) {
+        throw ApiError(503, "STORAGE_REMOUNTING",
+                       "revision service storage is " + storage_state_to_string(storage_state_),
+                       true, std::nullopt, 2);
+    }
+    if (storage_state_ == StorageState::Degraded) {
+        if (write_op && degraded_fenced_) {
+            throw ApiError(409, "STORAGE_FENCED",
+                           degraded_reason_.empty() ? "storage writer fenced by newer instance" : degraded_reason_,
+                           false);
+        }
+        if (degraded_corrupt_) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           degraded_reason_.empty() ? "cloud backend is corrupt" : degraded_reason_,
+                           false);
+        }
+        throw ApiError(503, "SERVICE_UNAVAILABLE",
+                       degraded_reason_.empty() ? "revision service storage is degraded" : degraded_reason_,
+                       false);
+    }
+    bool ro = (storage_mode_ == "read_only");
+    if (write_op && ro) {
+        throw ApiError(503, "STORAGE_READ_ONLY", "revision service is mounted read-only", false);
+    }
+    ++in_flight_ops_;
+    if (write_op) ++in_flight_writes_;
+    return DataPlaneGuard(this, active_backend_, mount_generation_, incarnation_epoch_, mount_session_id_, write_op, ro);
+}
+
+void RevSvcStore::transition_to_degraded(const forkfs::String& reason, bool fenced, bool corrupt) {
+    std::lock_guard lk(storage_mu_);
+    storage_state_ = StorageState::Degraded;
+    degraded_reason_ = reason;
+    degraded_fenced_ = fenced;
+    degraded_corrupt_ = corrupt;
+}
+
+void RevSvcStore::verify_cloud_fencing_or_degrade(const DataPlaneGuard& guard) {
+    if (!guard.backend) return;
+    try {
+        guard.backend->verify_writer_fencing(instance_id_, guard.incarnation_epoch);
+    } catch (const ApiError& e) {
+        if (e.code == "STORAGE_FENCED") {
+            transition_to_degraded(e.what(), /*fenced=*/true, /*corrupt=*/false);
+        } else if (e.code == "BACKEND_CORRUPT") {
+            transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/true);
+        } else {
+            transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    } catch (const std::exception& e) {
+        transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    } catch (...) {
+        transition_to_degraded("unknown error during cloud fencing verification", /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    }
+}
+
+uint64_t RevSvcStore::cloud_append_journal_or_degrade(const DataPlaneGuard& guard, const RevJson& entry) {
+    if (!guard.backend) return 0;
+    try {
+        uint64_t written_seq = 0;
+        BackendManifest updated = guard.backend->verify_and_update_manifest(
+            instance_id_, guard.incarnation_epoch, [&](BackendManifest& m) {
+                uint64_t next_seq = m.journal_seq + 1;
+                RevJson::Object wrapped = entry.as_object();
+                wrapped["epoch"] = forkfs::to_string(m.incarnation_epoch);
+                wrapped["seq"] = forkfs::to_string(next_seq);
+                forkfs::String serialized = rev_serialize_json(RevJson(std::move(wrapped)));
+                guard.backend->put_object(CloudObjectBackend::journal_key(m.incarnation_epoch, next_seq),
+                                          str_to_bytes(serialized));
+                m.journal_seq = next_seq;
+                m.active_writer_lease_until = now_utc_seconds() + std::max<int64_t>(30, cfg_.writer_lease_ttl_seconds);
+                written_seq = next_seq;
+            });
+        std::lock_guard lk(storage_mu_);
+        if (active_manifest_ && active_manifest_->backend_id == updated.backend_id) {
+            active_manifest_ = updated;
+        }
+        return written_seq;
+    } catch (const ApiError& e) {
+        if (e.code == "STORAGE_FENCED") {
+            transition_to_degraded(e.what(), /*fenced=*/true, /*corrupt=*/false);
+        } else if (e.code == "BACKEND_CORRUPT") {
+            transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/true);
+        } else {
+            // Any other error during cloud journal/manifest append (including SERVICE_UNAVAILABLE,
+            // BACKEND_MISMATCH, or post-rename directory fsync INTEGRITY_ERROR) can leave the
+            // authoritative manifest update committed or uncertain; fail closed into Degraded.
+            transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        }
+        throw;
+    } catch (const std::exception& e) {
+        transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    } catch (...) {
+        transition_to_degraded("unknown error during cloud journal append", /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    }
+}
+
+void RevSvcStore::flush_cloud_checkpoint_locked_drain(const std::shared_ptr<CloudObjectBackend>& backend,
+                                                      uint64_t expected_epoch,
+                                                      bool release_writer_lease) {
+    if (!backend) return;
+
+    auto checked_exists = [](const std::filesystem::path& p, const char* label) -> bool {
+        std::error_code ec;
+        bool ex = std::filesystem::exists(p, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating ") + label + " (" + p.string() +
+                                          "): " + ec.message()));
+        }
+        return ex;
+    };
+    auto checked_is_dir = [](const std::filesystem::directory_entry& ent, const char* label) -> bool {
+        std::error_code ec;
+        bool d = ent.is_directory(ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating directory ") + label + " (" +
+                                          ent.path().string() + "): " + ec.message()));
+        }
+        return d;
+    };
+    auto checked_is_file = [](const std::filesystem::directory_entry& ent, const char* label) -> bool {
+        std::error_code ec;
+        bool f = ent.is_regular_file(ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed stating file ") + label + " (" +
+                                          ent.path().string() + "): " + ec.message()));
+        }
+        return f;
+    };
+    auto for_each_dir_entry = [&](const std::filesystem::path& dir, const char* label, auto&& fn) {
+        if (!checked_exists(dir, label)) return;
+        std::error_code ec;
+        auto it = std::filesystem::directory_iterator(dir, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed enumerating ") + label + " (" + dir.string() +
+                                          "): " + ec.message()));
+        }
+        for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               forkfs::String(std::string("checkpoint failed iterating ") + label + " (" +
+                                              dir.string() + "): " + ec.message()));
+            }
+            fn(*it);
+        }
+    };
+    auto read_required_json = [&](const std::filesystem::path& p, const char* label) -> RevJson {
+        auto j = read_json_file(p);
+        if (!j || !j->is_object()) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("checkpoint failed reading ") + label + " JSON at " +
+                                          p.string()));
+        }
+        return std::move(*j);
+    };
+
+    // Build full authoritative catalog snapshot from local control-plane state (all in-flight ops drained).
+    // Any enumeration, stat, open, read, or JSON failure MUST abort checkpoint creation so we never
+    // publish a partial snapshot while advancing watermark_seq past committed journal entries.
+    RevJson::Object repos_obj;
+    auto repos_root = cfg_.data_dir / "repos";
+    for_each_dir_entry(repos_root, "repos", [&](const std::filesystem::directory_entry& rent) {
+        if (!checked_is_dir(rent, "repo")) return;
+        forkfs::String repo_id = rent.path().filename().string();
+        RevJson::Object rdata;
+
+        // Revisions
+        RevJson::Object revs;
+        for_each_dir_entry(rent.path() / "revisions", "revisions", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "revision") || ent.path().extension() != ".json") return;
+            revs[ent.path().stem().string()] = read_required_json(ent.path(), "revision");
+        });
+        rdata["revisions"] = RevJson(std::move(revs));
+
+        // Refs
+        RevJson::Object refs;
+        for_each_dir_entry(rent.path() / "refs", "refs", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "ref") || ent.path().extension() != ".json") return;
+            RevJson j = read_required_json(ent.path(), "ref");
+            auto nit = j.as_object().find("name");
+            if (nit == j.as_object().end() || !nit->second.is_string() || nit->second.as_string().empty()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint encountered malformed ref missing name at " + ent.path().string());
+            }
+            refs[nit->second.as_string()] = std::move(j);
+        });
+        rdata["refs"] = RevJson(std::move(refs));
+
+        // Reflogs (keyed by filename stem = sha256(ref_name))
+        RevJson::Object reflogs;
+        for_each_dir_entry(rent.path() / "reflogs", "reflogs", [&](const std::filesystem::directory_entry& ent) {
+            if (!checked_is_file(ent, "reflog") || ent.path().extension() != ".jsonl") return;
+            RevJson::Array lines;
+            std::ifstream in(ent.path());
+            if (!in.is_open()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed opening reflog " + ent.path().string());
+            }
+            std::string line;
+            while (std::getline(in, line)) {
+                if (line.empty()) continue;
+                auto p = rev_parse_json_strict(line);
+                if (!p.ok || !p.value.is_object()) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint encountered corrupt reflog entry in " + ent.path().string());
+                }
+                lines.push_back(std::move(p.value));
+            }
+            if (in.bad()) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed reading reflog " + ent.path().string());
+            }
+            reflogs[ent.path().stem().string()] = RevJson(std::move(lines));
+        });
+        rdata["reflogs"] = RevJson(std::move(reflogs));
+
+        // Receipts by_id & by_req
+        RevJson::Object rcpt_id;
+        for_each_dir_entry(rent.path() / "receipts" / "by_id", "receipts/by_id",
+                           [&](const std::filesystem::directory_entry& ent) {
+                               if (!checked_is_file(ent, "receipt") || ent.path().extension() != ".json") return;
+                               rcpt_id[ent.path().filename().string()] = read_required_json(ent.path(), "receipt");
+                           });
+        rdata["receipts_by_id"] = RevJson(std::move(rcpt_id));
+
+        RevJson::Object rcpt_req;
+        for_each_dir_entry(rent.path() / "receipts" / "by_req", "receipts/by_req",
+                           [&](const std::filesystem::directory_entry& ent) {
+                               if (!checked_is_file(ent, "receipt") || ent.path().extension() != ".json") return;
+                               rcpt_req[ent.path().filename().string()] = read_required_json(ent.path(), "receipt");
+                           });
+        rdata["receipts_by_req"] = RevJson(std::move(rcpt_req));
+
+        // Idempotency records (only authoritative durable tombstones for refs:cas and upload:commit;
+        // ephemeral session-scoped POST:/uploads, POST:/pins, and /packs records are NOT checkpointed
+        // so clients cleanly open fresh sessions after remount/takeover).
+        RevJson::Object idemp;
+        auto id_dir = rent.path() / "idempotency";
+        if (checked_exists(id_dir, "idempotency")) {
+            std::error_code ec;
+            auto it = std::filesystem::recursive_directory_iterator(id_dir, ec);
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               "checkpoint failed enumerating idempotency (" + id_dir.string() + "): " + ec.message());
+            }
+            for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                if (ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint failed iterating idempotency (" + id_dir.string() + "): " +
+                                       ec.message());
+                }
+                if (!checked_is_file(*it, "idempotency") || it->path().extension() != ".json") continue;
+                std::error_code rel_ec;
+                auto rel = std::filesystem::relative(it->path(), id_dir, rel_ec);
+                if (rel_ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   "checkpoint failed resolving idempotency path: " + rel_ec.message());
+                }
+                RevJson j = read_required_json(it->path(), "idempotency");
+                const auto& io = j.as_object();
+                bool durable_tombstone = false;
+                if (auto skit = io.find("scope_key"); skit != io.end() && skit->second.is_string()) {
+                    std::string_view sk = skit->second.as_string();
+                    durable_tombstone = sk.ends_with(":cas") || sk.ends_with(":commit");
+                } else if (!io.contains("location")) {
+                    // Legacy compatibility for records written before scope_key tagging.
+                    durable_tombstone = true;
+                }
+                if (durable_tombstone) {
+                    idemp[rel.generic_string()] = std::move(j);
+                }
+            }
+        }
+        rdata["idempotency"] = RevJson(std::move(idemp));
+        rdata["retention_locks"] = RevJson::Array{};
+
+        repos_obj[repo_id] = RevJson(std::move(rdata));
+    });
+
+    BackendManifest updated = backend->verify_and_update_manifest(
+        instance_id_, expected_epoch, [&](BackendManifest& m) {
+            uint64_t next_cat_gen = m.catalog_generation + 1;
+            RevJson::Object cat;
+            cat["format_version"] = "FFCAT001";
+            cat["catalog_generation"] = forkfs::to_string(next_cat_gen);
+            cat["watermark_epoch"] = forkfs::to_string(m.incarnation_epoch);
+            cat["watermark_seq"] = forkfs::to_string(m.journal_seq);
+            cat["gc_epoch"] = "0";
+            cat["repositories"] = RevJson(repos_obj);
+            forkfs::String serialized = rev_serialize_json(RevJson(std::move(cat)));
+            backend->put_object(CloudObjectBackend::checkpoint_key(next_cat_gen), str_to_bytes(serialized));
+            m.catalog_generation = next_cat_gen;
+            if (release_writer_lease) {
+                m.active_writer_id.clear();
+                m.active_writer_lease_until = 0;
+            }
+        });
+
+    std::lock_guard lk(storage_mu_);
+    catalog_generation_ = updated.catalog_generation;
+    active_manifest_ = updated;
+}
+
+void RevSvcStore::record_existing_pins_expired() {
+    auto repos_root = cfg_.data_dir / "repos";
+    std::error_code ec;
+    if (!std::filesystem::exists(repos_root, ec)) return;
+    std::vector<forkfs::String> found_pins;
+    std::vector<forkfs::String> found_uploads;
+    for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
+        if (!rent.is_directory()) continue;
+        forkfs::String repo_id = rent.path().filename().string();
+        auto pdir = rent.path() / "pins";
+        if (std::filesystem::exists(pdir, ec)) {
+            for (const auto& pent : std::filesystem::directory_iterator(pdir, ec)) {
+                if (!pent.is_regular_file() || pent.path().extension() != ".json") continue;
+                if (auto pj = read_json_file(pent.path()); pj && pj->is_object()) {
+                    auto pit = pj->as_object().find("pin_id");
+                    if (pit != pj->as_object().end() && pit->second.is_string()) {
+                        found_pins.push_back(repo_id + "/" + pit->second.as_string());
+                    }
+                }
+            }
+        }
+        auto udir = rent.path() / "uploads";
+        if (std::filesystem::exists(udir, ec)) {
+            for (const auto& uent : std::filesystem::directory_iterator(udir, ec)) {
+                if (!uent.is_regular_file() || uent.path().extension() != ".json") continue;
+                if (auto uj = read_json_file(uent.path()); uj && uj->is_object()) {
+                    const auto& uo = uj->as_object();
+                    auto uit = uo.find("upload_id");
+                    if (uit != uo.end() && uit->second.is_string()) {
+                        found_uploads.push_back(repo_id + "/" + uit->second.as_string());
+                    }
+                }
+            }
+        }
+    }
+    if (!found_pins.empty() || !found_uploads.empty()) {
+        std::lock_guard lk(storage_mu_);
+        for (auto& k : found_pins) {
+            if (expired_mount_pins_.size() >= 4096) {
+                expired_mount_pins_.erase(expired_mount_pins_.begin());
+            }
+            expired_mount_pins_.insert(std::move(k));
+        }
+        for (auto& k : found_uploads) {
+            if (expired_mount_uploads_.size() >= 4096) {
+                expired_mount_uploads_.erase(expired_mount_uploads_.begin());
+            }
+            expired_mount_uploads_.insert(std::move(k));
+        }
+    }
+}
+
+bool RevSvcStore::is_expired_mount_pin(const forkfs::String& repo_id, const forkfs::String& pin_id) const {
+    std::lock_guard lk(storage_mu_);
+    return expired_mount_pins_.contains(repo_id + "/" + pin_id);
+}
+
+bool RevSvcStore::is_expired_mount_upload(const forkfs::String& repo_id, const forkfs::String& upload_id) const {
+    std::lock_guard lk(storage_mu_);
+    return expired_mount_uploads_.contains(repo_id + "/" + upload_id);
+}
+
+bool RevSvcStore::is_prior_incarnation_token(const DataPlaneGuard& guard,
+                                             std::string_view token_id,
+                                             std::string_view prefix) const {
+    // Parse structured opaque session ID: "<prefix><epoch>_m<mgen>_<inst8>_<rand24>".
+    // Only treat as expired when it matches a valid prior incarnation/mount/instance on a mounted backend
+    // so arbitrary unknown IDs continue returning 404 NOT_FOUND.
+    if (!guard.backend && guard.mount_generation <= 1) return false;
+    if (!token_id.starts_with(prefix)) return false;
+    std::string_view rest = token_id.substr(prefix.size());
+    size_t m_sep = rest.find("_m");
+    if (m_sep == std::string_view::npos || m_sep == 0) return false;
+    auto ep = rev_parse_u64_string(rest.substr(0, m_sep));
+    if (!ep) return false;
+
+    rest = rest.substr(m_sep + 2);
+    size_t u1 = rest.find('_');
+    if (u1 == std::string_view::npos || u1 == 0) return false;
+    auto mg = rev_parse_u64_string(rest.substr(0, u1));
+    if (!mg) return false;
+
+    rest = rest.substr(u1 + 1);
+    size_t u2 = rest.find('_');
+    if (u2 != 8) return false;
+    std::string_view inst_tag = rest.substr(0, 8);
+    std::string_view rand_hex = rest.substr(9);
+    if (rand_hex.size() != 24) return false;
+    auto is_lower_hex = [](std::string_view sv) {
+        for (char c : sv) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    };
+    if (!is_lower_hex(inst_tag) || !is_lower_hex(rand_hex)) return false;
+
+    if (*ep > guard.incarnation_epoch) return false;
+    if (*ep < guard.incarnation_epoch) return true;
+    if (*mg < guard.mount_generation) return true;
+    if (inst_tag != std::string_view(instance_pin_tag_)) return true;
+    return false;
+}
+
+bool RevSvcStore::is_prior_incarnation_pin(const DataPlaneGuard& guard, std::string_view pin_id) const {
+    return is_prior_incarnation_token(guard, pin_id, "pin_e");
+}
+
+bool RevSvcStore::is_prior_incarnation_upload(const DataPlaneGuard& guard, std::string_view upload_id) const {
+    return is_prior_incarnation_token(guard, upload_id, "upl_e");
+}
+
+RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
+    const std::shared_ptr<CloudObjectBackend>& backend,
+    const BackendManifest& manifest,
+    bool wipe_object_cache,
+    const forkfs::String& verify_level) {
+    // Remember pre-remount pins so clients receive 410 PIN_EXPIRED (never 404) after remount.
+    record_existing_pins_expired();
+
+    // Clear in-memory per-repo caches before rebuilding derived local state.
+    {
+        std::lock_guard rlk(repos_mu_);
+        repos_.clear();
+    }
+
+    auto repos_root = cfg_.data_dir / "repos";
+    auto checked_remove_all = [](const std::filesystem::path& p, const char* label) {
+        std::error_code rem_ec;
+        std::filesystem::remove_all(p, rem_ec);
+        if (rem_ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed cleaning local ") + label + " (" + p.string() +
+                                          "): " + rem_ec.message()));
+        }
+        std::error_code ex_ec;
+        bool still_exists = std::filesystem::exists(p, ex_ec);
+        if (ex_ec || still_exists) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed verifying cleanup of local ") + label + " (" +
+                                          p.string() + ")"));
+        }
+    };
+
+    if (wipe_object_cache) {
+        checked_remove_all(repos_root, "repos");
+        create_directories_durable(repos_root);
+    } else {
+        std::error_code ec;
+        bool root_exists = std::filesystem::exists(repos_root, ec);
+        if (ec) {
+            throw ApiError(500, "INTEGRITY_ERROR",
+                           forkfs::String(std::string("recovery failed stating local repos (") + repos_root.string() +
+                                          "): " + ec.message()));
+        }
+        if (root_exists) {
+            auto it = std::filesystem::directory_iterator(repos_root, ec);
+            if (ec) {
+                throw ApiError(500, "INTEGRITY_ERROR",
+                               forkfs::String(std::string("recovery failed enumerating local repos (") +
+                                              repos_root.string() + "): " + ec.message()));
+            }
+            for (; it != std::filesystem::directory_iterator(); it.increment(ec)) {
+                if (ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   forkfs::String(std::string("recovery failed iterating local repos (") +
+                                                  repos_root.string() + "): " + ec.message()));
+                }
+                std::error_code d_ec;
+                bool is_dir = it->is_directory(d_ec);
+                if (d_ec) {
+                    throw ApiError(500, "INTEGRITY_ERROR",
+                                   forkfs::String(std::string("recovery failed stating local repo entry (") +
+                                                  it->path().string() + "): " + d_ec.message()));
+                }
+                if (!is_dir) continue;
+                for (const char* sub :
+                     {"refs", "reflogs", "receipts", "idempotency", "revisions", "uploads", "tx", "pins"}) {
+                    checked_remove_all(it->path() / sub, sub);
+                }
+            }
+        } else {
+            create_directories_durable(repos_root);
+        }
+    }
+
+    uint64_t wm_epoch = 0;
+    uint64_t wm_seq = 0;
+    std::set<forkfs::String> recovered_repos;
+
+    // 1. Load latest catalog checkpoint if present.
+    if (manifest.catalog_generation > 0) {
+        auto ck_key = CloudObjectBackend::checkpoint_key(manifest.catalog_generation);
+        auto ck_raw = backend->get_object(ck_key);
+        if (!ck_raw) {
+            throw ApiError(500, "BACKEND_CORRUPT", "missing catalog checkpoint: " + ck_key);
+        }
+        auto parsed = rev_parse_json_strict(bytes_to_str(*ck_raw));
+        if (!parsed.ok || !parsed.value.is_object()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "corrupt catalog checkpoint JSON: " + ck_key);
+        }
+        const auto& co = parsed.value.as_object();
+        if (!co.contains("format_version") || !co.at("format_version").is_string() ||
+            co.at("format_version").as_string() != "FFCAT001") {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid catalog checkpoint format_version");
+        }
+        if (!co.contains("watermark_epoch") || !co.at("watermark_epoch").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog checkpoint missing string watermark_epoch");
+        }
+        auto parsed_ep = rev_parse_u64_string(co.at("watermark_epoch").as_string());
+        if (!parsed_ep) {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid watermark_epoch in catalog checkpoint");
+        }
+        wm_epoch = *parsed_ep;
+
+        if (!co.contains("watermark_seq") || !co.at("watermark_seq").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog checkpoint missing string watermark_seq");
+        }
+        auto parsed_sq = rev_parse_u64_string(co.at("watermark_seq").as_string());
+        if (!parsed_sq) {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid watermark_seq in catalog checkpoint");
+        }
+        wm_seq = *parsed_sq;
+
+        if (wm_seq > manifest.journal_seq || wm_epoch > manifest.incarnation_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "catalog checkpoint watermark exceeds backend manifest");
+        }
+        auto rit = co.find("repositories");
+        if (rit == co.end() || !rit->second.is_object()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog checkpoint missing repositories object");
+        }
+        for (const auto& [repo_id, rval] : rit->second.as_object()) {
+            if (!rval.is_object()) {
+                throw ApiError(500, "BACKEND_CORRUPT", "corrupt repository entry in catalog checkpoint");
+            }
+            recovered_repos.insert(repo_id);
+            const auto& ro = rval.as_object();
+
+            if (auto it = ro.find("revisions"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [rev_hex, meta] : it->second.as_object()) {
+                    auto rid = rev_hex_decode_32(rev_hex);
+                    if (!rid) throw ApiError(500, "BACKEND_CORRUPT", "invalid revision_id in checkpoint");
+                    write_json_file(revision_path(repo_id, *rid), meta);
+                }
+            }
+            if (auto it = ro.find("refs"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [ref_name, ref_j] : it->second.as_object()) {
+                    write_json_file(ref_path(repo_id, ref_name), ref_j);
+                }
+            }
+            if (auto it = ro.find("reflogs"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [stem, arr] : it->second.as_object()) {
+                    if (!arr.is_array()) continue;
+                    forkfs::String content;
+                    for (const auto& entry : arr.as_array()) {
+                        content += rev_serialize_json(entry);
+                        content.push_back('\n');
+                    }
+                    auto lp = repo_dir(repo_id) / "reflogs" / std::string_view(stem + ".jsonl");
+                    atomic_write_string(lp, content);
+                }
+            }
+            if (auto it = ro.find("receipts_by_id"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [fname, rcpt] : it->second.as_object()) {
+                    write_json_file(repo_dir(repo_id) / "receipts" / "by_id" / std::string_view(fname), rcpt);
+                }
+            }
+            if (auto it = ro.find("receipts_by_req"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [fname, rcpt] : it->second.as_object()) {
+                    write_json_file(repo_dir(repo_id) / "receipts" / "by_req" / std::string_view(fname), rcpt);
+                }
+            }
+            if (auto it = ro.find("idempotency"); it != ro.end() && it->second.is_object()) {
+                for (const auto& [rel, rec] : it->second.as_object()) {
+                    write_json_file(repo_dir(repo_id) / "idempotency" / std::filesystem::path(std::string_view(rel)), rec);
+                }
+            }
+        }
+    }
+
+    // 2. Replay incremental catalog/journal/<epoch>-<seq>.fflog entries strictly after checkpoint watermark,
+    // validating exact sequence continuity all the way through manifest.journal_seq.
+    // If an earlier epoch crashed between writing a journal file and advancing manifest.journal_seq,
+    // a later epoch can legitimately commit the same seq; pick the highest epoch <= manifest.incarnation_epoch.
+    auto jkeys = backend->list_prefix("catalog/journal/");
+    std::map<uint64_t, std::pair<uint64_t, forkfs::String>> seq_to_entry;
+    for (const auto& jk : jkeys) {
+        if (!std::string_view(jk).ends_with(".fflog")) continue;
+        size_t slash = jk.rfind('/');
+        std::string_view fname = (slash == forkfs::String::npos) ? std::string_view(jk) : std::string_view(jk).substr(slash + 1);
+        std::string_view stem = fname.substr(0, fname.size() - 6);
+        size_t dash = stem.find('-');
+        if (dash == std::string_view::npos) {
+            throw ApiError(500, "BACKEND_CORRUPT", "malformed catalog journal filename: " + jk);
+        }
+        auto ep = rev_parse_u64_string(stem.substr(0, dash));
+        auto sq = rev_parse_u64_string(stem.substr(dash + 1));
+        if (!ep || !sq || *sq == 0) {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid epoch/seq in catalog journal filename: " + jk);
+        }
+        // Ignore tail entries beyond the snapshot's authoritative manifest.journal_seq
+        // (including legitimate entries from a newer writer epoch that committed concurrently
+        // after this manifest snapshot, as well as uncommitted tail orphans).
+        if (*sq > manifest.journal_seq) {
+            continue;
+        }
+        if (*ep > manifest.incarnation_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal epoch exceeds manifest incarnation_epoch: " + jk);
+        }
+        // Skip entries already folded into checkpoint.
+        if (*sq <= wm_seq) {
+            if (*ep > wm_epoch) {
+                throw ApiError(500, "BACKEND_CORRUPT",
+                               "catalog journal epoch exceeds checkpoint watermark for folded seq: " + jk);
+            }
+            continue;
+        }
+        auto it = seq_to_entry.find(*sq);
+        if (it == seq_to_entry.end() || *ep > it->second.first) {
+            seq_to_entry[*sq] = {*ep, jk};
+        }
+    }
+
+    uint64_t last_epoch = wm_epoch;
+    for (uint64_t expected_seq = wm_seq + 1; expected_seq <= manifest.journal_seq; ++expected_seq) {
+        auto it = seq_to_entry.find(expected_seq);
+        if (it == seq_to_entry.end()) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "missing committed catalog journal sequence " + forkfs::to_string(expected_seq) +
+                               " (manifest journal_seq=" + forkfs::to_string(manifest.journal_seq) + ")");
+        }
+        uint64_t ep = it->second.first;
+        const forkfs::String& jk = it->second.second;
+        if (ep < last_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "out-of-order catalog journal epoch in " + jk);
+        }
+
+        auto raw = backend->get_object(jk);
+        if (!raw) {
+            throw ApiError(500, "BACKEND_CORRUPT", "missing catalog journal entry: " + jk);
+        }
+        auto parsed = rev_parse_json_strict(bytes_to_str(*raw));
+        if (!parsed.ok || !parsed.value.is_object()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "corrupt catalog journal JSON: " + jk);
+        }
+        const auto& jo = parsed.value.as_object();
+        if (!jo.contains("kind") || !jo.at("kind").is_string() ||
+            !jo.contains("repository_id") || !jo.at("repository_id").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing kind or repository_id: " + jk);
+        }
+        if (!jo.contains("epoch") || !jo.at("epoch").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing string epoch in " + jk);
+        }
+        auto jep = rev_parse_u64_string(jo.at("epoch").as_string());
+        if (!jep || *jep != ep) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal epoch mismatch in " + jk);
+        }
+        if (!jo.contains("seq") || !jo.at("seq").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing string seq in " + jk);
+        }
+        auto jsq = rev_parse_u64_string(jo.at("seq").as_string());
+        if (!jsq || *jsq != expected_seq) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal seq mismatch in " + jk);
+        }
+        const forkfs::String& kind = jo.at("kind").as_string();
+        const forkfs::String& repo_id = jo.at("repository_id").as_string();
+        recovered_repos.insert(repo_id);
+
+        if (kind == "revision_commit") {
+            if (!jo.contains("revision_id") || !jo.at("revision_id").is_string() ||
+                !jo.contains("revision") || !jo.at("revision").is_object()) {
+                throw ApiError(500, "BACKEND_CORRUPT", "revision_commit journal missing fields: " + jk);
+            }
+            const forkfs::String& rev_hex = jo.at("revision_id").as_string();
+            auto rid = rev_hex_decode_32(rev_hex);
+            if (!rid) throw ApiError(500, "BACKEND_CORRUPT", "corrupt revision_id in journal: " + jk);
+            write_json_file(revision_path(repo_id, *rid), jo.at("revision"));
+            if (jo.contains("principal_id") && jo.contains("scope_key") && jo.contains("idempotency_key") &&
+                jo.contains("request_hash") && jo.contains("response_body")) {
+                StoredResponse sr;
+                sr.http_status = 200;
+                sr.content_type = "application/json";
+                sr.body = str_to_bytes(jo.at("response_body").as_string());
+                save_idempotency(repo_id,
+                                 jo.at("principal_id").as_string(),
+                                 jo.at("scope_key").as_string(),
+                                 jo.at("idempotency_key").as_string(),
+                                 jo.at("request_hash").as_string(),
+                                 sr);
+            }
+        } else if (kind == "cas") {
+            if (!jo.contains("tx") || !jo.at("tx").is_object()) {
+                throw ApiError(500, "BACKEND_CORRUPT", "cas journal entry missing tx object: " + jk);
+            }
+            apply_cas_tx(repo_id, jo.at("tx").as_object());
+        } else {
+            throw ApiError(500, "BACKEND_CORRUPT", "unknown catalog journal kind: " + kind);
+        }
+
+        last_epoch = ep;
+    }
+
+    // 3. Ensure any verified revision metadata present in cloud revisions/ is materialized locally.
+    auto rev_keys = backend->list_prefix("revisions/");
+    for (const auto& rk : rev_keys) {
+        // revisions/<repo_id>/<rev_hex>
+        std::string_view sv(rk);
+        if (!sv.starts_with("revisions/")) continue;
+        std::string_view tail = sv.substr(10);
+        size_t sl = tail.find('/');
+        if (sl == std::string_view::npos) continue;
+        forkfs::String repo_id(tail.substr(0, sl));
+        forkfs::String rev_hex(tail.substr(sl + 1));
+        auto rid = rev_hex_decode_32(rev_hex);
+        if (!rid) continue;
+        recovered_repos.insert(repo_id);
+        if (!std::filesystem::exists(revision_path(repo_id, *rid))) {
+            auto raw = backend->get_object(rk);
+            if (!raw) continue;
+            auto parsed = rev_parse_json_strict(bytes_to_str(*raw));
+            if (!parsed.ok || !parsed.value.is_object()) {
+                throw ApiError(500, "BACKEND_CORRUPT", "corrupt cloud revision metadata: " + rk);
+            }
+            write_json_file(revision_path(repo_id, *rid), parsed.value);
+        }
+    }
+
+    // 4. Verify recovered state at requested level.
+    RecoverySummary summary = verify_storage_consistency(backend, "all", "", verify_level);
+    summary.recovered_repositories = recovered_repos.size();
+    if (!summary.corrupt_entries.empty()) {
+        throw ApiError(500, "BACKEND_CORRUPT",
+                       "storage verification detected " + forkfs::to_string(summary.corrupt_entries.size()) +
+                           " corrupt or missing entries");
+    }
+    return summary;
+}
+
+RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
+    const std::shared_ptr<CloudObjectBackend>& backend,
+    const forkfs::String& scope,
+    const forkfs::String& repo_filter,
+    const forkfs::String& level) {
+    RecoverySummary sum;
+    auto add_corrupt = [&](const forkfs::String& repo_id, const forkfs::String& kind,
+                           const forkfs::String& id, const forkfs::String& reason) {
+        if (sum.corrupt_entries.size() < 256) {
+            RevJson::Object e;
+            e["repository_id"] = repo_id;
+            e["kind"] = kind;
+            e["id"] = id;
+            e["reason"] = reason;
+            sum.corrupt_entries.emplace_back(std::move(e));
+        }
+    };
+
+    auto is_transient_backend_error = [](const ApiError& e) {
+        return e.retryable || e.code == "SERVICE_UNAVAILABLE" || e.http_status == 503 || e.http_status == 429;
+    };
+
+    std::set<forkfs::String> cloud_repos;
+    // Authoritative cloud refs collected from checkpoint + journal (repo_id -> (ref_name -> revision_id_hex)).
+    std::map<forkfs::String, std::map<forkfs::String, forkfs::String>> cloud_refs;
+    if (backend) {
+        std::optional<BackendManifest> manifest_opt;
+        try {
+            manifest_opt = backend->read_manifest();
+        } catch (const ApiError& e) {
+            if (is_transient_backend_error(e)) throw;
+            add_corrupt("", "manifest", "backend_manifest.json", e.what());
+            return sum;
+        }
+        if (!manifest_opt) {
+            add_corrupt("", "manifest", "backend_manifest.json", "missing backend_manifest.json");
+            return sum;
+        }
+        const BackendManifest& bm = *manifest_opt;
+
+        // Validate authoritative cloud catalog checkpoint (never rewrite or delete on failure).
+        uint64_t wm_epoch = 0;
+        uint64_t wm_seq = 0;
+        bool checkpoint_valid = true;
+        if (bm.catalog_generation > 0) {
+            forkfs::String ck_key = CloudObjectBackend::checkpoint_key(bm.catalog_generation);
+            try {
+                auto ck_raw = backend->get_object(ck_key);
+                if (!ck_raw) {
+                    add_corrupt("", "checkpoint", ck_key, "missing authoritative catalog checkpoint");
+                    checkpoint_valid = false;
+                } else {
+                    auto parsed = rev_parse_json_strict(bytes_to_str(*ck_raw));
+                    if (!parsed.ok || !parsed.value.is_object()) {
+                        add_corrupt("", "checkpoint", ck_key, "corrupt catalog checkpoint JSON");
+                        checkpoint_valid = false;
+                    } else {
+                        const auto& co = parsed.value.as_object();
+                        if (!co.contains("format_version") || !co.at("format_version").is_string() ||
+                            co.at("format_version").as_string() != "FFCAT001") {
+                            add_corrupt("", "checkpoint", ck_key, "invalid catalog checkpoint format_version");
+                            checkpoint_valid = false;
+                        }
+                        if (!co.contains("watermark_epoch") || !co.at("watermark_epoch").is_string()) {
+                            add_corrupt("", "checkpoint", ck_key, "missing string watermark_epoch");
+                            checkpoint_valid = false;
+                        } else if (auto pe = rev_parse_u64_string(co.at("watermark_epoch").as_string())) {
+                            wm_epoch = *pe;
+                        } else {
+                            add_corrupt("", "checkpoint", ck_key, "invalid watermark_epoch");
+                            checkpoint_valid = false;
+                        }
+                        if (!co.contains("watermark_seq") || !co.at("watermark_seq").is_string()) {
+                            add_corrupt("", "checkpoint", ck_key, "missing string watermark_seq");
+                            checkpoint_valid = false;
+                        } else if (auto ps = rev_parse_u64_string(co.at("watermark_seq").as_string())) {
+                            wm_seq = *ps;
+                        } else {
+                            add_corrupt("", "checkpoint", ck_key, "invalid watermark_seq");
+                            checkpoint_valid = false;
+                        }
+                        if (checkpoint_valid && (wm_seq > bm.journal_seq || wm_epoch > bm.incarnation_epoch)) {
+                            add_corrupt("", "checkpoint", ck_key, "checkpoint watermark exceeds backend manifest");
+                            checkpoint_valid = false;
+                        }
+                        auto rit = co.find("repositories");
+                        if (rit == co.end() || !rit->second.is_object()) {
+                            add_corrupt("", "checkpoint", ck_key, "checkpoint missing repositories object");
+                            checkpoint_valid = false;
+                        } else {
+                            for (const auto& [rid_str, rval] : rit->second.as_object()) {
+                                if (!rval.is_object()) {
+                                    add_corrupt(rid_str, "checkpoint", ck_key, "malformed repository entry");
+                                    continue;
+                                }
+                                cloud_repos.insert(rid_str);
+                                const auto& ro = rval.as_object();
+                                if (auto rfit = ro.find("refs"); rfit != ro.end() && rfit->second.is_object()) {
+                                    for (const auto& [rname, rj] : rfit->second.as_object()) {
+                                        if (!rj.is_object() || !rj.as_object().contains("revision_id") ||
+                                            !rj.as_object().at("revision_id").is_string()) {
+                                            add_corrupt(rid_str, "ref", rname, "malformed ref in cloud checkpoint");
+                                        } else {
+                                            cloud_refs[rid_str][rname] = rj.as_object().at("revision_id").as_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt("", "checkpoint", ck_key, e.what());
+                checkpoint_valid = false;
+            } catch (const std::exception& e) {
+                add_corrupt("", "checkpoint", ck_key, e.what());
+                checkpoint_valid = false;
+            }
+        }
+
+        // Validate authoritative incremental cloud catalog journal continuity and JSON integrity
+        // across (wm_seq, bm.journal_seq] (even when local derived metadata is intact).
+        if (checkpoint_valid) {
+            try {
+                auto jkeys = backend->list_prefix("catalog/journal/");
+                std::map<uint64_t, std::pair<uint64_t, forkfs::String>> seq_to_entry;
+                for (const auto& jk : jkeys) {
+                    if (!std::string_view(jk).ends_with(".fflog")) continue;
+                    size_t slash = jk.rfind('/');
+                    std::string_view fname = (slash == forkfs::String::npos)
+                                                 ? std::string_view(jk)
+                                                 : std::string_view(jk).substr(slash + 1);
+                    std::string_view stem = fname.substr(0, fname.size() - 6);
+                    size_t dash = stem.find('-');
+                    if (dash == std::string_view::npos) {
+                        add_corrupt("", "journal", jk, "malformed catalog journal filename");
+                        continue;
+                    }
+                    auto ep = rev_parse_u64_string(stem.substr(0, dash));
+                    auto sq = rev_parse_u64_string(stem.substr(dash + 1));
+                    if (!ep || !sq || *sq == 0) {
+                        add_corrupt("", "journal", jk, "invalid epoch/seq in catalog journal filename");
+                        continue;
+                    }
+                    // Ignore tail entries beyond this manifest snapshot's committed journal_seq
+                    // (including concurrent newer-epoch commits on a read-only verifier and uncommitted orphans).
+                    if (*sq > bm.journal_seq) {
+                        continue;
+                    }
+                    if (*ep > bm.incarnation_epoch) {
+                        add_corrupt("", "journal", jk, "catalog journal epoch exceeds manifest incarnation_epoch");
+                        continue;
+                    }
+                    if (*sq <= wm_seq) {
+                        if (*ep > wm_epoch) {
+                            add_corrupt("", "journal", jk, "folded journal epoch exceeds checkpoint watermark");
+                        }
+                        continue;
+                    }
+                    auto it = seq_to_entry.find(*sq);
+                    if (it == seq_to_entry.end() || *ep > it->second.first) {
+                        seq_to_entry[*sq] = {*ep, jk};
+                    }
+                }
+
+                uint64_t last_epoch = wm_epoch;
+                for (uint64_t expected_seq = wm_seq + 1; expected_seq <= bm.journal_seq; ++expected_seq) {
+                    auto it = seq_to_entry.find(expected_seq);
+                    if (it == seq_to_entry.end()) {
+                        add_corrupt("", "journal", "seq:" + forkfs::to_string(expected_seq),
+                                    "missing committed catalog journal sequence");
+                        continue;
+                    }
+                    uint64_t ep = it->second.first;
+                    const forkfs::String& jk = it->second.second;
+                    if (ep < last_epoch) {
+                        add_corrupt("", "journal", jk, "out-of-order catalog journal epoch");
+                    }
+                    auto raw = backend->get_object(jk);
+                    if (!raw) {
+                        add_corrupt("", "journal", jk, "missing catalog journal object");
+                    } else {
+                        auto parsed = rev_parse_json_strict(bytes_to_str(*raw));
+                        if (!parsed.ok || !parsed.value.is_object()) {
+                            add_corrupt("", "journal", jk, "corrupt catalog journal JSON");
+                        } else {
+                            const auto& jo = parsed.value.as_object();
+                            if (!jo.contains("kind") || !jo.at("kind").is_string() ||
+                                !jo.contains("repository_id") || !jo.at("repository_id").is_string()) {
+                                add_corrupt("", "journal", jk, "journal missing kind or repository_id");
+                            } else {
+                                const forkfs::String& jkind = jo.at("kind").as_string();
+                                const forkfs::String& jrepo = jo.at("repository_id").as_string();
+                                cloud_repos.insert(jrepo);
+                                if (!jo.contains("epoch") || !jo.at("epoch").is_string()) {
+                                    add_corrupt(jrepo, "journal", jk, "journal missing string epoch");
+                                } else {
+                                    auto jep = rev_parse_u64_string(jo.at("epoch").as_string());
+                                    if (!jep || *jep != ep) {
+                                        add_corrupt(jrepo, "journal", jk, "journal epoch mismatch");
+                                    }
+                                }
+                                if (!jo.contains("seq") || !jo.at("seq").is_string()) {
+                                    add_corrupt(jrepo, "journal", jk, "journal missing string seq");
+                                } else {
+                                    auto jsq = rev_parse_u64_string(jo.at("seq").as_string());
+                                    if (!jsq || *jsq != expected_seq) {
+                                        add_corrupt(jrepo, "journal", jk, "journal seq mismatch");
+                                    }
+                                }
+                                if (jkind == "revision_commit") {
+                                    if (!jo.contains("revision_id") || !jo.at("revision_id").is_string() ||
+                                        !rev_hex_decode_32(jo.at("revision_id").as_string()) ||
+                                        !jo.contains("revision") || !jo.at("revision").is_object()) {
+                                        add_corrupt(jrepo, "journal", jk, "corrupt revision_commit journal entry");
+                                    }
+                                } else if (jkind == "cas") {
+                                    if (!jo.contains("tx") || !jo.at("tx").is_object()) {
+                                        add_corrupt(jrepo, "journal", jk, "corrupt cas journal entry");
+                                    } else {
+                                        const auto& txo = jo.at("tx").as_object();
+                                        if (txo.contains("ref_name") && txo.at("ref_name").is_string() &&
+                                            txo.contains("ref") && txo.at("ref").is_object() &&
+                                            txo.at("ref").as_object().contains("revision_id") &&
+                                            txo.at("ref").as_object().at("revision_id").is_string()) {
+                                            cloud_refs[jrepo][txo.at("ref_name").as_string()] =
+                                                txo.at("ref").as_object().at("revision_id").as_string();
+                                        }
+                                    }
+                                } else {
+                                    add_corrupt(jrepo, "journal", jk, "unknown catalog journal kind: " + jkind);
+                                }
+                            }
+                        }
+                    }
+                    last_epoch = std::max(last_epoch, ep);
+                }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt("", "journal", "catalog/journal/", e.what());
+            } catch (const std::exception& e) {
+                add_corrupt("", "journal", "catalog/journal/", e.what());
+            }
+        }
+
+        // Also discover any repositories present under cloud revisions/.
+        try {
+            for (const auto& rk : backend->list_prefix("revisions/")) {
+                std::string_view sv(rk);
+                if (!sv.starts_with("revisions/")) continue;
+                std::string_view tail = sv.substr(10);
+                size_t sl = tail.find('/');
+                if (sl != std::string_view::npos && sl > 0) {
+                    cloud_repos.insert(forkfs::String(tail.substr(0, sl)));
+                }
+            }
+        } catch (const ApiError& e) {
+            if (is_transient_backend_error(e)) throw;
+            add_corrupt("", "revisions", "revisions/", e.what());
+        } catch (const std::exception& e) {
+            add_corrupt("", "revisions", "revisions/", e.what());
+        }
+    }
+
+    std::set<forkfs::String> target_repo_set;
+    auto repos_root = cfg_.data_dir / "repos";
+    std::error_code ec;
+    if (scope == "repository") {
+        target_repo_set.insert(repo_filter);
+    } else {
+        target_repo_set = cloud_repos;
+        if (std::filesystem::exists(repos_root, ec)) {
+            for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
+                if (rent.is_directory()) target_repo_set.insert(rent.path().filename().string());
+            }
+        }
+    }
+    std::vector<forkfs::String> target_repos(target_repo_set.begin(), target_repo_set.end());
+    sum.recovered_repositories = target_repos.size();
+
+    for (const auto& repo_id : target_repos) {
+        auto rdir = repo_dir(repo_id);
+        bool local_repo_exists = std::filesystem::exists(rdir, ec);
+
+        // Verify refs (authoritative cloud refs when backend is attached, plus local refs).
+        auto check_ref_target = [&](const forkfs::String& ref_name, const forkfs::String& rhex) {
+            auto rid = rev_hex_decode_32(rhex);
+            bool rev_exists = false;
+            if (rid) {
+                if (backend) {
+                    rev_exists = backend->exists(CloudObjectBackend::revision_key(repo_id, *rid));
+                } else {
+                    rev_exists = is_revision_verified(repo_id, *rid);
+                }
+            }
+            if (!rev_exists) {
+                add_corrupt(repo_id, "ref", ref_name, "ref points to missing revision " + rhex);
+            }
+        };
+
+        if (backend) {
+            if (auto crit = cloud_refs.find(repo_id); crit != cloud_refs.end()) {
+                for (const auto& [rname, rhex] : crit->second) {
+                    check_ref_target(rname, rhex);
+                }
+            }
+        }
+        if (local_repo_exists) {
+            auto refs_dir = rdir / "refs";
+            if (std::filesystem::exists(refs_dir, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(refs_dir, ec)) {
+                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
+                    try {
+                        auto j = read_json_file(ent.path());
+                        if (!j || !j->is_object() || !j->as_object().contains("revision_id") ||
+                            !j->as_object().at("revision_id").is_string() ||
+                            !j->as_object().contains("name") || !j->as_object().at("name").is_string()) {
+                            add_corrupt(repo_id, "ref", ent.path().filename().string(), "malformed ref JSON");
+                            continue;
+                        }
+                        check_ref_target(j->as_object().at("name").as_string(),
+                                         j->as_object().at("revision_id").as_string());
+                    } catch (const ApiError& e) {
+                        if (is_transient_backend_error(e)) throw;
+                        add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
+                    } catch (const std::exception& e) {
+                        add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
+                    }
+                }
+            }
+        }
+
+        // Enumerate revisions from authoritative cloud revisions/<repo_id>/ (when attached) union local cache.
+        std::set<forkfs::String> rev_hexes;
+        if (backend) {
+            forkfs::String pfx = "revisions/" + repo_id + "/";
+            for (const auto& rk : backend->list_prefix(pfx)) {
+                std::string_view sv(rk);
+                if (sv.starts_with(pfx)) {
+                    forkfs::String rhex(sv.substr(pfx.size()));
+                    if (rev_hex_decode_32(rhex)) rev_hexes.insert(std::move(rhex));
+                }
+            }
+        }
+        if (local_repo_exists) {
+            auto rev_dir = rdir / "revisions";
+            if (std::filesystem::exists(rev_dir, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(rev_dir, ec)) {
+                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
+                    forkfs::String rhex = ent.path().stem().string();
+                    if (rev_hex_decode_32(rhex)) rev_hexes.insert(std::move(rhex));
+                }
+            }
+        }
+
+        // Verify revisions, inventory nodes, and (for sample/full_scrub) objects.
+        for (const auto& rev_hex : rev_hexes) {
+            auto rid = rev_hex_decode_32(rev_hex);
+            if (!rid) continue;
+            try {
+                std::optional<RevJson> meta;
+                if (backend) {
+                    auto cloud_rev_raw = backend->get_object(CloudObjectBackend::revision_key(repo_id, *rid));
+                    if (!cloud_rev_raw) {
+                        add_corrupt(repo_id, "revision", rev_hex, "missing cloud revision metadata");
+                        continue;
+                    }
+                    auto cp = rev_parse_json_strict(bytes_to_str(*cloud_rev_raw));
+                    if (!cp.ok || !cp.value.is_object()) {
+                        add_corrupt(repo_id, "revision", rev_hex, "corrupt cloud revision metadata JSON");
+                        continue;
+                    }
+                    meta = std::move(cp.value);
+                } else {
+                    meta = read_json_file(revision_path(repo_id, *rid));
+                }
+                if (!meta || !meta->is_object() || !meta->as_object().contains("inventory_root")) {
+                    add_corrupt(repo_id, "revision", rev_hex, "malformed revision metadata");
+                    continue;
+                }
+                auto inv_root = rev_hex_decode_32(meta->as_object().at("inventory_root").as_string());
+                if (!inv_root) {
+                    add_corrupt(repo_id, "revision", rev_hex, "invalid inventory_root hash");
+                    continue;
+                }
+
+                // Check root inventory node (or full inventory walk for sample/full_scrub).
+                std::vector<ObjectId> stack{*inv_root};
+                std::set<ObjectId> seen_nodes;
+                std::vector<ObjectId> obj_ids;
+                bool rev_ok = true;
+                while (!stack.empty()) {
+                    ObjectId nh = stack.back();
+                    stack.pop_back();
+                    if (!seen_nodes.insert(nh).second) continue;
+                    std::optional<Bytes> raw;
+                    if (backend) {
+                        raw = backend->get_object(CloudObjectBackend::inventory_key(repo_id, nh));
+                    } else {
+                        raw = read_file_bytes(inventory_path(repo_id, nh));
+                    }
+                    if (!raw) {
+                        add_corrupt(repo_id, "inventory", rev_hex_encode(nh), "missing inventory node");
+                        rev_ok = false;
+                        break;
+                    }
+                    auto ver = rev_decode_and_verify_inventory_node(*raw, nh);
+                    if (!ver.ok) {
+                        add_corrupt(repo_id, "inventory", rev_hex_encode(nh), ver.error);
+                        rev_ok = false;
+                        break;
+                    }
+                    if (level == "catalog_only") {
+                        break;
+                    }
+                    if (ver.node.is_branch) {
+                        for (const auto& ch : ver.node.child_hashes) stack.push_back(ch);
+                    } else {
+                        for (const auto& e : ver.node.entries) obj_ids.push_back(e.object_id);
+                    }
+                }
+                if (!rev_ok) continue;
+                sum.verified_revisions += 1;
+
+                if (level == "sample" || level == "full_scrub") {
+                    size_t stride = 1;
+                    if (level == "sample" && obj_ids.size() > 32) {
+                        stride = obj_ids.size() / 32;
+                    }
+                    for (size_t i = 0; i < obj_ids.size(); i += stride) {
+                        const ObjectId& oid = obj_ids[i];
+                        std::optional<Bytes> raw;
+                        if (backend) {
+                            raw = backend->get_object(CloudObjectBackend::object_key(repo_id, oid));
+                        } else {
+                            raw = read_file_bytes(object_path(repo_id, oid));
+                        }
+                        if (!raw) {
+                            add_corrupt(repo_id, "object", rev_hex_encode(oid), "missing object in closure");
+                            continue;
+                        }
+                        if (rev_canonical_object_id(*raw) != oid) {
+                            add_corrupt(repo_id, "object", rev_hex_encode(oid), "object SHA-256 hash mismatch");
+                            continue;
+                        }
+                        sum.verified_objects += 1;
+                    }
+                }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt(repo_id, "revision", rev_hex, e.what());
+            } catch (const std::exception& e) {
+                add_corrupt(repo_id, "revision", rev_hex, e.what());
+            }
+        }
+    }
+    return sum;
+}
+
+void RevSvcStore::finish_storage_op_locked(const forkfs::String& op_id,
+                                           const forkfs::String& state,
+                                           StorageState final_storage_state,
+                                           const RecoverySummary& summary,
+                                           const forkfs::String& err_code,
+                                           const forkfs::String& err_msg) {
+    auto it = operations_.find(op_id);
+    if (it != operations_.end()) {
+        it->second.state = state;
+        it->second.storage_state = storage_state_to_string(final_storage_state);
+        it->second.mount_generation = mount_generation_;
+        it->second.incarnation_epoch = incarnation_epoch_;
+        it->second.recovered_repositories = summary.recovered_repositories;
+        it->second.verified_revisions = summary.verified_revisions;
+        it->second.verified_objects = summary.verified_objects;
+        it->second.corrupt_entries = summary.corrupt_entries;
+        it->second.finished_at = format_rfc3339_utc(now_utc_seconds());
+        it->second.error_code = err_code;
+        it->second.error_message = err_msg;
+    }
+    if (active_op_id_ == op_id) {
+        active_op_id_.clear();
+    }
+}
+
+RevJson RevSvcStore::get_storage_status() {
+    std::lock_guard lk(storage_mu_);
+    RevJson::Object out;
+    out["state"] = storage_state_to_string(storage_state_);
+    if (storage_mode_.empty()) {
+        out["mode"] = nullptr;
+    } else {
+        out["mode"] = storage_mode_;
+    }
+
+    if (active_profile_ && active_manifest_) {
+        RevJson::Object be;
+        be["profile"] = active_profile_->name;
+        be["kind"] = active_profile_->kind;
+        be["backend_id"] = active_manifest_->backend_id;
+        be["format_version"] = active_manifest_->format_version;
+        be["kms_key_fingerprint"] = active_manifest_->kms_key_fingerprint;
+        out["backend"] = RevJson(std::move(be));
+    } else if (storage_state_ == StorageState::Ready && !active_profile_) {
+        RevJson::Object be;
+        be["profile"] = "local-disk";
+        be["kind"] = "local-disk";
+        be["backend_id"] = nullptr;
+        be["format_version"] = "local-v1";
+        be["kms_key_fingerprint"] = nullptr;
+        out["backend"] = RevJson(std::move(be));
+    } else {
+        out["backend"] = nullptr;
+    }
+
+    out["mount_generation"] = forkfs::to_string(mount_generation_);
+    out["incarnation_epoch"] = forkfs::to_string(incarnation_epoch_);
+    out["catalog_generation"] = forkfs::to_string(catalog_generation_);
+    out["recovered_repositories"] = forkfs::to_string(recovered_repositories_);
+    if (gc_grace_until_ > 0) {
+        out["gc_grace_until"] = format_rfc3339_utc(gc_grace_until_);
+    } else {
+        out["gc_grace_until"] = nullptr;
+    }
+    if (active_op_id_.empty()) {
+        out["active_operation_id"] = nullptr;
+    } else {
+        out["active_operation_id"] = active_op_id_;
+    }
+    if (last_verified_at_.empty()) {
+        out["last_verified_at"] = nullptr;
+    } else {
+        out["last_verified_at"] = last_verified_at_;
+    }
+    if (degraded_reason_.empty()) {
+        out["degraded_reason"] = nullptr;
+    } else {
+        out["degraded_reason"] = degraded_reason_;
+    }
+    return RevJson(std::move(out));
+}
+
+RevJson RevSvcStore::get_storage_operation(const forkfs::String& op_id) {
+    if (op_id.empty() || op_id.size() > 128) {
+        throw ApiError(400, "INVALID_ARGUMENT", "invalid operation_id");
+    }
+    std::lock_guard lk(storage_mu_);
+    auto it = operations_.find(op_id);
+    if (it == operations_.end()) {
+        throw ApiError(404, "NOT_FOUND", "storage operation not found: " + op_id);
+    }
+    return it->second.to_json();
+}
+
+StoredResponse RevSvcStore::admin_storage_attach(const forkfs::String& principal_id,
+                                                 const forkfs::String& idempotency_key,
+                                                 const RevJson& body) {
+    if (!is_valid_idempotency_key(idempotency_key)) {
+        throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
+    }
+    require_json_object(body, "admin storage attach");
+    const auto& o = body.as_object();
+    require_allowed_keys(o,
+                         {"backend_profile", "expected_backend_id", "mode", "fencing_mode",
+                          "recovery_pin_grace_seconds", "verify_level"},
+                         "admin storage attach");
+
+    forkfs::String profile_name = req_str(o, "backend_profile", "admin storage attach");
+    forkfs::String expected_backend_id;
+    if (auto it = o.find("expected_backend_id"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_string()) {
+            throw ApiError(400, "INVALID_ARGUMENT", "expected_backend_id must be 32-hex string or null");
+        }
+        expected_backend_id = it->second.as_string();
+        if (!rev_hex_decode_16(expected_backend_id)) {
+            throw ApiError(400, "INVALID_ARGUMENT", "invalid expected_backend_id (expected 32 lowercase hex)");
+        }
+    }
+
+    forkfs::String mode = "read_write";
+    if (auto it = o.find("mode"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "mode must be string");
+        mode = it->second.as_string();
+    }
+    if (mode != "read_write" && mode != "read_only") {
+        throw ApiError(400, "INVALID_ARGUMENT", "mode must be read_write or read_only");
+    }
+
+    forkfs::String fencing_mode = "fail_if_active";
+    if (auto it = o.find("fencing_mode"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "fencing_mode must be string");
+        fencing_mode = it->second.as_string();
+    }
+    if (mode == "read_write" && fencing_mode != "fail_if_active" && fencing_mode != "takeover") {
+        throw ApiError(400, "INVALID_ARGUMENT", "fencing_mode must be fail_if_active or takeover");
+    }
+
+    int64_t grace_s = 900;
+    if (auto g = opt_u64_str(o, "recovery_pin_grace_seconds", "admin storage attach")) {
+        if (*g > 86400) throw ApiError(400, "INVALID_ARGUMENT", "recovery_pin_grace_seconds must be 0..86400");
+        grace_s = static_cast<int64_t>(*g);
+    }
+
+    forkfs::String verify_level = "catalog_only";
+    if (auto it = o.find("verify_level"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "verify_level must be string");
+        verify_level = it->second.as_string();
+    }
+    if (verify_level != "catalog_only" && verify_level != "sample" && verify_level != "full_scrub") {
+        throw ApiError(400, "INVALID_ARGUMENT", "verify_level must be catalog_only, sample, or full_scrub");
+    }
+
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String ikey = encode_tuple_key(principal_id, "POST:/v1/admin/storage/attach", idempotency_key);
+
+    BackendProfile profile;
+    forkfs::String op_id;
+    std::shared_ptr<FileCloudBackend> backend;
+    BackendManifest acquired_manifest;
+    forkfs::String started_iso = format_rfc3339_utc(now_utc_seconds());
+
+    std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage attach is disabled for an unlocked static read-only instance");
+    }
+    {
+        std::lock_guard lk(storage_mu_);
+        if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
+            if (it->second.request_hash != req_hash) {
+                throw ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key reused with different request payload");
+            }
+            return it->second.response;
+        }
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (in_flight_ops_ > 0) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS",
+                           "cannot attach while requests from a prior mount are still draining");
+        }
+        if (storage_state_ != StorageState::Detached &&
+            !(storage_state_ == StorageState::Degraded && !active_backend_)) {
+            throw ApiError(409, "INVALID_STATE",
+                           "attach requires detached storage state (current: " +
+                               storage_state_to_string(storage_state_) + "); use remount or detach");
+        }
+        auto pit = cfg_.backend_profiles.find(profile_name);
+        if (pit == cfg_.backend_profiles.end()) {
+            throw ApiError(404, "NOT_FOUND", "unknown backend_profile: " + profile_name);
+        }
+        profile = pit->second;
+    }
+    join_op_thread();
+
+    // Preflight manifest validation + writer epoch fencing synchronously so 409 BACKEND_MISMATCH,
+    // 409 STORAGE_FENCED, and 500 BACKEND_CORRUPT fail fast without entering a broken state.
+    backend = std::make_shared<FileCloudBackend>(profile);
+    if (mode == "read_write") {
+        acquired_manifest = backend->acquire_writer_epoch(
+            instance_id_, fencing_mode, expected_backend_id, "", cfg_.writer_lease_ttl_seconds);
+    } else {
+        acquired_manifest = backend->validate_readonly_manifest(expected_backend_id, "");
+    }
+
+    StoredResponse resp;
+    {
+        std::lock_guard lk(storage_mu_);
+        if (!active_op_id_.empty() || in_flight_ops_ > 0) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation or prior mount request is active");
+        }
+        op_id = "op_" + rev_random_hex(12);
+        storage_state_ = StorageState::Attaching;
+        mount_session_id_ += 1;
+        storage_mode_ = mode;
+        active_profile_ = profile;
+        active_manifest_ = acquired_manifest;
+        degraded_reason_.clear();
+        degraded_fenced_ = false;
+        degraded_corrupt_ = false;
+        active_op_id_ = op_id;
+
+        StorageOperation op;
+        op.operation_id = op_id;
+        op.kind = "attach";
+        op.state = "running";
+        op.storage_state = "attaching";
+        op.mount_generation = mount_generation_;
+        op.incarnation_epoch = acquired_manifest.incarnation_epoch;
+        op.started_at = started_iso;
+        operations_[op_id] = op;
+        operation_order_.push_back(op_id);
+        while (operation_order_.size() > 256) {
+            operations_.erase(operation_order_.front());
+            operation_order_.pop_front();
+        }
+
+        RevJson::Object body_obj;
+        body_obj["operation_id"] = op_id;
+        body_obj["kind"] = "attach";
+        body_obj["state"] = "running";
+        body_obj["storage_state"] = "attaching";
+        body_obj["started_at"] = started_iso;
+
+        resp.http_status = 202;
+        resp.content_type = "application/json";
+        resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(body_obj))));
+        resp.extra_headers["Location"] = "/v1/admin/storage/operations/" + op_id;
+        admin_idempotency_[ikey] = AdminIdempotencyRecord{req_hash, resp};
+    }
+
+    op_thread_ = std::thread([this, op_id, backend, acquired_manifest, mode, grace_s, verify_level]() {
+        try {
+            if (cfg_.remount_delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.remount_delay_ms));
+            }
+            {
+                std::lock_guard lk(storage_mu_);
+                storage_state_ = StorageState::Recovering;
+                if (auto it = operations_.find(op_id); it != operations_.end()) {
+                    it->second.storage_state = "recovering";
+                }
+            }
+            RecoverySummary sum = recover_from_cloud_backend(backend, acquired_manifest,
+                                                             /*wipe_object_cache=*/true, verify_level);
+            std::lock_guard lk(storage_mu_);
+            active_backend_ = backend;
+            active_manifest_ = acquired_manifest;
+            storage_mode_ = mode;
+            mount_generation_ += 1;
+            incarnation_epoch_ = acquired_manifest.incarnation_epoch;
+            catalog_generation_ = acquired_manifest.catalog_generation;
+            recovered_repositories_ = sum.recovered_repositories;
+            int64_t now = now_utc_seconds();
+            gc_grace_until_ = now + grace_s;
+            last_verified_at_ = format_rfc3339_utc(now);
+            storage_state_ = StorageState::Ready;
+            finish_storage_op_locked(op_id, "succeeded", StorageState::Ready, sum);
+        } catch (const ApiError& e) {
+            std::lock_guard lk(storage_mu_);
+            storage_state_ = StorageState::Degraded;
+            degraded_reason_ = e.what();
+            degraded_fenced_ = (e.code == "STORAGE_FENCED");
+            degraded_corrupt_ = (e.code == "BACKEND_CORRUPT");
+            active_backend_.reset();
+            finish_storage_op_locked(op_id, "failed", StorageState::Degraded, {}, e.code, e.what());
+        } catch (const std::exception& e) {
+            std::lock_guard lk(storage_mu_);
+            storage_state_ = StorageState::Degraded;
+            degraded_reason_ = e.what();
+            active_backend_.reset();
+            finish_storage_op_locked(op_id, "failed", StorageState::Degraded, {}, "INTEGRITY_ERROR", e.what());
+        }
+    });
+
+    return resp;
+}
+
+StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principal_id,
+                                                  const forkfs::String& idempotency_key,
+                                                  const RevJson& body) {
+    if (!is_valid_idempotency_key(idempotency_key)) {
+        throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
+    }
+    require_json_object(body, "admin storage remount");
+    const auto& o = body.as_object();
+    require_allowed_keys(o,
+                         {"backend_profile", "expected_backend_id", "mode", "fencing_mode",
+                          "drain_timeout_seconds", "recovery_pin_grace_seconds", "verify_level",
+                          "rebuild_local_index"},
+                         "admin storage remount");
+
+    forkfs::String profile_name = req_str(o, "backend_profile", "admin storage remount");
+    forkfs::String expected_backend_id;
+    if (auto it = o.find("expected_backend_id"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_string()) {
+            throw ApiError(400, "INVALID_ARGUMENT", "expected_backend_id must be 32-hex string or null");
+        }
+        expected_backend_id = it->second.as_string();
+        if (!rev_hex_decode_16(expected_backend_id)) {
+            throw ApiError(400, "INVALID_ARGUMENT", "invalid expected_backend_id (expected 32 lowercase hex)");
+        }
+    }
+
+    forkfs::String mode = "read_write";
+    if (auto it = o.find("mode"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "mode must be string");
+        mode = it->second.as_string();
+    }
+    if (mode != "read_write" && mode != "read_only") {
+        throw ApiError(400, "INVALID_ARGUMENT", "mode must be read_write or read_only");
+    }
+
+    forkfs::String fencing_mode = "fail_if_active";
+    if (auto it = o.find("fencing_mode"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "fencing_mode must be string");
+        fencing_mode = it->second.as_string();
+    }
+    if (mode == "read_write" && fencing_mode != "fail_if_active" && fencing_mode != "takeover") {
+        throw ApiError(400, "INVALID_ARGUMENT", "fencing_mode must be fail_if_active or takeover");
+    }
+
+    int64_t drain_timeout_s = 30;
+    if (auto d = opt_u64_str(o, "drain_timeout_seconds", "admin storage remount")) {
+        if (*d > 3600) throw ApiError(400, "INVALID_ARGUMENT", "drain_timeout_seconds must be 0..3600");
+        drain_timeout_s = static_cast<int64_t>(*d);
+    }
+
+    int64_t grace_s = 900;
+    if (auto g = opt_u64_str(o, "recovery_pin_grace_seconds", "admin storage remount")) {
+        if (*g > 86400) throw ApiError(400, "INVALID_ARGUMENT", "recovery_pin_grace_seconds must be 0..86400");
+        grace_s = static_cast<int64_t>(*g);
+    }
+
+    forkfs::String verify_level = "catalog_only";
+    if (auto it = o.find("verify_level"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "verify_level must be string");
+        verify_level = it->second.as_string();
+    }
+    if (verify_level != "catalog_only" && verify_level != "sample" && verify_level != "full_scrub") {
+        throw ApiError(400, "INVALID_ARGUMENT", "verify_level must be catalog_only, sample, or full_scrub");
+    }
+
+    bool rebuild_local_index = false;
+    if (auto it = o.find("rebuild_local_index"); it != o.end()) {
+        if (!it->second.is_bool()) throw ApiError(400, "INVALID_ARGUMENT", "rebuild_local_index must be boolean");
+        rebuild_local_index = it->second.as_bool();
+    }
+
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String ikey = encode_tuple_key(principal_id, "POST:/v1/admin/storage/remount", idempotency_key);
+
+    BackendProfile target_profile;
+    StorageState prev_state = StorageState::Ready;
+    forkfs::String prev_mode;
+    std::shared_ptr<CloudObjectBackend> old_backend;
+    uint64_t old_epoch = 0;
+    forkfs::String old_backend_id;
+
+    std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage remount is disabled for an unlocked static read-only instance");
+    }
+    {
+        std::lock_guard lk(storage_mu_);
+        if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
+            if (it->second.request_hash != req_hash) {
+                throw ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key reused with different request payload");
+            }
+            return it->second.response;
+        }
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (storage_state_ != StorageState::Ready && storage_state_ != StorageState::Degraded) {
+            throw ApiError(409, "INVALID_STATE",
+                           "remount requires ready or degraded state (current: " +
+                               storage_state_to_string(storage_state_) + ")");
+        }
+        auto pit = cfg_.backend_profiles.find(profile_name);
+        if (pit == cfg_.backend_profiles.end()) {
+            throw ApiError(404, "NOT_FOUND", "unknown backend_profile: " + profile_name);
+        }
+        target_profile = pit->second;
+        prev_state = storage_state_;
+        prev_mode = storage_mode_;
+        old_backend = active_backend_;
+        old_epoch = incarnation_epoch_;
+        if (active_manifest_) old_backend_id = active_manifest_->backend_id;
+    }
+    join_op_thread();
+
+    // Preflight target manifest + expected_backend_id + fail_if_active BEFORE disrupting current mount!
+    auto target_backend = std::make_shared<FileCloudBackend>(target_profile);
+    BackendManifest preflight = target_backend->validate_readonly_manifest(expected_backend_id, "");
+    if (mode == "read_write" && fencing_mode == "fail_if_active") {
+        int64_t now = now_utc_seconds();
+        if (!preflight.active_writer_id.empty() && preflight.active_writer_id != instance_id_ &&
+            preflight.active_writer_lease_until > now) {
+            throw ApiError(409, "STORAGE_FENCED",
+                           "target cloud backend is actively held by writer instance " + preflight.active_writer_id);
+        }
+    }
+
+    forkfs::String op_id;
+    forkfs::String started_iso = format_rfc3339_utc(now_utc_seconds());
+    StoredResponse resp;
+    {
+        std::lock_guard lk(storage_mu_);
+        // Re-read live mount state after unlocked preflight so any degradation that occurred
+        // during preflight is preserved (preventing stale checkpointing or masking Degraded).
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (storage_state_ != StorageState::Ready && storage_state_ != StorageState::Degraded) {
+            throw ApiError(409, "INVALID_STATE",
+                           "remount requires ready or degraded state (current: " +
+                               storage_state_to_string(storage_state_) + ")");
+        }
+        prev_state = storage_state_;
+        prev_mode = storage_mode_;
+        old_backend = active_backend_;
+        old_epoch = incarnation_epoch_;
+        old_backend_id = active_manifest_ ? active_manifest_->backend_id : forkfs::String{};
+
+        op_id = "op_" + rev_random_hex(12);
+        storage_state_ = StorageState::Draining;
+        active_op_id_ = op_id;
+
+        StorageOperation op;
+        op.operation_id = op_id;
+        op.kind = "remount";
+        op.state = "running";
+        op.storage_state = "draining";
+        op.mount_generation = mount_generation_;
+        op.incarnation_epoch = incarnation_epoch_;
+        op.started_at = started_iso;
+        operations_[op_id] = op;
+        operation_order_.push_back(op_id);
+        while (operation_order_.size() > 256) {
+            operations_.erase(operation_order_.front());
+            operation_order_.pop_front();
+        }
+
+        RevJson::Object body_obj;
+        body_obj["operation_id"] = op_id;
+        body_obj["kind"] = "remount";
+        body_obj["state"] = "running";
+        body_obj["storage_state"] = "draining";
+        body_obj["started_at"] = started_iso;
+
+        resp.http_status = 202;
+        resp.content_type = "application/json";
+        resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(body_obj))));
+        resp.extra_headers["Location"] = "/v1/admin/storage/operations/" + op_id;
+        admin_idempotency_[ikey] = AdminIdempotencyRecord{req_hash, resp};
+    }
+
+    op_thread_ = std::thread([this, op_id, target_profile, target_backend, expected_backend_id, mode,
+                              fencing_mode, drain_timeout_s, grace_s, verify_level, rebuild_local_index,
+                              prev_state, prev_mode, old_backend, old_epoch, old_backend_id]() {
+        try {
+            // 1. Drain in-flight data-plane operations; abort cleanly on timeout so we NEVER
+            // snapshot partial local state or wipe/rebuild files while a request is still running.
+            // Also recheck live storage_state_ after draining: if an in-flight request degraded the
+            // mount during drain, skip checkpointing so we never advance the checkpoint watermark
+            // past a committed cloud journal entry that failed local materialization.
+            bool healthy_after_drain = false;
+            {
+                std::unique_lock lk(storage_mu_);
+                bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
+                                                  [&] { return in_flight_ops_ == 0; });
+                if (!drained) {
+                    StorageState restore_state =
+                        (storage_state_ == StorageState::Draining) ? prev_state : storage_state_;
+                    storage_state_ = restore_state;
+                    finish_storage_op_locked(op_id, "failed", restore_state, {},
+                                             "DRAIN_TIMEOUT",
+                                             "in-flight requests did not drain within drain_timeout_seconds");
+                    return;
+                }
+                healthy_after_drain = (storage_state_ == StorageState::Draining);
+            }
+
+            // 2. Best-effort flush catalog checkpoint & release old writer lease ONLY if mount
+            // remained healthy through the entire drain.
+            if (healthy_after_drain && prev_state == StorageState::Ready && prev_mode == "read_write" && old_backend) {
+                try {
+                    flush_cloud_checkpoint_locked_drain(old_backend, old_epoch, /*release_writer_lease=*/true);
+                } catch (...) {
+                    // If old backend was revoked/fenced, proceed with safe remount to rotated/new profile.
+                }
+            }
+
+            // 3. Transition draining -> detached -> attaching.
+            {
+                std::lock_guard lk(storage_mu_);
+                active_backend_.reset();
+                mount_session_id_ += 1;
+                storage_state_ = StorageState::Attaching;
+                if (auto it = operations_.find(op_id); it != operations_.end()) {
+                    it->second.storage_state = "attaching";
+                }
+            }
+
+            if (cfg_.remount_delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.remount_delay_ms));
+            }
+
+            // 4. Acquire new writer epoch or validate readonly manifest.
+            BackendManifest new_manifest =
+                (mode == "read_write")
+                    ? target_backend->acquire_writer_epoch(instance_id_, fencing_mode, expected_backend_id, "",
+                                                           cfg_.writer_lease_ttl_seconds)
+                    : target_backend->validate_readonly_manifest(expected_backend_id, "");
+
+            // 5. Recovering state.
+            {
+                std::lock_guard lk(storage_mu_);
+                storage_state_ = StorageState::Recovering;
+                active_profile_ = target_profile;
+                active_manifest_ = new_manifest;
+                if (auto it = operations_.find(op_id); it != operations_.end()) {
+                    it->second.storage_state = "recovering";
+                }
+            }
+
+            bool wipe_cache = rebuild_local_index || (old_backend_id != new_manifest.backend_id);
+            RecoverySummary sum = recover_from_cloud_backend(target_backend, new_manifest, wipe_cache, verify_level);
+
+            // 6. Enter Ready with incremented mount_generation and fresh GC grace window.
+            std::lock_guard lk(storage_mu_);
+            active_backend_ = target_backend;
+            active_profile_ = target_profile;
+            active_manifest_ = new_manifest;
+            storage_mode_ = mode;
+            mount_generation_ += 1;
+            incarnation_epoch_ = new_manifest.incarnation_epoch;
+            catalog_generation_ = new_manifest.catalog_generation;
+            recovered_repositories_ = sum.recovered_repositories;
+            int64_t now = now_utc_seconds();
+            gc_grace_until_ = now + grace_s;
+            last_verified_at_ = format_rfc3339_utc(now);
+            degraded_reason_.clear();
+            degraded_fenced_ = false;
+            degraded_corrupt_ = false;
+            storage_state_ = StorageState::Ready;
+            finish_storage_op_locked(op_id, "succeeded", StorageState::Ready, sum);
+        } catch (const ApiError& e) {
+            std::lock_guard lk(storage_mu_);
+            storage_state_ = StorageState::Degraded;
+            degraded_reason_ = e.what();
+            degraded_fenced_ = (e.code == "STORAGE_FENCED");
+            degraded_corrupt_ = (e.code == "BACKEND_CORRUPT");
+            active_backend_.reset();
+            finish_storage_op_locked(op_id, "failed", StorageState::Degraded, {}, e.code, e.what());
+        } catch (const std::exception& e) {
+            std::lock_guard lk(storage_mu_);
+            storage_state_ = StorageState::Degraded;
+            degraded_reason_ = e.what();
+            active_backend_.reset();
+            finish_storage_op_locked(op_id, "failed", StorageState::Degraded, {}, "INTEGRITY_ERROR", e.what());
+        }
+    });
+
+    return resp;
+}
+
+StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal_id,
+                                                 const forkfs::String& idempotency_key,
+                                                 const RevJson& body) {
+    if (!is_valid_idempotency_key(idempotency_key)) {
+        throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
+    }
+    require_json_object(body, "admin storage detach");
+    const auto& o = body.as_object();
+    require_allowed_keys(o, {"drain_timeout_seconds", "force"}, "admin storage detach");
+
+    int64_t drain_timeout_s = 30;
+    if (auto d = opt_u64_str(o, "drain_timeout_seconds", "admin storage detach")) {
+        if (*d > 3600) throw ApiError(400, "INVALID_ARGUMENT", "drain_timeout_seconds must be 0..3600");
+        drain_timeout_s = static_cast<int64_t>(*d);
+    }
+    bool force = false;
+    if (auto it = o.find("force"); it != o.end()) {
+        if (!it->second.is_bool()) throw ApiError(400, "INVALID_ARGUMENT", "force must be boolean");
+        force = it->second.as_bool();
+    }
+
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String ikey = encode_tuple_key(principal_id, "POST:/v1/admin/storage/detach", idempotency_key);
+
+    std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage detach is disabled for an unlocked static read-only instance");
+    }
+
+    StorageState prev_state = StorageState::Detached;
+    forkfs::String prev_mode;
+    std::shared_ptr<CloudObjectBackend> old_backend;
+    uint64_t old_epoch = 0;
+    forkfs::String op_id;
+    forkfs::String started_iso = format_rfc3339_utc(now_utc_seconds());
+
+    {
+        std::unique_lock lk(storage_mu_);
+        if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
+            if (it->second.request_hash != req_hash) {
+                throw ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key reused with different request payload");
+            }
+            return it->second.response;
+        }
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (storage_state_ == StorageState::Detached) {
+            op_id = "op_" + rev_random_hex(12);
+            StorageOperation op;
+            op.operation_id = op_id;
+            op.kind = "detach";
+            op.state = "succeeded";
+            op.storage_state = "detached";
+            op.mount_generation = mount_generation_;
+            op.incarnation_epoch = incarnation_epoch_;
+            op.started_at = started_iso;
+            op.finished_at = started_iso;
+            operations_[op_id] = op;
+            operation_order_.push_back(op_id);
+            StoredResponse resp;
+            resp.http_status = 200;
+            resp.content_type = "application/json";
+            resp.body = str_to_bytes(rev_serialize_json(op.to_json()));
+            admin_idempotency_[ikey] = AdminIdempotencyRecord{req_hash, resp};
+            return resp;
+        }
+        if (storage_state_ == StorageState::Degraded && !force) {
+            throw ApiError(409, "INVALID_STATE",
+                           "cannot gracefully detach degraded storage without force=true");
+        }
+        prev_state = storage_state_;
+        prev_mode = storage_mode_;
+        old_backend = active_backend_;
+        old_epoch = incarnation_epoch_;
+        storage_state_ = StorageState::Draining;
+        if (force) {
+            // Immediately invalidate active mount session so in-flight writes fail closed
+            // before touching cloud or local state even if force=true bypasses drain timeout.
+            mount_session_id_ += 1;
+        }
+
+        bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
+                                          [&] { return in_flight_ops_ == 0; });
+        if (!drained && !force) {
+            if (storage_state_ == StorageState::Draining) {
+                storage_state_ = prev_state;
+            }
+            throw ApiError(409, "DRAIN_TIMEOUT", "in-flight requests did not drain within drain_timeout_seconds");
+        }
+        if (!force && storage_state_ != StorageState::Draining) {
+            // An in-flight write degraded the mount during drain; refuse to flush stale local state.
+            throw ApiError(409, "INVALID_STATE",
+                           "storage degraded while draining; pass force=true to detach without checkpointing");
+        }
+        if (!force) {
+            mount_session_id_ += 1;
+        }
+    }
+    join_op_thread();
+
+    if (!force && prev_state == StorageState::Ready && prev_mode == "read_write" && old_backend) {
+        try {
+            flush_cloud_checkpoint_locked_drain(old_backend, old_epoch, /*release_writer_lease=*/true);
+        } catch (const ApiError& e) {
+            std::lock_guard lk(storage_mu_);
+            if (e.code == "STORAGE_FENCED") {
+                storage_state_ = StorageState::Degraded;
+                degraded_reason_ = e.what();
+                degraded_fenced_ = true;
+            } else {
+                storage_state_ = prev_state;
+            }
+            throw ApiError(409, e.code == "STORAGE_FENCED" ? "STORAGE_FENCED" : "DETACH_FLUSH_FAILED",
+                           "failed to flush final catalog checkpoint during detach: " + forkfs::String(e.what()));
+        }
+    }
+
+    record_existing_pins_expired();
+    {
+        std::lock_guard rlk(repos_mu_);
+        repos_.clear();
+    }
+
+    std::lock_guard lk(storage_mu_);
+    active_backend_.reset();
+    active_profile_.reset();
+    active_manifest_.reset();
+    storage_mode_.clear();
+    gc_grace_until_ = 0;
+    degraded_reason_.clear();
+    degraded_fenced_ = false;
+    degraded_corrupt_ = false;
+    storage_state_ = StorageState::Detached;
+
+    op_id = "op_" + rev_random_hex(12);
+    StorageOperation op;
+    op.operation_id = op_id;
+    op.kind = "detach";
+    op.state = "succeeded";
+    op.storage_state = "detached";
+    op.mount_generation = mount_generation_;
+    op.incarnation_epoch = incarnation_epoch_;
+    op.started_at = started_iso;
+    op.finished_at = format_rfc3339_utc(now_utc_seconds());
+    operations_[op_id] = op;
+    operation_order_.push_back(op_id);
+    while (operation_order_.size() > 256) {
+        operations_.erase(operation_order_.front());
+        operation_order_.pop_front();
+    }
+
+    StoredResponse resp;
+    resp.http_status = 200;
+    resp.content_type = "application/json";
+    resp.body = str_to_bytes(rev_serialize_json(op.to_json()));
+    resp.extra_headers["Location"] = "/v1/admin/storage/operations/" + op_id;
+    admin_idempotency_[ikey] = AdminIdempotencyRecord{req_hash, resp};
+    return resp;
+}
+
+StoredResponse RevSvcStore::admin_storage_verify(const forkfs::String& principal_id,
+                                                 const forkfs::String& idempotency_key,
+                                                 const RevJson& body) {
+    if (!is_valid_idempotency_key(idempotency_key)) {
+        throw ApiError(400, "INVALID_ARGUMENT", "missing or invalid Idempotency-Key header");
+    }
+    require_json_object(body, "admin storage verify");
+    const auto& o = body.as_object();
+    require_allowed_keys(o, {"scope", "repository_id", "level"}, "admin storage verify");
+
+    forkfs::String scope = "all";
+    if (auto it = o.find("scope"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "scope must be string");
+        scope = it->second.as_string();
+    }
+    if (scope != "all" && scope != "repository") {
+        throw ApiError(400, "INVALID_ARGUMENT", "scope must be all or repository");
+    }
+
+    forkfs::String repo_filter;
+    if (auto it = o.find("repository_id"); it != o.end() && !it->second.is_null()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "repository_id must be string");
+        repo_filter = it->second.as_string();
+        (void)parse_repo_id(repo_filter);
+    }
+    if (scope == "repository" && repo_filter.empty()) {
+        throw ApiError(400, "INVALID_ARGUMENT", "scope=repository requires repository_id");
+    }
+
+    forkfs::String level = "catalog_only";
+    if (auto it = o.find("level"); it != o.end()) {
+        if (!it->second.is_string()) throw ApiError(400, "INVALID_ARGUMENT", "level must be string");
+        level = it->second.as_string();
+    }
+    if (level != "catalog_only" && level != "sample" && level != "full_scrub") {
+        throw ApiError(400, "INVALID_ARGUMENT", "level must be catalog_only, sample, or full_scrub");
+    }
+
+    forkfs::String req_hash = rev_hex_encode(rev_sha256(rev_serialize_json(body)));
+    forkfs::String ikey = encode_tuple_key(principal_id, "POST:/v1/admin/storage/verify", idempotency_key);
+
+    std::lock_guard op_lk(op_mgmt_mu_);
+
+    std::shared_ptr<CloudObjectBackend> backend;
+    forkfs::String op_id;
+    forkfs::String started_iso = format_rfc3339_utc(now_utc_seconds());
+    StoredResponse resp;
+
+    {
+        std::lock_guard lk(storage_mu_);
+        if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
+            if (it->second.request_hash != req_hash) {
+                throw ApiError(409, "IDEMPOTENCY_CONFLICT", "Idempotency-Key reused with different request payload");
+            }
+            return it->second.response;
+        }
+        if (!active_op_id_.empty()) {
+            throw ApiError(409, "OPERATION_IN_PROGRESS", "another storage operation is already running");
+        }
+        if (storage_state_ == StorageState::Detached) {
+            throw ApiError(503, "STORAGE_DETACHED", "cannot verify detached storage", true, std::nullopt, 5);
+        }
+        if (storage_state_ != StorageState::Ready && storage_state_ != StorageState::Degraded) {
+            throw ApiError(409, "INVALID_STATE",
+                           "verify requires ready or degraded storage state");
+        }
+    }
+    join_op_thread();
+    {
+        std::lock_guard lk(storage_mu_);
+        backend = active_backend_;
+        op_id = "op_" + rev_random_hex(12);
+        active_op_id_ = op_id;
+
+        StorageOperation op;
+        op.operation_id = op_id;
+        op.kind = "verify";
+        op.state = "running";
+        op.storage_state = storage_state_to_string(storage_state_);
+        op.mount_generation = mount_generation_;
+        op.incarnation_epoch = incarnation_epoch_;
+        op.started_at = started_iso;
+        operations_[op_id] = op;
+        operation_order_.push_back(op_id);
+        while (operation_order_.size() > 256) {
+            operations_.erase(operation_order_.front());
+            operation_order_.pop_front();
+        }
+
+        RevJson::Object body_obj;
+        body_obj["operation_id"] = op_id;
+        body_obj["kind"] = "verify";
+        body_obj["state"] = "running";
+        body_obj["storage_state"] = storage_state_to_string(storage_state_);
+        body_obj["started_at"] = started_iso;
+
+        resp.http_status = 202;
+        resp.content_type = "application/json";
+        resp.body = str_to_bytes(rev_serialize_json(RevJson(std::move(body_obj))));
+        resp.extra_headers["Location"] = "/v1/admin/storage/operations/" + op_id;
+        admin_idempotency_[ikey] = AdminIdempotencyRecord{req_hash, resp};
+    }
+
+    op_thread_ = std::thread([this, op_id, backend, scope, repo_filter, level]() {
+        try {
+            RecoverySummary sum = verify_storage_consistency(backend, scope, repo_filter, level);
+            std::lock_guard lk(storage_mu_);
+            if (!sum.corrupt_entries.empty()) {
+                storage_state_ = StorageState::Degraded;
+                degraded_corrupt_ = true;
+                degraded_reason_ = "storage verify detected " + forkfs::to_string(sum.corrupt_entries.size()) +
+                                   " corrupt entries";
+                finish_storage_op_locked(op_id, "failed", StorageState::Degraded, sum,
+                                         "BACKEND_CORRUPT", degraded_reason_);
+            } else {
+                last_verified_at_ = format_rfc3339_utc(now_utc_seconds());
+                finish_storage_op_locked(op_id, "succeeded", storage_state_, sum);
+            }
+        } catch (const ApiError& e) {
+            std::lock_guard lk(storage_mu_);
+            finish_storage_op_locked(op_id, "failed", storage_state_, {}, e.code, e.what());
+        } catch (const std::exception& e) {
+            std::lock_guard lk(storage_mu_);
+            finish_storage_op_locked(op_id, "failed", storage_state_, {}, "INTEGRITY_ERROR", e.what());
+        }
+    });
+
+    return resp;
 }
 
 } // namespace forkfs::revsvc

@@ -522,7 +522,72 @@ void RevSvcServer::handle_connection(int fd) {
             if (!princ->is_admin()) {
                 throw ApiError(403, "FORBIDDEN", "admin role required for /v1/admin/*");
             }
-            throw ApiError(501, "NOT_IMPLEMENTED", "admin storage endpoint not enabled on local-disk revsvc");
+            repo_id = "_admin";
+            forkfs::String ikey = get_header(req.headers, "idempotency-key");
+            auto send_admin_json = [&](int status, const RevJson& j,
+                                       const std::map<forkfs::String, forkfs::String>& extra = {}) {
+                write_http_response(fd, status, "application/json",
+                                    str_to_bytes(rev_serialize_json(j)), req_id, extra, cfg_.io_timeout_ms);
+                audit_.log(req_id, principal_id, repo_id, action, target, status, "OK");
+            };
+            auto send_admin_stored = [&](const StoredResponse& sr) {
+                write_http_response(fd, sr.http_status, sr.content_type, sr.body,
+                                    req_id, sr.extra_headers, cfg_.io_timeout_ms);
+                audit_.log(req_id, principal_id, repo_id, action, target, sr.http_status, "OK");
+            };
+
+            constexpr std::string_view kStoragePfx = "/v1/admin/storage/";
+            if (req.raw_path.starts_with(kStoragePfx)) {
+                std::string_view sub = std::string_view(req.raw_path).substr(kStoragePfx.size());
+                if (req.method == "GET" && sub == "status") {
+                    action = "admin.storage.status";
+                    send_admin_json(200, store_.get_storage_status());
+                    return;
+                }
+                if (req.method == "POST" && sub == "attach") {
+                    action = "admin.storage.attach";
+                    RevJson jbody = parse_json_body(req.body, "admin storage attach");
+                    if (jbody.is_object() && jbody.as_object().contains("backend_profile") &&
+                        jbody.as_object().at("backend_profile").is_string()) {
+                        target = jbody.as_object().at("backend_profile").as_string();
+                    }
+                    send_admin_stored(store_.admin_storage_attach(princ->id, ikey, jbody));
+                    return;
+                }
+                if (req.method == "POST" && sub == "remount") {
+                    action = "admin.storage.remount";
+                    RevJson jbody = parse_json_body(req.body, "admin storage remount");
+                    if (jbody.is_object() && jbody.as_object().contains("backend_profile") &&
+                        jbody.as_object().at("backend_profile").is_string()) {
+                        target = jbody.as_object().at("backend_profile").as_string();
+                    }
+                    send_admin_stored(store_.admin_storage_remount(princ->id, ikey, jbody));
+                    return;
+                }
+                if (req.method == "POST" && sub == "detach") {
+                    action = "admin.storage.detach";
+                    RevJson jbody = req.body.empty() ? RevJson(RevJson::Object{})
+                                                     : parse_json_body(req.body, "admin storage detach");
+                    send_admin_stored(store_.admin_storage_detach(princ->id, ikey, jbody));
+                    return;
+                }
+                if (req.method == "POST" && sub == "verify") {
+                    action = "admin.storage.verify";
+                    RevJson jbody = req.body.empty() ? RevJson(RevJson::Object{})
+                                                     : parse_json_body(req.body, "admin storage verify");
+                    send_admin_stored(store_.admin_storage_verify(princ->id, ikey, jbody));
+                    return;
+                }
+                if (req.method == "GET" && sub.starts_with("operations/")) {
+                    action = "admin.storage.operation";
+                    auto op_id = rev_url_decode(sub.substr(11));
+                    if (!op_id) throw ApiError(400, "INVALID_ARGUMENT", "bad operation_id encoding");
+                    target = *op_id;
+                    send_admin_json(200, store_.get_storage_operation(*op_id));
+                    return;
+                }
+            }
+            throw ApiError(404, "NOT_FOUND", "unknown admin endpoint: " + req.method + " " + req.raw_path);
         }
 
         constexpr std::string_view kRepoPfx = "/v1/repositories/";
