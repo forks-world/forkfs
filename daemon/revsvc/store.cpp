@@ -1628,6 +1628,9 @@ RevJson RevSvcStore::get_ref(const forkfs::String& repo_id,
                              const forkfs::String& ref_name,
                              const forkfs::String& at_timestamp) {
     auto guard = enter_data_plane(false);
+    if (cfg_.data_plane_delay_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(cfg_.data_plane_delay_ms));
+    }
     (void)parse_repo_id(repo_id);
     if (!is_valid_ref_name(ref_name)) {
         throw ApiError(400, "INVALID_ARGUMENT", "invalid ref name");
@@ -3399,11 +3402,27 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
             co.at("format_version").as_string() != "FFCAT001") {
             throw ApiError(500, "BACKEND_CORRUPT", "invalid catalog checkpoint format_version");
         }
-        if (co.contains("watermark_epoch") && co.at("watermark_epoch").is_string()) {
-            wm_epoch = rev_parse_u64_string(co.at("watermark_epoch").as_string()).value_or(0);
+        if (!co.contains("watermark_epoch") || !co.at("watermark_epoch").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog checkpoint missing string watermark_epoch");
         }
-        if (co.contains("watermark_seq") && co.at("watermark_seq").is_string()) {
-            wm_seq = rev_parse_u64_string(co.at("watermark_seq").as_string()).value_or(0);
+        auto parsed_ep = rev_parse_u64_string(co.at("watermark_epoch").as_string());
+        if (!parsed_ep) {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid watermark_epoch in catalog checkpoint");
+        }
+        wm_epoch = *parsed_ep;
+
+        if (!co.contains("watermark_seq") || !co.at("watermark_seq").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog checkpoint missing string watermark_seq");
+        }
+        auto parsed_sq = rev_parse_u64_string(co.at("watermark_seq").as_string());
+        if (!parsed_sq) {
+            throw ApiError(500, "BACKEND_CORRUPT", "invalid watermark_seq in catalog checkpoint");
+        }
+        wm_seq = *parsed_sq;
+
+        if (wm_seq > manifest.journal_seq || wm_epoch > manifest.incarnation_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "catalog checkpoint watermark exceeds backend manifest");
         }
         auto rit = co.find("repositories");
         if (rit == co.end() || !rit->second.is_object()) {
@@ -3458,8 +3477,12 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
         }
     }
 
-    // 2. Replay incremental catalog/journal/<epoch>-<seq>.fflog entries strictly after checkpoint watermark.
+    // 2. Replay incremental catalog/journal/<epoch>-<seq>.fflog entries strictly after checkpoint watermark,
+    // validating exact sequence continuity all the way through manifest.journal_seq.
+    // If an earlier epoch crashed between writing a journal file and advancing manifest.journal_seq,
+    // a later epoch can legitimately commit the same seq; pick the highest epoch <= manifest.incarnation_epoch.
     auto jkeys = backend->list_prefix("catalog/journal/");
+    std::map<uint64_t, std::pair<uint64_t, forkfs::String>> seq_to_entry;
     for (const auto& jk : jkeys) {
         if (!std::string_view(jk).ends_with(".fflog")) continue;
         size_t slash = jk.rfind('/');
@@ -3471,11 +3494,44 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
         }
         auto ep = rev_parse_u64_string(stem.substr(0, dash));
         auto sq = rev_parse_u64_string(stem.substr(dash + 1));
-        if (!ep || !sq) {
+        if (!ep || !sq || *sq == 0) {
             throw ApiError(500, "BACKEND_CORRUPT", "invalid epoch/seq in catalog journal filename: " + jk);
         }
+        if (*ep > manifest.incarnation_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal epoch exceeds manifest incarnation_epoch: " + jk);
+        }
         // Skip entries already folded into checkpoint.
-        if (*sq <= wm_seq && *ep <= wm_epoch) continue;
+        if (*sq <= wm_seq) {
+            if (*ep > wm_epoch) {
+                throw ApiError(500, "BACKEND_CORRUPT",
+                               "catalog journal epoch exceeds checkpoint watermark for folded seq: " + jk);
+            }
+            continue;
+        }
+        // Ignore uncommitted tail orphans beyond authoritative manifest.journal_seq.
+        if (*sq > manifest.journal_seq) {
+            continue;
+        }
+        auto it = seq_to_entry.find(*sq);
+        if (it == seq_to_entry.end() || *ep > it->second.first) {
+            seq_to_entry[*sq] = {*ep, jk};
+        }
+    }
+
+    uint64_t last_epoch = wm_epoch;
+    for (uint64_t expected_seq = wm_seq + 1; expected_seq <= manifest.journal_seq; ++expected_seq) {
+        auto it = seq_to_entry.find(expected_seq);
+        if (it == seq_to_entry.end()) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "missing committed catalog journal sequence " + forkfs::to_string(expected_seq) +
+                               " (manifest journal_seq=" + forkfs::to_string(manifest.journal_seq) + ")");
+        }
+        uint64_t ep = it->second.first;
+        const forkfs::String& jk = it->second.second;
+        if (ep < last_epoch) {
+            throw ApiError(500, "BACKEND_CORRUPT",
+                           "out-of-order catalog journal epoch in " + jk);
+        }
 
         auto raw = backend->get_object(jk);
         if (!raw) {
@@ -3490,11 +3546,29 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
             !jo.contains("repository_id") || !jo.at("repository_id").is_string()) {
             throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing kind or repository_id: " + jk);
         }
+        if (!jo.contains("epoch") || !jo.at("epoch").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing string epoch in " + jk);
+        }
+        auto jep = rev_parse_u64_string(jo.at("epoch").as_string());
+        if (!jep || *jep != ep) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal epoch mismatch in " + jk);
+        }
+        if (!jo.contains("seq") || !jo.at("seq").is_string()) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal missing string seq in " + jk);
+        }
+        auto jsq = rev_parse_u64_string(jo.at("seq").as_string());
+        if (!jsq || *jsq != expected_seq) {
+            throw ApiError(500, "BACKEND_CORRUPT", "catalog journal seq mismatch in " + jk);
+        }
         const forkfs::String& kind = jo.at("kind").as_string();
         const forkfs::String& repo_id = jo.at("repository_id").as_string();
         recovered_repos.insert(repo_id);
 
         if (kind == "revision_commit") {
+            if (!jo.contains("revision_id") || !jo.at("revision_id").is_string() ||
+                !jo.contains("revision") || !jo.at("revision").is_object()) {
+                throw ApiError(500, "BACKEND_CORRUPT", "revision_commit journal missing fields: " + jk);
+            }
             const forkfs::String& rev_hex = jo.at("revision_id").as_string();
             auto rid = rev_hex_decode_32(rev_hex);
             if (!rid) throw ApiError(500, "BACKEND_CORRUPT", "corrupt revision_id in journal: " + jk);
@@ -3520,6 +3594,8 @@ RevSvcStore::RecoverySummary RevSvcStore::recover_from_cloud_backend(
         } else {
             throw ApiError(500, "BACKEND_CORRUPT", "unknown catalog journal kind: " + kind);
         }
+
+        last_epoch = ep;
     }
 
     // 3. Ensure any verified revision metadata present in cloud revisions/ is materialized locally.
@@ -3576,65 +3652,345 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
         }
     };
 
+    std::set<forkfs::String> cloud_repos;
+    // Authoritative cloud refs collected from checkpoint + journal (repo_id -> (ref_name -> revision_id_hex)).
+    std::map<forkfs::String, std::map<forkfs::String, forkfs::String>> cloud_refs;
     if (backend) {
+        std::optional<BackendManifest> manifest_opt;
         try {
-            (void)backend->read_manifest();
+            manifest_opt = backend->read_manifest();
         } catch (const ApiError& e) {
             add_corrupt("", "manifest", "backend_manifest.json", e.what());
             return sum;
         }
+        if (!manifest_opt) {
+            add_corrupt("", "manifest", "backend_manifest.json", "missing backend_manifest.json");
+            return sum;
+        }
+        const BackendManifest& bm = *manifest_opt;
+
+        // Validate authoritative cloud catalog checkpoint (never rewrite or delete on failure).
+        uint64_t wm_epoch = 0;
+        uint64_t wm_seq = 0;
+        bool checkpoint_valid = true;
+        if (bm.catalog_generation > 0) {
+            forkfs::String ck_key = CloudObjectBackend::checkpoint_key(bm.catalog_generation);
+            try {
+                auto ck_raw = backend->get_object(ck_key);
+                if (!ck_raw) {
+                    add_corrupt("", "checkpoint", ck_key, "missing authoritative catalog checkpoint");
+                    checkpoint_valid = false;
+                } else {
+                    auto parsed = rev_parse_json_strict(bytes_to_str(*ck_raw));
+                    if (!parsed.ok || !parsed.value.is_object()) {
+                        add_corrupt("", "checkpoint", ck_key, "corrupt catalog checkpoint JSON");
+                        checkpoint_valid = false;
+                    } else {
+                        const auto& co = parsed.value.as_object();
+                        if (!co.contains("format_version") || !co.at("format_version").is_string() ||
+                            co.at("format_version").as_string() != "FFCAT001") {
+                            add_corrupt("", "checkpoint", ck_key, "invalid catalog checkpoint format_version");
+                            checkpoint_valid = false;
+                        }
+                        if (!co.contains("watermark_epoch") || !co.at("watermark_epoch").is_string()) {
+                            add_corrupt("", "checkpoint", ck_key, "missing string watermark_epoch");
+                            checkpoint_valid = false;
+                        } else if (auto pe = rev_parse_u64_string(co.at("watermark_epoch").as_string())) {
+                            wm_epoch = *pe;
+                        } else {
+                            add_corrupt("", "checkpoint", ck_key, "invalid watermark_epoch");
+                            checkpoint_valid = false;
+                        }
+                        if (!co.contains("watermark_seq") || !co.at("watermark_seq").is_string()) {
+                            add_corrupt("", "checkpoint", ck_key, "missing string watermark_seq");
+                            checkpoint_valid = false;
+                        } else if (auto ps = rev_parse_u64_string(co.at("watermark_seq").as_string())) {
+                            wm_seq = *ps;
+                        } else {
+                            add_corrupt("", "checkpoint", ck_key, "invalid watermark_seq");
+                            checkpoint_valid = false;
+                        }
+                        if (checkpoint_valid && (wm_seq > bm.journal_seq || wm_epoch > bm.incarnation_epoch)) {
+                            add_corrupt("", "checkpoint", ck_key, "checkpoint watermark exceeds backend manifest");
+                            checkpoint_valid = false;
+                        }
+                        auto rit = co.find("repositories");
+                        if (rit == co.end() || !rit->second.is_object()) {
+                            add_corrupt("", "checkpoint", ck_key, "checkpoint missing repositories object");
+                            checkpoint_valid = false;
+                        } else {
+                            for (const auto& [rid_str, rval] : rit->second.as_object()) {
+                                if (!rval.is_object()) {
+                                    add_corrupt(rid_str, "checkpoint", ck_key, "malformed repository entry");
+                                    continue;
+                                }
+                                cloud_repos.insert(rid_str);
+                                const auto& ro = rval.as_object();
+                                if (auto rfit = ro.find("refs"); rfit != ro.end() && rfit->second.is_object()) {
+                                    for (const auto& [rname, rj] : rfit->second.as_object()) {
+                                        if (!rj.is_object() || !rj.as_object().contains("revision_id") ||
+                                            !rj.as_object().at("revision_id").is_string()) {
+                                            add_corrupt(rid_str, "ref", rname, "malformed ref in cloud checkpoint");
+                                        } else {
+                                            cloud_refs[rid_str][rname] = rj.as_object().at("revision_id").as_string();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception& e) {
+                add_corrupt("", "checkpoint", ck_key, e.what());
+                checkpoint_valid = false;
+            }
+        }
+
+        // Validate authoritative incremental cloud catalog journal continuity and JSON integrity
+        // across (wm_seq, bm.journal_seq] (even when local derived metadata is intact).
+        if (checkpoint_valid) {
+            try {
+                auto jkeys = backend->list_prefix("catalog/journal/");
+                std::map<uint64_t, std::pair<uint64_t, forkfs::String>> seq_to_entry;
+                for (const auto& jk : jkeys) {
+                    if (!std::string_view(jk).ends_with(".fflog")) continue;
+                    size_t slash = jk.rfind('/');
+                    std::string_view fname = (slash == forkfs::String::npos)
+                                                 ? std::string_view(jk)
+                                                 : std::string_view(jk).substr(slash + 1);
+                    std::string_view stem = fname.substr(0, fname.size() - 6);
+                    size_t dash = stem.find('-');
+                    if (dash == std::string_view::npos) {
+                        add_corrupt("", "journal", jk, "malformed catalog journal filename");
+                        continue;
+                    }
+                    auto ep = rev_parse_u64_string(stem.substr(0, dash));
+                    auto sq = rev_parse_u64_string(stem.substr(dash + 1));
+                    if (!ep || !sq || *sq == 0) {
+                        add_corrupt("", "journal", jk, "invalid epoch/seq in catalog journal filename");
+                        continue;
+                    }
+                    if (*ep > bm.incarnation_epoch) {
+                        add_corrupt("", "journal", jk, "catalog journal epoch exceeds manifest incarnation_epoch");
+                        continue;
+                    }
+                    if (*sq <= wm_seq) {
+                        if (*ep > wm_epoch) {
+                            add_corrupt("", "journal", jk, "folded journal epoch exceeds checkpoint watermark");
+                        }
+                        continue;
+                    }
+                    if (*sq > bm.journal_seq) {
+                        continue;
+                    }
+                    auto it = seq_to_entry.find(*sq);
+                    if (it == seq_to_entry.end() || *ep > it->second.first) {
+                        seq_to_entry[*sq] = {*ep, jk};
+                    }
+                }
+
+                uint64_t last_epoch = wm_epoch;
+                for (uint64_t expected_seq = wm_seq + 1; expected_seq <= bm.journal_seq; ++expected_seq) {
+                    auto it = seq_to_entry.find(expected_seq);
+                    if (it == seq_to_entry.end()) {
+                        add_corrupt("", "journal", "seq:" + forkfs::to_string(expected_seq),
+                                    "missing committed catalog journal sequence");
+                        continue;
+                    }
+                    uint64_t ep = it->second.first;
+                    const forkfs::String& jk = it->second.second;
+                    if (ep < last_epoch) {
+                        add_corrupt("", "journal", jk, "out-of-order catalog journal epoch");
+                    }
+                    auto raw = backend->get_object(jk);
+                    if (!raw) {
+                        add_corrupt("", "journal", jk, "missing catalog journal object");
+                    } else {
+                        auto parsed = rev_parse_json_strict(bytes_to_str(*raw));
+                        if (!parsed.ok || !parsed.value.is_object()) {
+                            add_corrupt("", "journal", jk, "corrupt catalog journal JSON");
+                        } else {
+                            const auto& jo = parsed.value.as_object();
+                            if (!jo.contains("kind") || !jo.at("kind").is_string() ||
+                                !jo.contains("repository_id") || !jo.at("repository_id").is_string()) {
+                                add_corrupt("", "journal", jk, "journal missing kind or repository_id");
+                            } else {
+                                const forkfs::String& jkind = jo.at("kind").as_string();
+                                const forkfs::String& jrepo = jo.at("repository_id").as_string();
+                                cloud_repos.insert(jrepo);
+                                if (!jo.contains("epoch") || !jo.at("epoch").is_string()) {
+                                    add_corrupt(jrepo, "journal", jk, "journal missing string epoch");
+                                } else {
+                                    auto jep = rev_parse_u64_string(jo.at("epoch").as_string());
+                                    if (!jep || *jep != ep) {
+                                        add_corrupt(jrepo, "journal", jk, "journal epoch mismatch");
+                                    }
+                                }
+                                if (!jo.contains("seq") || !jo.at("seq").is_string()) {
+                                    add_corrupt(jrepo, "journal", jk, "journal missing string seq");
+                                } else {
+                                    auto jsq = rev_parse_u64_string(jo.at("seq").as_string());
+                                    if (!jsq || *jsq != expected_seq) {
+                                        add_corrupt(jrepo, "journal", jk, "journal seq mismatch");
+                                    }
+                                }
+                                if (jkind == "revision_commit") {
+                                    if (!jo.contains("revision_id") || !jo.at("revision_id").is_string() ||
+                                        !rev_hex_decode_32(jo.at("revision_id").as_string()) ||
+                                        !jo.contains("revision") || !jo.at("revision").is_object()) {
+                                        add_corrupt(jrepo, "journal", jk, "corrupt revision_commit journal entry");
+                                    }
+                                } else if (jkind == "cas") {
+                                    if (!jo.contains("tx") || !jo.at("tx").is_object()) {
+                                        add_corrupt(jrepo, "journal", jk, "corrupt cas journal entry");
+                                    } else {
+                                        const auto& txo = jo.at("tx").as_object();
+                                        if (txo.contains("ref_name") && txo.at("ref_name").is_string() &&
+                                            txo.contains("ref") && txo.at("ref").is_object() &&
+                                            txo.at("ref").as_object().contains("revision_id") &&
+                                            txo.at("ref").as_object().at("revision_id").is_string()) {
+                                            cloud_refs[jrepo][txo.at("ref_name").as_string()] =
+                                                txo.at("ref").as_object().at("revision_id").as_string();
+                                        }
+                                    }
+                                } else {
+                                    add_corrupt(jrepo, "journal", jk, "unknown catalog journal kind: " + jkind);
+                                }
+                            }
+                        }
+                    }
+                    last_epoch = std::max(last_epoch, ep);
+                }
+            } catch (const std::exception& e) {
+                add_corrupt("", "journal", "catalog/journal/", e.what());
+            }
+        }
+
+        // Also discover any repositories present under cloud revisions/.
+        try {
+            for (const auto& rk : backend->list_prefix("revisions/")) {
+                std::string_view sv(rk);
+                if (!sv.starts_with("revisions/")) continue;
+                std::string_view tail = sv.substr(10);
+                size_t sl = tail.find('/');
+                if (sl != std::string_view::npos && sl > 0) {
+                    cloud_repos.insert(forkfs::String(tail.substr(0, sl)));
+                }
+            }
+        } catch (const std::exception& e) {
+            add_corrupt("", "revisions", "revisions/", e.what());
+        }
     }
 
-    std::vector<forkfs::String> target_repos;
+    std::set<forkfs::String> target_repo_set;
     auto repos_root = cfg_.data_dir / "repos";
     std::error_code ec;
     if (scope == "repository") {
-        target_repos.push_back(repo_filter);
-    } else if (std::filesystem::exists(repos_root, ec)) {
-        for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
-            if (rent.is_directory()) target_repos.push_back(rent.path().filename().string());
+        target_repo_set.insert(repo_filter);
+    } else {
+        target_repo_set = cloud_repos;
+        if (std::filesystem::exists(repos_root, ec)) {
+            for (const auto& rent : std::filesystem::directory_iterator(repos_root, ec)) {
+                if (rent.is_directory()) target_repo_set.insert(rent.path().filename().string());
+            }
         }
-        std::sort(target_repos.begin(), target_repos.end());
     }
+    std::vector<forkfs::String> target_repos(target_repo_set.begin(), target_repo_set.end());
     sum.recovered_repositories = target_repos.size();
 
     for (const auto& repo_id : target_repos) {
         auto rdir = repo_dir(repo_id);
-        if (!std::filesystem::exists(rdir, ec)) continue;
+        bool local_repo_exists = std::filesystem::exists(rdir, ec);
 
-        // Verify refs point to existing verified revisions.
-        auto refs_dir = rdir / "refs";
-        if (std::filesystem::exists(refs_dir, ec)) {
-            for (const auto& ent : std::filesystem::directory_iterator(refs_dir, ec)) {
-                if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-                try {
-                    auto j = read_json_file(ent.path());
-                    if (!j || !j->is_object() || !j->as_object().contains("revision_id")) {
-                        add_corrupt(repo_id, "ref", ent.path().filename().string(), "malformed ref JSON");
-                        continue;
+        // Verify refs (authoritative cloud refs when backend is attached, plus local refs).
+        auto check_ref_target = [&](const forkfs::String& ref_name, const forkfs::String& rhex) {
+            auto rid = rev_hex_decode_32(rhex);
+            bool rev_exists = false;
+            if (rid) {
+                if (backend) {
+                    rev_exists = backend->exists(CloudObjectBackend::revision_key(repo_id, *rid));
+                } else {
+                    rev_exists = is_revision_verified(repo_id, *rid);
+                }
+            }
+            if (!rev_exists) {
+                add_corrupt(repo_id, "ref", ref_name, "ref points to missing revision " + rhex);
+            }
+        };
+
+        if (backend) {
+            if (auto crit = cloud_refs.find(repo_id); crit != cloud_refs.end()) {
+                for (const auto& [rname, rhex] : crit->second) {
+                    check_ref_target(rname, rhex);
+                }
+            }
+        }
+        if (local_repo_exists) {
+            auto refs_dir = rdir / "refs";
+            if (std::filesystem::exists(refs_dir, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(refs_dir, ec)) {
+                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
+                    try {
+                        auto j = read_json_file(ent.path());
+                        if (!j || !j->is_object() || !j->as_object().contains("revision_id") ||
+                            !j->as_object().at("revision_id").is_string() ||
+                            !j->as_object().contains("name") || !j->as_object().at("name").is_string()) {
+                            add_corrupt(repo_id, "ref", ent.path().filename().string(), "malformed ref JSON");
+                            continue;
+                        }
+                        check_ref_target(j->as_object().at("name").as_string(),
+                                         j->as_object().at("revision_id").as_string());
+                    } catch (const std::exception& e) {
+                        add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
                     }
-                    forkfs::String rhex = j->as_object().at("revision_id").as_string();
-                    auto rid = rev_hex_decode_32(rhex);
-                    if (!rid || !is_revision_verified(repo_id, *rid)) {
-                        add_corrupt(repo_id, "ref", j->as_object().at("name").as_string(),
-                                    "ref points to missing revision " + rhex);
-                    }
-                } catch (const std::exception& e) {
-                    add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
+                }
+            }
+        }
+
+        // Enumerate revisions from authoritative cloud revisions/<repo_id>/ (when attached) union local cache.
+        std::set<forkfs::String> rev_hexes;
+        if (backend) {
+            forkfs::String pfx = "revisions/" + repo_id + "/";
+            for (const auto& rk : backend->list_prefix(pfx)) {
+                std::string_view sv(rk);
+                if (sv.starts_with(pfx)) {
+                    forkfs::String rhex(sv.substr(pfx.size()));
+                    if (rev_hex_decode_32(rhex)) rev_hexes.insert(std::move(rhex));
+                }
+            }
+        }
+        if (local_repo_exists) {
+            auto rev_dir = rdir / "revisions";
+            if (std::filesystem::exists(rev_dir, ec)) {
+                for (const auto& ent : std::filesystem::directory_iterator(rev_dir, ec)) {
+                    if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
+                    forkfs::String rhex = ent.path().stem().string();
+                    if (rev_hex_decode_32(rhex)) rev_hexes.insert(std::move(rhex));
                 }
             }
         }
 
         // Verify revisions, inventory nodes, and (for sample/full_scrub) objects.
-        auto rev_dir = rdir / "revisions";
-        if (!std::filesystem::exists(rev_dir, ec)) continue;
-        for (const auto& ent : std::filesystem::directory_iterator(rev_dir, ec)) {
-            if (!ent.is_regular_file() || ent.path().extension() != ".json") continue;
-            forkfs::String rev_hex = ent.path().stem().string();
+        for (const auto& rev_hex : rev_hexes) {
             auto rid = rev_hex_decode_32(rev_hex);
             if (!rid) continue;
             try {
-                auto meta = read_json_file(ent.path());
+                std::optional<RevJson> meta;
+                if (backend) {
+                    auto cloud_rev_raw = backend->get_object(CloudObjectBackend::revision_key(repo_id, *rid));
+                    if (!cloud_rev_raw) {
+                        add_corrupt(repo_id, "revision", rev_hex, "missing cloud revision metadata");
+                        continue;
+                    }
+                    auto cp = rev_parse_json_strict(bytes_to_str(*cloud_rev_raw));
+                    if (!cp.ok || !cp.value.is_object()) {
+                        add_corrupt(repo_id, "revision", rev_hex, "corrupt cloud revision metadata JSON");
+                        continue;
+                    }
+                    meta = std::move(cp.value);
+                } else {
+                    meta = read_json_file(revision_path(repo_id, *rid));
+                }
                 if (!meta || !meta->is_object() || !meta->as_object().contains("inventory_root")) {
                     add_corrupt(repo_id, "revision", rev_hex, "malformed revision metadata");
                     continue;
@@ -4169,11 +4525,21 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
                               fencing_mode, drain_timeout_s, grace_s, verify_level, rebuild_local_index,
                               prev_state, prev_mode, old_backend, old_epoch, old_backend_id]() {
         try {
-            // 1. Drain in-flight data-plane operations.
+            // 1. Drain in-flight data-plane operations; abort cleanly on timeout so we NEVER
+            // snapshot partial local state or wipe/rebuild files while a request is still running.
             {
                 std::unique_lock lk(storage_mu_);
-                drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
-                                   [&] { return in_flight_ops_ == 0; });
+                bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
+                                                  [&] { return in_flight_ops_ == 0; });
+                if (!drained) {
+                    StorageState restore_state =
+                        (storage_state_ == StorageState::Draining) ? prev_state : storage_state_;
+                    storage_state_ = restore_state;
+                    finish_storage_op_locked(op_id, "failed", restore_state, {},
+                                             "DRAIN_TIMEOUT",
+                                             "in-flight requests did not drain within drain_timeout_seconds");
+                    return;
+                }
             }
 
             // 2. Best-effort flush catalog checkpoint & release old writer lease if healthy read_write.
@@ -4335,7 +4701,9 @@ StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal
         bool drained = drain_cv_.wait_for(lk, std::chrono::seconds(drain_timeout_s),
                                           [&] { return in_flight_ops_ == 0; });
         if (!drained && !force) {
-            storage_state_ = prev_state;
+            if (storage_state_ == StorageState::Draining) {
+                storage_state_ = prev_state;
+            }
             throw ApiError(409, "DRAIN_TIMEOUT", "in-flight requests did not drain within drain_timeout_seconds");
         }
     }

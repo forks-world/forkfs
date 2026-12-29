@@ -1479,6 +1479,163 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
         check(store_b.storage_state() == StorageState::Degraded, "corruption marks storage degraded");
         check(std::filesystem::exists(cloud_obj), "verify NEVER deletes corrupt object");
     }
+
+    // 8. Regression tests for drain timeout, missing committed journal sequence, and cloud catalog verification.
+    {
+        auto reg_bucket = tmp / "cloud_bucket_regressions";
+        std::filesystem::create_directories(reg_bucket);
+        BackendProfile reg_prof{"cloud-reg", "object-storage", reg_bucket, kms_fp, false};
+        {
+            FileCloudBackend be(reg_prof);
+            (void)be.initialize_empty(expected_bid, kms_fp);
+        }
+
+        StoreConfig cfg_r;
+        cfg_r.data_dir = tmp / "inst_reg";
+        cfg_r.start_detached = true;
+        cfg_r.instance_id = "inst-reg";
+        cfg_r.data_plane_delay_ms = 350;
+        cfg_r.backend_profiles[reg_prof.name] = reg_prof;
+        RevSvcStore store_r(cfg_r);
+
+        RevJson::Object ar;
+        ar["backend_profile"] = "cloud-reg";
+        ar["expected_backend_id"] = expected_bid;
+        ar["mode"] = "read_write";
+        ar["fencing_mode"] = "takeover";
+        auto aresp = store_r.admin_storage_attach("root", "ik-reg-attach", RevJson(ar));
+        forkfs::String aop = rev_parse_json_strict(forkfs::String(aresp.body.begin(), aresp.body.end()))
+                                 .value.as_object().at("operation_id").as_string();
+        check(wait_storage_op(store_r, aop).as_object().at("state").as_string() == "succeeded",
+              "regression store attach succeeded");
+
+        (void)publish_to_store(store_r, rev1_id, objs1, "main", std::nullopt, "ik-reg-pub1");
+
+        // (8a) Remount with drain_timeout_seconds=0 while a data-plane get_ref is in flight MUST
+        // abort with DRAIN_TIMEOUT, restore Ready, and never disturb the running request!
+        bool in_flight_ok = false;
+        std::thread reader_t([&]() {
+            try {
+                auto r = store_r.get_ref(repo_id, "main", "");
+                in_flight_ok = (r.as_object().at("revision_id").as_string() == rev_hex_encode(rev1_id));
+            } catch (...) {
+                in_flight_ok = false;
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        RevJson::Object rm_to;
+        rm_to["backend_profile"] = "cloud-reg";
+        rm_to["expected_backend_id"] = expected_bid;
+        rm_to["mode"] = "read_write";
+        rm_to["fencing_mode"] = "takeover";
+        rm_to["drain_timeout_seconds"] = "0";
+        rm_to["rebuild_local_index"] = true;
+        auto rm_to_resp = store_r.admin_storage_remount("root", "ik-reg-drain-timeout", RevJson(std::move(rm_to)));
+        check(rm_to_resp.http_status == 202, "remount starts draining");
+        forkfs::String rm_to_op = rev_parse_json_strict(forkfs::String(rm_to_resp.body.begin(), rm_to_resp.body.end()))
+                                      .value.as_object().at("operation_id").as_string();
+        auto rm_to_done = wait_storage_op(store_r, rm_to_op).as_object();
+        reader_t.join();
+        check(in_flight_ok, "in-flight request completed cleanly without local state being wiped");
+        check(rm_to_done.at("state").as_string() == "failed" &&
+                  rm_to_done.at("error").as_object().at("code").as_string() == "DRAIN_TIMEOUT",
+              "remount aborted cleanly with DRAIN_TIMEOUT when in-flight request exceeded timeout");
+        check(store_r.storage_state() == StorageState::Ready,
+              "remount drain timeout restored Ready state cleanly");
+
+        // (8b) Deleting the latest committed cloud journal entry MUST be detected by both
+        // /v1/admin/storage/verify (while mounted with intact local cache) AND cold-start attach!
+        auto jdir = reg_bucket / "catalog" / "journal";
+        std::vector<std::filesystem::path> jfiles;
+        for (const auto& ent : std::filesystem::directory_iterator(jdir)) {
+            if (ent.is_regular_file() && ent.path().extension() == ".fflog") jfiles.push_back(ent.path());
+        }
+        std::sort(jfiles.begin(), jfiles.end());
+        check(jfiles.size() >= 2, "expected at least 2 committed journal files");
+        auto deleted_jpath = jfiles.back();
+        std::string saved_jbytes;
+        {
+            std::ifstream in(deleted_jpath, std::ios::binary);
+            saved_jbytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        std::filesystem::remove(deleted_jpath);
+
+        // Mounted verify MUST catch the missing cloud journal entry even though local refs/ is intact!
+        {
+            RevJson::Object vreq;
+            vreq["scope"] = "all";
+            vreq["level"] = "catalog_only";
+            auto vresp = store_r.admin_storage_verify("root", "ik-reg-verify-missing-j", RevJson(std::move(vreq)));
+            forkfs::String vop = rev_parse_json_strict(forkfs::String(vresp.body.begin(), vresp.body.end()))
+                                     .value.as_object().at("operation_id").as_string();
+            auto vdone = wait_storage_op(store_r, vop).as_object();
+            check(vdone.at("state").as_string() == "failed" && !vdone.at("corrupt_entries").as_array().empty(),
+                  "verify detects missing committed cloud journal even when local metadata is intact");
+            check(store_r.storage_state() == StorageState::Degraded,
+                  "missing cloud journal transitions mounted store to degraded");
+        }
+
+        // Cold-start attach MUST reject missing committed cloud journal as BACKEND_CORRUPT (never silently lose ref)!
+        {
+            StoreConfig cfg_c;
+            cfg_c.data_dir = tmp / "inst_reg_cold";
+            cfg_c.start_detached = true;
+            cfg_c.instance_id = "inst-reg-cold";
+            cfg_c.backend_profiles[reg_prof.name] = reg_prof;
+            RevSvcStore store_c(cfg_c);
+
+            auto aresp_c = store_c.admin_storage_attach("root", "ik-reg-cold-missing-j", RevJson(ar));
+            forkfs::String aop_c = rev_parse_json_strict(forkfs::String(aresp_c.body.begin(), aresp_c.body.end()))
+                                       .value.as_object().at("operation_id").as_string();
+            auto adone_c = wait_storage_op(store_c, aop_c).as_object();
+            check(adone_c.at("state").as_string() == "failed" &&
+                      adone_c.at("error").as_object().at("code").as_string() == "BACKEND_CORRUPT",
+                  "cold-start attach rejects missing committed journal entry as BACKEND_CORRUPT");
+        }
+
+        // Restore journal, remount to produce a cloud checkpoint, then corrupt the cloud checkpoint
+        // and confirm mounted verify detects the corrupt checkpoint without rewriting/deleting it!
+        {
+            std::ofstream out(deleted_jpath, std::ios::binary | std::ios::trunc);
+            out.write(saved_jbytes.data(), static_cast<std::streamsize>(saved_jbytes.size()));
+        }
+        {
+            RevJson::Object rm_ok;
+            rm_ok["backend_profile"] = "cloud-reg";
+            rm_ok["expected_backend_id"] = expected_bid;
+            rm_ok["mode"] = "read_write";
+            rm_ok["fencing_mode"] = "takeover";
+            auto r1 = store_r.admin_storage_remount("root", "ik-reg-recover", RevJson(rm_ok));
+            forkfs::String rop1 = rev_parse_json_strict(forkfs::String(r1.body.begin(), r1.body.end()))
+                                      .value.as_object().at("operation_id").as_string();
+            check(wait_storage_op(store_r, rop1).as_object().at("state").as_string() == "succeeded",
+                  "remount succeeds once journal restored");
+            // Second remount flushes catalog checkpoint gen 1 from healthy Ready state!
+            auto r2 = store_r.admin_storage_remount("root", "ik-reg-flush-ckpt", RevJson(rm_ok));
+            forkfs::String rop2 = rev_parse_json_strict(forkfs::String(r2.body.begin(), r2.body.end()))
+                                      .value.as_object().at("operation_id").as_string();
+            check(wait_storage_op(store_r, rop2).as_object().at("state").as_string() == "succeeded",
+                  "second remount writes and recovers cloud catalog checkpoint");
+
+            auto ck_path = reg_bucket / "catalog" / "checkpoints" / "00000000000000000001.ffcat";
+            check(std::filesystem::exists(ck_path), "cloud catalog checkpoint exists");
+            {
+                std::ofstream out(ck_path, std::ios::binary | std::ios::trunc);
+                out << "{corrupt-checkpoint-json";
+            }
+            RevJson::Object vreq;
+            vreq["scope"] = "all";
+            vreq["level"] = "catalog_only";
+            auto vresp = store_r.admin_storage_verify("root", "ik-reg-verify-bad-ckpt", RevJson(std::move(vreq)));
+            forkfs::String vop = rev_parse_json_strict(forkfs::String(vresp.body.begin(), vresp.body.end()))
+                                     .value.as_object().at("operation_id").as_string();
+            auto vdone = wait_storage_op(store_r, vop).as_object();
+            check(vdone.at("state").as_string() == "failed" && !vdone.at("corrupt_entries").as_array().empty(),
+                  "verify detects corrupt cloud catalog checkpoint while mounted");
+            check(std::filesystem::exists(ck_path), "verify never deletes corrupt cloud checkpoint");
+        }
+    }
 }
 
 } // namespace

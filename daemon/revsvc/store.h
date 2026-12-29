@@ -62,6 +62,7 @@ struct StoreConfig {
     int64_t initial_recovery_pin_grace_seconds = 900;
     int64_t writer_lease_ttl_seconds = 120;
     int remount_delay_ms = 0;
+    int data_plane_delay_ms = 0; // optional testing delay inside data-plane ops (e.g. drain timeout tests)
     forkfs::String instance_id;
     std::map<forkfs::String, BackendProfile> backend_profiles;
     size_t max_object_bytes = kRevMaxObjectBytes;
