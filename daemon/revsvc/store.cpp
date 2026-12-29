@@ -484,8 +484,9 @@ RevSvcStore::RevSvcStore(StoreConfig cfg) : cfg_(std::move(cfg)) {
     instance_id_ = cfg_.instance_id.empty() ? ("inst_" + rev_random_hex(8)) : cfg_.instance_id;
     instance_pin_tag_ = rev_hex_encode(rev_sha256(instance_id_)).substr(0, 8);
 
-    // Acquire local data_dir lock unless strictly static local read-only without cloud attach/detached lifecycle.
-    bool need_local_lock = !cfg_.read_only || cfg_.start_detached || !cfg_.initial_attach_profile.empty();
+    // Acquire local data_dir lock unless strictly static local read-only without cloud attach/detached/profile lifecycle.
+    bool need_local_lock = !cfg_.read_only || cfg_.start_detached || !cfg_.initial_attach_profile.empty() ||
+                           !cfg_.backend_profiles.empty();
     if (need_local_lock) {
         create_directories_durable(cfg_.data_dir);
         std::error_code ec;
@@ -3266,9 +3267,15 @@ void RevSvcStore::verify_cloud_fencing_or_degrade(const DataPlaneGuard& guard) {
             transition_to_degraded(e.what(), /*fenced=*/true, /*corrupt=*/false);
         } else if (e.code == "BACKEND_CORRUPT") {
             transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/true);
-        } else if (e.code == "SERVICE_UNAVAILABLE") {
+        } else {
             transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
         }
+        throw;
+    } catch (const std::exception& e) {
+        transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    } catch (...) {
+        transition_to_degraded("unknown error during cloud fencing verification", /*fenced=*/false, /*corrupt=*/false);
         throw;
     }
 }
@@ -3300,9 +3307,18 @@ uint64_t RevSvcStore::cloud_append_journal_or_degrade(const DataPlaneGuard& guar
             transition_to_degraded(e.what(), /*fenced=*/true, /*corrupt=*/false);
         } else if (e.code == "BACKEND_CORRUPT") {
             transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/true);
-        } else if (e.code == "SERVICE_UNAVAILABLE") {
+        } else {
+            // Any other error during cloud journal/manifest append (including SERVICE_UNAVAILABLE,
+            // BACKEND_MISMATCH, or post-rename directory fsync INTEGRITY_ERROR) can leave the
+            // authoritative manifest update committed or uncertain; fail closed into Degraded.
             transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
         }
+        throw;
+    } catch (const std::exception& e) {
+        transition_to_degraded(e.what(), /*fenced=*/false, /*corrupt=*/false);
+        throw;
+    } catch (...) {
+        transition_to_degraded("unknown error during cloud journal append", /*fenced=*/false, /*corrupt=*/false);
         throw;
     }
 }
@@ -3864,6 +3880,10 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
         }
     };
 
+    auto is_transient_backend_error = [](const ApiError& e) {
+        return e.retryable || e.code == "SERVICE_UNAVAILABLE" || e.http_status == 503 || e.http_status == 429;
+    };
+
     std::set<forkfs::String> cloud_repos;
     // Authoritative cloud refs collected from checkpoint + journal (repo_id -> (ref_name -> revision_id_hex)).
     std::map<forkfs::String, std::map<forkfs::String, forkfs::String>> cloud_refs;
@@ -3872,6 +3892,7 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
         try {
             manifest_opt = backend->read_manifest();
         } catch (const ApiError& e) {
+            if (is_transient_backend_error(e)) throw;
             add_corrupt("", "manifest", "backend_manifest.json", e.what());
             return sum;
         }
@@ -3952,6 +3973,10 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                         }
                     }
                 }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt("", "checkpoint", ck_key, e.what());
+                checkpoint_valid = false;
             } catch (const std::exception& e) {
                 add_corrupt("", "checkpoint", ck_key, e.what());
                 checkpoint_valid = false;
@@ -4073,6 +4098,9 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                     }
                     last_epoch = std::max(last_epoch, ep);
                 }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt("", "journal", "catalog/journal/", e.what());
             } catch (const std::exception& e) {
                 add_corrupt("", "journal", "catalog/journal/", e.what());
             }
@@ -4089,6 +4117,9 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                     cloud_repos.insert(forkfs::String(tail.substr(0, sl)));
                 }
             }
+        } catch (const ApiError& e) {
+            if (is_transient_backend_error(e)) throw;
+            add_corrupt("", "revisions", "revisions/", e.what());
         } catch (const std::exception& e) {
             add_corrupt("", "revisions", "revisions/", e.what());
         }
@@ -4152,6 +4183,9 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                         }
                         check_ref_target(j->as_object().at("name").as_string(),
                                          j->as_object().at("revision_id").as_string());
+                    } catch (const ApiError& e) {
+                        if (is_transient_backend_error(e)) throw;
+                        add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
                     } catch (const std::exception& e) {
                         add_corrupt(repo_id, "ref", ent.path().filename().string(), e.what());
                     }
@@ -4275,6 +4309,9 @@ RevSvcStore::RecoverySummary RevSvcStore::verify_storage_consistency(
                         sum.verified_objects += 1;
                     }
                 }
+            } catch (const ApiError& e) {
+                if (is_transient_backend_error(e)) throw;
+                add_corrupt(repo_id, "revision", rev_hex, e.what());
             } catch (const std::exception& e) {
                 add_corrupt(repo_id, "revision", rev_hex, e.what());
             }
@@ -4445,6 +4482,10 @@ StoredResponse RevSvcStore::admin_storage_attach(const forkfs::String& principal
     forkfs::String started_iso = format_rfc3339_utc(now_utc_seconds());
 
     std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage attach is disabled for an unlocked static read-only instance");
+    }
     {
         std::lock_guard lk(storage_mu_);
         if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
@@ -4659,6 +4700,10 @@ StoredResponse RevSvcStore::admin_storage_remount(const forkfs::String& principa
     forkfs::String old_backend_id;
 
     std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage remount is disabled for an unlocked static read-only instance");
+    }
     {
         std::lock_guard lk(storage_mu_);
         if (auto it = admin_idempotency_.find(ikey); it != admin_idempotency_.end()) {
@@ -4889,6 +4934,10 @@ StoredResponse RevSvcStore::admin_storage_detach(const forkfs::String& principal
     forkfs::String ikey = encode_tuple_key(principal_id, "POST:/v1/admin/storage/detach", idempotency_key);
 
     std::lock_guard op_lk(op_mgmt_mu_);
+    if (data_dir_lock_fd_ < 0) {
+        throw ApiError(409, "INVALID_STATE",
+                       "storage detach is disabled for an unlocked static read-only instance");
+    }
 
     StorageState prev_state = StorageState::Detached;
     forkfs::String prev_mode;

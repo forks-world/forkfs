@@ -1907,6 +1907,159 @@ void test_cloud_storage_attach_remount_fencing_and_verify(const std::filesystem:
                     auto cm3_retry = store_p2.commit_upload(repo_id, "bob", uid3, "ik-p2-cm3", RevJson(RevJson::Object{}));
                     check(cm3_retry.http_status == 200,
                           "commit_upload retry with same Idempotency-Key succeeded after cloud recovered");
+
+                    // (8h) Transient backend availability failure (503) during admin_storage_verify MUST NOT
+                    // mark storage degraded_corrupt_ or break subsequent data-plane requests once backend recovers!
+                    {
+                        std::filesystem::rename(pin_bucket, pin_bucket_tmp);
+                        RevJson::Object vreq_503;
+                        vreq_503["scope"] = "all";
+                        vreq_503["level"] = "full_scrub";
+                        auto vresp_503 = store_p2.admin_storage_verify("root", "ik-p2-verify-503", RevJson(std::move(vreq_503)));
+                        forkfs::String vop_503 = rev_parse_json_strict(forkfs::String(vresp_503.body.begin(), vresp_503.body.end()))
+                                                     .value.as_object().at("operation_id").as_string();
+                        auto vdone_503 = wait_storage_op(store_p2, vop_503).as_object();
+                        std::filesystem::rename(pin_bucket_tmp, pin_bucket);
+
+                        check(vdone_503.at("state").as_string() == "failed" &&
+                                  vdone_503.at("error").as_object().at("code").as_string() == "SERVICE_UNAVAILABLE",
+                              "verify reports transient SERVICE_UNAVAILABLE instead of BACKEND_CORRUPT");
+                        check(store_p2.storage_state() == StorageState::Ready,
+                              "transient verify failure preserves Ready storage state without degrading to corrupt");
+                        check(store_p2.get_ref(repo_id, "main", "").as_object().at("generation").as_string() == "2",
+                              "data-plane reads continue working after transient verify outage recovers");
+
+                        RevJson::Object vreq_ok;
+                        vreq_ok["scope"] = "all";
+                        vreq_ok["level"] = "full_scrub";
+                        auto vresp_ok = store_p2.admin_storage_verify("root", "ik-p2-verify-ok", RevJson(std::move(vreq_ok)));
+                        forkfs::String vop_ok = rev_parse_json_strict(forkfs::String(vresp_ok.body.begin(), vresp_ok.body.end()))
+                                                    .value.as_object().at("operation_id").as_string();
+                        auto vdone_ok = wait_storage_op(store_p2, vop_ok).as_object();
+                        check(vdone_ok.at("state").as_string() == "succeeded",
+                              "subsequent verify succeeds cleanly after transient outage recovers");
+                    }
+
+                    // (8i) Unlocked static read-only reader sharing a writable local daemon's data_dir
+                    // cannot run storage lifecycle mutations, and a read-only daemon configured with
+                    // backend profiles requires the exclusive local lock at startup.
+                    {
+                        auto shared_dir = tmp / "shared_local_writer_dir";
+                        StoreConfig wcfg;
+                        wcfg.data_dir = shared_dir;
+                        RevSvcStore local_writer(wcfg);
+                        (void)publish_to_store(local_writer, rev1_id, objs1, "main", std::nullopt, "ik-shared-w1");
+
+                        bool ro_with_profiles_blocked = false;
+                        try {
+                            StoreConfig bad_ro_cfg;
+                            bad_ro_cfg.data_dir = shared_dir;
+                            bad_ro_cfg.read_only = true;
+                            bad_ro_cfg.backend_profiles[pin_prof.name] = pin_prof;
+                            RevSvcStore blocked_ro(bad_ro_cfg);
+                        } catch (const std::runtime_error&) {
+                            ro_with_profiles_blocked = true;
+                        }
+                        check(ro_with_profiles_blocked,
+                              "read-only store with backend profiles acquires exclusive lock and rejects locked data_dir");
+
+                        StoreConfig static_ro_cfg;
+                        static_ro_cfg.data_dir = shared_dir;
+                        static_ro_cfg.read_only = true;
+                        RevSvcStore static_ro(static_ro_cfg);
+                        static_ro.register_backend_profile(pin_prof);
+                        check(static_ro.get_ref(repo_id, "main", "").as_object().at("generation").as_string() == "1",
+                              "unlocked static read-only store reads shared local data_dir");
+
+                        bool ro_remount_rejected = false;
+                        try {
+                            RevJson::Object rm_ro = ap;
+                            rm_ro["mode"] = "read_only";
+                            (void)static_ro.admin_storage_remount("root", "ik-ro-rm-deny", RevJson(std::move(rm_ro)));
+                        } catch (const ApiError& e) {
+                            ro_remount_rejected = (e.http_status == 409 && e.code == "INVALID_STATE");
+                        }
+                        check(ro_remount_rejected, "unlocked static read-only store rejects admin_storage_remount");
+
+                        bool ro_detach_rejected = false;
+                        try {
+                            RevJson::Object dt_ro;
+                            dt_ro["force"] = true;
+                            (void)static_ro.admin_storage_detach("root", "ik-ro-dt-deny", RevJson(std::move(dt_ro)));
+                        } catch (const ApiError& e) {
+                            ro_detach_rejected = (e.http_status == 409 && e.code == "INVALID_STATE");
+                        }
+                        check(ro_detach_rejected, "unlocked static read-only store rejects admin_storage_detach");
+                        check(local_writer.get_ref(repo_id, "main", "").as_object().at("generation").as_string() == "1",
+                              "shared local writer refs remain intact after rejected reader lifecycle calls");
+                    }
+
+                    // (8j) Ambiguous backend manifest write failure (post-rename directory fsync INTEGRITY_ERROR)
+                    // inside cloud_append_journal_or_degrade MUST fail closed into Degraded so a subsequent CAS
+                    // cannot reuse the same ref generation!
+                    if (::geteuid() != 0) {
+                        auto restore_perms = [&]() {
+                            std::error_code pec;
+                            std::filesystem::permissions(
+                                pin_bucket,
+                                std::filesystem::perms::owner_all | std::filesystem::perms::group_read |
+                                    std::filesystem::perms::group_exec | std::filesystem::perms::others_read |
+                                    std::filesystem::perms::others_exec,
+                                std::filesystem::perm_options::replace, pec);
+                        };
+                        // Mode 0300 (write+exec, no read) lets rename(tmp, backend_manifest.json) succeed
+                        // while open(pin_bucket, O_RDONLY | O_DIRECTORY) in fsync_dir_be fails with EACCES
+                        // -> ApiError(500, "INTEGRITY_ERROR") AFTER the new journal_seq is already committed!
+                        std::filesystem::permissions(
+                            pin_bucket,
+                            std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec,
+                            std::filesystem::perm_options::replace);
+                        bool saw_integrity_err = false;
+                        try {
+                            RevJson::Object creq3;
+                            creq3["revision_id"] = rev_hex_encode(rev3_id);
+                            creq3["expected_generation"] = "2";
+                            (void)store_p2.cas_ref(repo_id, "bob", "main", "ik-p2-cas3-fsync-fail",
+                                                   RevJson(std::move(creq3)));
+                        } catch (const ApiError& e) {
+                            saw_integrity_err = (e.http_status == 500 && e.code == "INTEGRITY_ERROR");
+                        } catch (...) {
+                            restore_perms();
+                            throw;
+                        }
+                        restore_perms();
+                        check(saw_integrity_err,
+                              "post-rename directory fsync failure in cloud journal append threw INTEGRITY_ERROR");
+                        check(store_p2.storage_state() == StorageState::Degraded,
+                              "ambiguous post-rename manifest write error failed closed into Degraded");
+
+                        // A subsequent CAS at generation 2 MUST fail closed while Degraded!
+                        bool second_cas_blocked = false;
+                        try {
+                            RevJson::Object creq_dup;
+                            creq_dup["revision_id"] = rev_hex_encode(rev1_id);
+                            creq_dup["expected_generation"] = "2";
+                            (void)store_p2.cas_ref(repo_id, "bob", "main", "ik-p2-cas3-dup",
+                                                   RevJson(std::move(creq_dup)));
+                        } catch (const ApiError& e) {
+                            second_cas_blocked = (e.http_status == 503 && e.code == "SERVICE_UNAVAILABLE");
+                        }
+                        check(second_cas_blocked,
+                              "subsequent CAS at same generation blocked while Degraded after ambiguous manifest write");
+
+                        // Remount cleanly recovers the committed generation 3 transaction from cloud!
+                        RevJson::Object rm_rec3 = ap;
+                        rm_rec3["rebuild_local_index"] = true;
+                        auto rrec3 = store_p2.admin_storage_remount("root", "ik-p2-rm-8j", RevJson(std::move(rm_rec3)));
+                        forkfs::String oprec3 = rev_parse_json_strict(forkfs::String(rrec3.body.begin(), rrec3.body.end()))
+                                                    .value.as_object().at("operation_id").as_string();
+                        check(wait_storage_op(store_p2, oprec3).as_object().at("state").as_string() == "succeeded",
+                              "remount recovered after ambiguous manifest fsync failure");
+                        auto ref3 = store_p2.get_ref(repo_id, "main", "").as_object();
+                        check(ref3.at("generation").as_string() == "3" &&
+                                  ref3.at("revision_id").as_string() == rev_hex_encode(rev3_id),
+                              "committed generation 3 from post-rename cloud manifest preserved on recovery");
+                    }
                 }
             }
         }

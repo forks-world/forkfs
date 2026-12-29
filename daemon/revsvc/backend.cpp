@@ -609,7 +609,17 @@ void FileCloudBackend::put_object_if_absent(std::string_view rel_key, const Byte
 bool FileCloudBackend::exists(std::string_view rel_key) const {
     require_available();
     std::error_code ec;
-    return std::filesystem::is_regular_file(resolve_key(rel_key), ec) && !ec;
+    auto p = resolve_key(rel_key);
+    bool ex = std::filesystem::exists(p, ec);
+    if (ec) {
+        throw ApiError(503, "SERVICE_UNAVAILABLE", "backend exists stat failed: " + ec.message(), true);
+    }
+    if (!ex) return false;
+    bool reg = std::filesystem::is_regular_file(p, ec);
+    if (ec) {
+        throw ApiError(503, "SERVICE_UNAVAILABLE", "backend exists stat failed: " + ec.message(), true);
+    }
+    return reg;
 }
 
 std::vector<forkfs::String> FileCloudBackend::list_prefix(std::string_view prefix) const {
@@ -625,13 +635,32 @@ std::vector<forkfs::String> FileCloudBackend::list_prefix(std::string_view prefi
         }
     }
     std::error_code ec;
-    if (!std::filesystem::exists(start, ec)) return out;
+    if (!std::filesystem::exists(start, ec)) {
+        if (ec) {
+            throw ApiError(503, "SERVICE_UNAVAILABLE", "backend list_prefix stat failed: " + ec.message(), true);
+        }
+        return out;
+    }
 
-    for (auto it = std::filesystem::recursive_directory_iterator(start, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); ++it) {
-        if (!it->is_regular_file(ec)) continue;
-        auto rel = std::filesystem::relative(it->path(), profile_.root_dir, ec);
-        if (ec) continue;
+    auto it = std::filesystem::recursive_directory_iterator(start, ec);
+    if (ec) {
+        throw ApiError(503, "SERVICE_UNAVAILABLE", "backend list_prefix open failed: " + ec.message(), true);
+    }
+    for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (ec) {
+            throw ApiError(503, "SERVICE_UNAVAILABLE", "backend list_prefix iteration failed: " + ec.message(), true);
+        }
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec)) {
+            if (f_ec) {
+                throw ApiError(503, "SERVICE_UNAVAILABLE", "backend entry stat failed: " + f_ec.message(), true);
+            }
+            continue;
+        }
+        auto rel = std::filesystem::relative(it->path(), profile_.root_dir, f_ec);
+        if (f_ec) {
+            throw ApiError(503, "SERVICE_UNAVAILABLE", "backend relative path failed: " + f_ec.message(), true);
+        }
         forkfs::String key = rel.generic_string();
         if (key == ".manifest.lock") continue;
         if (key.find(".tmp.") != forkfs::String::npos) continue;
