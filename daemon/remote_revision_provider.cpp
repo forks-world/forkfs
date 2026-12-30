@@ -509,7 +509,13 @@ RevHttpResponse RemoteRevisionProvider::do_request_with_retry(
             }
         }
         if (i + 1 < attempts) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+            int sleep_ms = backoff_ms;
+            if (auto rait = last.headers.find("retry-after"); rait != last.headers.end()) {
+                if (auto secs = rev_parse_u64_string(rait->second); secs && *secs > 0) {
+                    sleep_ms = static_cast<int>(std::min<uint64_t>(*secs * 1000ULL, 5000ULL));
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
             backoff_ms = std::min(backoff_ms * 2, 2000);
         }
     }

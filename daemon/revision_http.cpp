@@ -313,7 +313,7 @@ bool decode_base64_pem_body(std::string_view b64, std::vector<unsigned char>& ou
 
 // Loads one or more PEM X.509 certificates directly into CFArrayRef without touching any keychain.
 CFArrayRef load_pem_ca_anchors(const forkfs::String& path, forkfs::String& err) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path.c_str(), std::ios::binary);
     if (!in) {
         err = "failed to open CA certificate file: " + path;
         return nullptr;
